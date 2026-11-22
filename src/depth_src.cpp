@@ -29,6 +29,27 @@ std::atomic<unsigned long long> g_attempts{0}, g_copies{0}, g_sealed{0};
 std::atomic<unsigned long long> g_ref_fmt{0}, g_ref_size{0}, g_ref_ms{0}, g_ref_state{0}, g_ref_life{0}, g_not_live{0};
 std::atomic<bool> g_said_fmt{false}, g_said_size{false}, g_said_ms{false}, g_said_state{false}, g_said_life{false}, g_said_first{false};
 
+// [DF-3, 2026-11-22] THE LAST DEPTH THE GAME ITSELF DECLARED, with the description it had at that
+// moment. gpu1_context reads this ONCE at arm to decide whether the depth lane should be built from
+// the GAME's depth (format 19 on PBZ, 8 bytes/texel) instead of the tap's (R32_FLOAT, 4 bytes).
+// Written on the game's own thread inside the call the game is already making; read on the bridge
+// thread at arm. The age bound is what keeps a stale declaration from sizing a lane.
+std::atomic<unsigned long long> g_decl_handle{0ull}, g_decl_tick{0ull};
+std::atomic<unsigned> g_decl_w{0u}, g_decl_h{0u}, g_decl_fmt{0u};
+
+void note_declared_desc(unsigned long long res)
+{
+    if (res == 0ull) return;
+    ID3D12Resource *rr = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)res);
+    if (rr == nullptr) return;
+    const D3D12_RESOURCE_DESC d = rr->GetDesc();
+    g_decl_handle.store(res, std::memory_order_relaxed);
+    g_decl_w.store((unsigned)d.Width, std::memory_order_relaxed);
+    g_decl_h.store(d.Height, std::memory_order_relaxed);
+    g_decl_fmt.store((unsigned)d.Format, std::memory_order_relaxed);
+    g_decl_tick.store((unsigned long long)GetTickCount64(), std::memory_order_relaxed);
+}
+
 // One source resource remembered, so GetDevice / GetCopyableFootprints run when it changes, not per frame.
 // Written and read on the game's thread that makes the call; two routes never run in the same mode.
 ID3D12Resource *g_last_res = nullptr;
@@ -79,6 +100,16 @@ bool same_family(unsigned lane_fmt, unsigned src_fmt)
                src_fmt == (unsigned)DXGI_FORMAT_R16_UNORM;
     case DXGI_FORMAT_R16_FLOAT:
         return src_fmt == (unsigned)DXGI_FORMAT_R16_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_R16_FLOAT;
+    // [DF-3, 2026-11-22] THE DEPTH+STENCIL FAMILY. PBZ declares its depth as format 19
+    // (R32G8X24_TYPELESS: the 32-bit depth plane plus an 8-bit stencil plane, 8 bytes/texel). A lane
+    // built in that family can carry it bit for bit; a 4-byte R32_FLOAT lane cannot and this
+    // function is right to refuse it there. These three are the same resource seen typed, typeless
+    // and as the depth-plane view - D3D12 allows copies between them. NOT a width test.
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        return src_fmt == (unsigned)DXGI_FORMAT_R32G8X24_TYPELESS ||
+               src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     default:
         return false;
     }
@@ -119,9 +150,11 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
         mgpu::depthsel::init(on, follow);
         if (!follow)
             mgpu::diag::warn("[MGPU][R801] DepthFollowContract=0: the funnel may HOLD the first of two "
-                            "alternating declared handles. That copies a handle declared earlier; the state "
-                            "it was declared in is remembered, never assumed, and an unseen handle is "
-                            "refused. This is an A/B arm, not an accepted default on 0.6.0.");
+                            "alternating declared handles. The state used for a held handle is the one THIS "
+                            "route uses for it - DECLARED at the Streamline tag / FSR dispatch, but ASSUMED "
+                            "(DepthSourceState) at the DLSS evaluate - so a hold across a route switch is not "
+                            "safe. An unseen handle is refused. This is an A/B arm, not an accepted default "
+                            "on 0.6.0.");
         dsel = on ? 1 : 0;
     }
     if (dsel == 1)
@@ -305,6 +338,7 @@ void on_dlss_evaluate(void *cmd_list, unsigned long long depth, unsigned render_
                       unsigned depth_x, unsigned depth_y)
 {
     if (!wants_dlss() || cmd_list == nullptr || depth == 0ull) return;
+    note_declared_desc(depth);   // [DF-3] what the lane should be built from if it arms next
     job j{};
     j.cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list);
     j.res = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)depth);
@@ -318,6 +352,7 @@ void on_sl_tag(void *cmd_buffer, unsigned long long resource, unsigned declared_
 {
     const int m = g_mode.load(std::memory_order_relaxed);
     if (m < 2 || cmd_buffer == nullptr || resource == 0ull) return;
+    note_declared_desc(resource);   // [DF-3] this call is BT_DEPTH only (sl_tags.cpp), so it is the depth
     if (declared_state == 0xFFFFFFFFu)
     {
         g_attempts.fetch_add(1, std::memory_order_relaxed);
@@ -351,6 +386,7 @@ void on_sl_tag(void *cmd_buffer, unsigned long long resource, unsigned declared_
 void on_declared(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h)
 {
     if (!wants_fsr() || cmd_list == nullptr || resource == 0ull) return;
+    note_declared_desc(resource);   // [DF-3]
     job j{};
     j.cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list);
     j.res = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)resource);
@@ -361,5 +397,22 @@ void on_declared(void *cmd_list, unsigned long long resource, unsigned state, un
 }
 
 void note_sealed() { g_sealed.fetch_add(1, std::memory_order_relaxed); }
+
+// [DF-3] The description of the last depth the game declared, if it is no older than max_age_ms.
+// Used ONCE at arm to build the depth lane in the game's own format; returns false (and touches
+// nothing) when no declaration has been seen, which is every run with no depth source.
+bool declared_desc(unsigned long long &handle, unsigned &w, unsigned &h, unsigned &fmt, unsigned max_age_ms)
+{
+    handle = 0ull; w = 0u; h = 0u; fmt = 0u;
+    const unsigned long long tick = g_decl_tick.load(std::memory_order_relaxed);
+    if (tick == 0ull) return false;
+    const unsigned long long now = (unsigned long long)GetTickCount64();
+    if (now < tick || (now - tick) > (unsigned long long)max_age_ms) return false;
+    handle = g_decl_handle.load(std::memory_order_relaxed);
+    w = g_decl_w.load(std::memory_order_relaxed);
+    h = g_decl_h.load(std::memory_order_relaxed);
+    fmt = g_decl_fmt.load(std::memory_order_relaxed);
+    return handle != 0ull && w != 0u && h != 0u && fmt != 0u;
+}
 }   // namespace depthsrc
 }   // namespace mgpu

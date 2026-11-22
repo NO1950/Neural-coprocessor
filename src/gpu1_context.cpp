@@ -21748,10 +21748,40 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // Depth starts on its own 512 boundary because D3D12 placed footprints
         // require it, which is the same reason the colour payload starts at
         // SEAL_STRIDE rather than at sizeof(MgpuSeal).
-        if (s.depth_mode != 0 && depth_handle != 0)
+        // [DF-3, 2026-11-22] WHICH RESOURCE THE DEPTH LANE IS BUILT FROM.
+        //
+        // The lane's size AND FORMAT come from one depth resource (R30/R54/R60's rule: never write the
+        // shape down). By default that resource is the tap's, which is R32_FLOAT - and a depth the game
+        // declared as R32G8X24_TYPELESS (PBZ format 19, 8 bytes/texel) can never be copied into it.
+        // DepthLane=1 asks for the GAME's declared depth instead, when a depth source is on and a
+        // declaration is fresh: then lane, GPU1 textures and the copy all share one format family and
+        // the copy is legal. Frames without a declaration bring no new depth (the tap's copy is
+        // refused by the format guard and counted) - which is the honest state, not a substituted one.
+        unsigned long long lane_depth_handle = depth_handle;
+        if (s.depth_mode != 0 && ini_read_float("DepthLane", 0.0f) >= 0.5f)
+        {
+            unsigned long long dh = 0ull; unsigned dw = 0u, dhh = 0u, df = 0u;
+            if (mgpu::depthsrc::declared_desc(dh, dw, dhh, df, 500u))
+            {
+                lane_depth_handle = dh;
+                char ll[400];
+                snprintf(ll, sizeof ll,
+                         "[MGPU][R801b] DEPTH LANE from the GAME's declared depth, not the tap: 0x%llx %ux%u fmt=%u. "
+                         "The lane and its GPU1 textures are built in that format, so the declared copy is a "
+                         "same-family copy. Frames with no declaration take no new depth; the tap's copy is "
+                         "refused by the format guard, not silently converted.", dh, dw, dhh, df);
+                mgpu::diag::info(ll);
+            }
+            else
+            {
+                mgpu::diag::info("[MGPU][R801b] DepthLane=1 but no depth declaration was seen in the last 500 ms: "
+                                 "the lane is built from the tap, exactly as without the key.");
+            }
+        }
+        if (s.depth_mode != 0 && lane_depth_handle != 0)
         {
             ID3D12Resource *dsrc =
-                reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)depth_handle);
+                reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)lane_depth_handle);
             const D3D12_RESOURCE_DESC dd = dsrc->GetDesc();
             s.depth_w = (unsigned)dd.Width;
             s.depth_h = (unsigned)dd.Height;

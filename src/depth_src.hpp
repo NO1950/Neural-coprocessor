@@ -52,5 +52,12 @@ void on_sl_tag(void *cmd_buffer, unsigned long long resource, unsigned declared_
 void on_declared(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h);
 // gpu1 stream_on_finish_effects: a frame was sealed with the game's depth.
 void note_sealed();
+
+// [DF-3, 2026-11-22] The last depth the game declared, with the description it had at that moment
+// (w/h/fmt from GetDesc, read on the declaring thread). Returns false when nothing was declared
+// within max_age_ms. Used ONCE at arm: when DepthLane=1 the depth lane is sized from THIS resource
+// instead of the tap's, so a depth+stencil declaration (PBZ: format 19, 8 bytes/texel) has a lane
+// that can legally carry it. It does not touch, transition or keep the resource.
+bool declared_desc(unsigned long long &handle, unsigned &w, unsigned &h, unsigned &fmt, unsigned max_age_ms);
 }   // namespace depthsrc
 }   // namespace mgpu
