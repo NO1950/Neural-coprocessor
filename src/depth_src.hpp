@@ -53,13 +53,6 @@ void on_declared(void *cmd_list, unsigned long long resource, unsigned state, un
 // gpu1 stream_on_finish_effects: a frame was sealed with the game's depth.
 void note_sealed();
 
-// [DF-3, 2026-11-22] The last depth the game declared, with the description it had at that moment
-// (w/h/fmt from GetDesc, read on the declaring thread). Returns false when nothing was declared
-// within max_age_ms. Used ONCE at arm: when DepthLane=1 the depth lane is sized from THIS resource
-// instead of the tap's, so a depth+stencil declaration (PBZ: format 19, 8 bytes/texel) has a lane
-// that can legally carry it. It does not touch, transition or keep the resource.
-bool declared_desc(unsigned long long &handle, unsigned &w, unsigned &h, unsigned &fmt, unsigned max_age_ms);
-
 // [PORT R672, 2026-11-05 -> 0.6.0] THE DEPTH HALF OF THE CHAIN LINE. One struct, one call, so the
 // periodic [R672] CHAIN can say declared -> copied -> same -> sealed with the AGE of each, instead
 // of a conclusion resting on one counter from one side of the route.

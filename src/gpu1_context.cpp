@@ -15396,34 +15396,17 @@ namespace
         // became wrong.
         if (SUCCEEDED(h) && s.depth_mode != 0 && s.depth_w != 0 && s.depth_h != 0)
         {
-            // [DF-3b, 2026-11-22] THE CONSUMER TEXTURE'S FORMAT IS THE COPY's FORMAT, NOT THE
-            // RESOURCE'S. When the lane was built from a depth+stencil declaration (PBZ: format 19,
-            // R32G8X24_TYPELESS) the copyable footprint D3D12 hands back is the DEPTH PLANE -
-            // format 39 (R32_TYPELESS) at 4 bytes/texel, which is what the shared region holds.
-            // Creating this texture at 19 would make the GPU1 unpack copy a 4-byte footprint into an
-            // 8-byte texture: not a legal copy, and the consumer would read undefined depth. A
-            // typeless footprint format becomes R32_FLOAT for the view (same family, what NGX
-            // expects for depth); everything else keeps the resource's own format.
-            DXGI_FORMAT depth_view_fmt = (DXGI_FORMAT)s.depth_fp.Footprint.Format;
-            if (depth_view_fmt == DXGI_FORMAT_UNKNOWN) depth_view_fmt = (DXGI_FORMAT)s.depth_format;
-            if (depth_view_fmt == DXGI_FORMAT_R32_TYPELESS) depth_view_fmt = DXGI_FORMAT_R32_FLOAT;
-            {
-                char dl[300];
-                snprintf(dl, sizeof dl,
-                         "[MGPU][R801c] DEPTH CONSUMER TEXTURE: lane described as fmt=%u (pitch %u, %llu B/slot), "
-                         "copyable footprint fmt=%u, texture created as fmt=%u. The unpack copies the footprint; "
-                         "a texture at the lane's %u-byte description would not receive it.",
-                         s.depth_format, (unsigned)s.depth_fp.Footprint.RowPitch,
-                         (unsigned long long)s.depth_bytes, (unsigned)s.depth_fp.Footprint.Format,
-                         (unsigned)depth_view_fmt, (unsigned)s.depth_format);
-                mgpu::diag::info(dl);
-            }
-            g_depth_tex_fmt = (unsigned)depth_view_fmt;   // [PORT R672] what the chain line reports
-            h = make_tex(ndev, s.depth_w, s.depth_h, depth_view_fmt,
+            // [DF-3b REVERTED 2026-11-22 22:5x] Back to the author's rule: the consumer texture is
+            // created at the LANE's own format, and the lane's format is the arm resource's (the tap,
+            // R32_FLOAT). Depth delivered from the game's format-19 resource is made copyable by the
+            // format table, and the 4-byte footprint the device hands back is what the shared region
+            // holds; the lane stays 4-byte end to end, as it was on 0.5.1.
+            g_depth_tex_fmt = s.depth_format;   // [PORT R672] what the chain line reports
+            h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
                          D3D12_RESOURCE_FLAG_NONE,
                          D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[0]);
             if (SUCCEEDED(h))
-                h = make_tex(ndev, s.depth_w, s.depth_h, depth_view_fmt,
+                h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
                              D3D12_RESOURCE_FLAG_NONE,
                              D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[1]);
         }
@@ -21777,40 +21760,14 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // Depth starts on its own 512 boundary because D3D12 placed footprints
         // require it, which is the same reason the colour payload starts at
         // SEAL_STRIDE rather than at sizeof(MgpuSeal).
-        // [DF-3, 2026-11-22] WHICH RESOURCE THE DEPTH LANE IS BUILT FROM.
-        //
-        // The lane's size AND FORMAT come from one depth resource (R30/R54/R60's rule: never write the
-        // shape down). By default that resource is the tap's, which is R32_FLOAT - and a depth the game
-        // declared as R32G8X24_TYPELESS (PBZ format 19, 8 bytes/texel) can never be copied into it.
-        // DepthLane=1 asks for the GAME's declared depth instead, when a depth source is on and a
-        // declaration is fresh: then lane, GPU1 textures and the copy all share one format family and
-        // the copy is legal. Frames without a declaration bring no new depth (the tap's copy is
-        // refused by the format guard and counted) - which is the honest state, not a substituted one.
-        unsigned long long lane_depth_handle = depth_handle;
-        if (s.depth_mode != 0 && ini_read_float("DepthLane", 0.0f) >= 0.5f)
-        {
-            unsigned long long dh = 0ull; unsigned dw = 0u, dhh = 0u, df = 0u;
-            if (mgpu::depthsrc::declared_desc(dh, dw, dhh, df, 500u))
-            {
-                lane_depth_handle = dh;
-                char ll[400];
-                snprintf(ll, sizeof ll,
-                         "[MGPU][R801b] DEPTH LANE from the GAME's declared depth, not the tap: 0x%llx %ux%u fmt=%u. "
-                         "The lane and its GPU1 textures are built in that format, so the declared copy is a "
-                         "same-family copy. Frames with no declaration take no new depth; the tap's copy is "
-                         "refused by the format guard, not silently converted.", dh, dw, dhh, df);
-                mgpu::diag::info(ll);
-            }
-            else
-            {
-                mgpu::diag::info("[MGPU][R801b] DepthLane=1 but no depth declaration was seen in the last 500 ms: "
-                                 "the lane is built from the tap, exactly as without the key.");
-            }
-        }
-        if (s.depth_mode != 0 && lane_depth_handle != 0)
+        // [DF-3 REVERTED 2026-11-22 22:5x] The lane is built from the resource the ARM hands in (the
+        // tap), exactly as the author does. The declared depth is made copyable by the FORMAT TABLE
+        // (depth_src::same_family), not by rebuilding the lane: that is the route 0.5.1 ran for two
+        // days, and it keeps the lane's bytes/format consistent with everything else that reads it.
+        if (s.depth_mode != 0 && depth_handle != 0)
         {
             ID3D12Resource *dsrc =
-                reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)lane_depth_handle);
+                reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)depth_handle);
             const D3D12_RESOURCE_DESC dd = dsrc->GetDesc();
             s.depth_w = (unsigned)dd.Width;
             s.depth_h = (unsigned)dd.Height;
@@ -24228,7 +24185,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         snprintf(cl, sizeof cl,
                                  "[MGPU][R672] CHAIN f=%llu | DEPTH declared=0x%llx age=%ums copied=0x%llx route=%u age=%ums same=%d copies=%llu sealed=%llu | "
                                  "lane %ux%u fmt=%u footprint_fmt=%u pitch=%u bytes=%llu tex_fmt=%u | seal valid=%llu invalid=%llu | "
-                                 "MVEC declared=0x%llx copied=0x%llx same=%d | lane %ux%u fmt=%u bytes=%llu | lane_source=%s",
+                                 "MVEC declared=0x%llx copied=0x%llx same=%d | lane %ux%u fmt=%u bytes=%llu",
                                  f,
                                  dc.declared, dc.declared_age_ms, dc.copied, dc.route, dc.copied_age_ms,
                                  (dc.declared != 0ull && dc.declared == dc.copied) ? 1 : 0, dc.copies, dc.sealed,
@@ -24236,8 +24193,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                                  (unsigned)s.depth_fp.Footprint.RowPitch, (unsigned long long)s.depth_bytes, g_depth_tex_fmt,
                                  s.depth_seen_valid, s.depth_seen_invalid,
                                  mdecl, mcopy, (mdecl != 0ull && mdecl == mcopy) ? 1 : 0,
-                                 s.mvec_w, s.mvec_h, s.mvec_format, (unsigned long long)s.mvec_bytes2,
-                                 (ini_read_float("DepthLane", 0.0f) >= 0.5f) ? "declared-preferred" : "tap");
+                                 s.mvec_w, s.mvec_h, s.mvec_format, (unsigned long long)s.mvec_bytes2);
                         mgpu::diag::info(cl);
                     }
                 }

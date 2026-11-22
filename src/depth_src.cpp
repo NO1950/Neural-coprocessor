@@ -96,18 +96,23 @@ bool same_family(unsigned lane_fmt, unsigned src_fmt)
     switch ((DXGI_FORMAT)lane_fmt)
     {
     case DXGI_FORMAT_R32_FLOAT:
+        // [DF-3c, 2026-11-22] THE TABLE IS WIDENED, THE LANE IS NOT REBUILT. This is the change
+        // 0.5.1 ran with for two days (its same_depth_family accepted 19/20 into the R32_FLOAT
+        // lane): the game declares its depth as R32G8X24_TYPELESS (19), the DEVICE hands back a
+        // 4-byte copyable footprint for it (R32_TYPELESS, depth plane), so the copy into this
+        // 4-byte lane is what the API itself describes. The three names below are the same
+        // resource typed, typeless, and as its depth-plane view.
         return src_fmt == (unsigned)DXGI_FORMAT_R32_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT ||
-               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT;
+               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT ||
+               src_fmt == (unsigned)DXGI_FORMAT_R32G8X24_TYPELESS ||
+               src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     case DXGI_FORMAT_R16_UNORM:
         return src_fmt == (unsigned)DXGI_FORMAT_R16_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D16_UNORM ||
                src_fmt == (unsigned)DXGI_FORMAT_R16_UNORM;
     case DXGI_FORMAT_R16_FLOAT:
         return src_fmt == (unsigned)DXGI_FORMAT_R16_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_R16_FLOAT;
-    // [DF-3, 2026-11-22] THE DEPTH+STENCIL FAMILY. PBZ declares its depth as format 19
-    // (R32G8X24_TYPELESS: the 32-bit depth plane plus an 8-bit stencil plane, 8 bytes/texel). A lane
-    // built in that family can carry it bit for bit; a 4-byte R32_FLOAT lane cannot and this
-    // function is right to refuse it there. These three are the same resource seen typed, typeless
-    // and as the depth-plane view - D3D12 allows copies between them. NOT a width test.
+    // A lane built in the depth+stencil family accepts only that family.
     case DXGI_FORMAT_R32G8X24_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
         return src_fmt == (unsigned)DXGI_FORMAT_R32G8X24_TYPELESS ||
@@ -345,7 +350,7 @@ void on_dlss_evaluate(void *cmd_list, unsigned long long depth, unsigned render_
                       unsigned depth_x, unsigned depth_y)
 {
     if (!wants_dlss() || cmd_list == nullptr || depth == 0ull) return;
-    note_declared_desc(depth);   // [DF-3] what the lane should be built from if it arms next
+    note_declared_desc(depth);   // [PORT R672] declared end of the chain
     job j{};
     j.cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list);
     j.res = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)depth);
@@ -359,7 +364,7 @@ void on_sl_tag(void *cmd_buffer, unsigned long long resource, unsigned declared_
 {
     const int m = g_mode.load(std::memory_order_relaxed);
     if (m < 2 || cmd_buffer == nullptr || resource == 0ull) return;
-    note_declared_desc(resource);   // [DF-3] this call is BT_DEPTH only (sl_tags.cpp), so it is the depth
+    note_declared_desc(resource);   // [PORT R672] BT_DEPTH only (sl_tags.cpp)
     if (declared_state == 0xFFFFFFFFu)
     {
         g_attempts.fetch_add(1, std::memory_order_relaxed);
@@ -393,7 +398,7 @@ void on_sl_tag(void *cmd_buffer, unsigned long long resource, unsigned declared_
 void on_declared(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h)
 {
     if (!wants_fsr() || cmd_list == nullptr || resource == 0ull) return;
-    note_declared_desc(resource);   // [DF-3]
+    note_declared_desc(resource);   // [PORT R672]
     job j{};
     j.cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list);
     j.res = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)resource);
@@ -404,23 +409,6 @@ void on_declared(void *cmd_list, unsigned long long resource, unsigned state, un
 }
 
 void note_sealed() { g_sealed.fetch_add(1, std::memory_order_relaxed); }
-
-// [DF-3] The description of the last depth the game declared, if it is no older than max_age_ms.
-// Used ONCE at arm to build the depth lane in the game's own format; returns false (and touches
-// nothing) when no declaration has been seen, which is every run with no depth source.
-bool declared_desc(unsigned long long &handle, unsigned &w, unsigned &h, unsigned &fmt, unsigned max_age_ms)
-{
-    handle = 0ull; w = 0u; h = 0u; fmt = 0u;
-    const unsigned long long tick = g_decl_tick.load(std::memory_order_relaxed);
-    if (tick == 0ull) return false;
-    const unsigned long long now = (unsigned long long)GetTickCount64();
-    if (now < tick || (now - tick) > (unsigned long long)max_age_ms) return false;
-    handle = g_decl_handle.load(std::memory_order_relaxed);
-    w = g_decl_w.load(std::memory_order_relaxed);
-    h = g_decl_h.load(std::memory_order_relaxed);
-    fmt = g_decl_fmt.load(std::memory_order_relaxed);
-    return handle != 0ull && w != 0u && h != 0u && fmt != 0u;
-}
 
 // [PORT R672] the depth half of the chain line: what the game declared, what actually got copied,
 // and the age of each, so "not copied" can be told apart from "copied something else" and from
