@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "depth_src.hpp"
+#include "depth_sel.hpp"      // [PORT DF-2] the depth funnel: [R801], contract-only, read-only on this cut
 #include "diag.hpp"
 #include "gpu1_context.hpp"   // stream_depth_from_game, depth_lane_t
 #include "mgpu_ini_parser.hpp"
@@ -102,6 +103,45 @@ void say_once(std::atomic<bool> &flag, const char *text)
 bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
 {
     job &j = *static_cast<job *>(ctx);
+
+    // [PORT DF-2, 2026-11-21 -> 0.6.0, 2026-11-22] THE DEPTH FUNNEL'S DECISION POINT.
+    //
+    // The declared handle, its extent/format and the state the game declared for it are all in
+    // hand here, which is exactly what depthsel::decide() consumes. With DepthFollowContract=1
+    // (the default) the answer IS the declared handle, so this block cannot change which depth
+    // is copied; it adds the [R801] accounting and the place where the A/B hold (follow=0) can
+    // be measured. No wait, no GetDesc on anything but the handle this route declared.
+    static int dsel = -1;
+    if (dsel < 0)
+    {
+        const bool on = (mgpu::gpu1::ui_ini_read("DepthFunnel", 1) != 0);
+        const bool follow = (mgpu::gpu1::ui_ini_read("DepthFollowContract", 1) != 0);
+        mgpu::depthsel::init(on, follow);
+        if (!follow)
+            mgpu::diag::warn("[MGPU][R801] DepthFollowContract=0: the funnel may HOLD the first of two "
+                            "alternating declared handles. That copies a handle declared earlier; the state "
+                            "it was declared in is remembered, never assumed, and an unseen handle is "
+                            "refused. This is an A/B arm, not an accepted default on 0.6.0.");
+        dsel = on ? 1 : 0;
+    }
+    if (dsel == 1)
+    {
+        const D3D12_RESOURCE_DESC d0 = j.res->GetDesc();
+        const char *route = (j.route == 1) ? "dlss-evaluate" : (j.route == 3) ? "fsr-dispatch" : "sl-tag";
+        unsigned long long out_handle = 0ull;
+        unsigned out_state = j.state;
+        if (!mgpu::depthsel::decide((unsigned long long)(uintptr_t)j.res, (unsigned)d0.Width, d0.Height,
+                                    (unsigned)d0.Format, j.state, route, out_handle, out_state))
+            return false;   // NONE: this frame takes the tap, exactly as when no source landed
+        if (out_handle != (unsigned long long)(uintptr_t)j.res)
+        {
+            // Only reachable with DepthFollowContract=0. The held handle is one the game declared
+            // (and whose declared state was recorded) - never a guess.
+            j.res = reinterpret_cast<ID3D12Resource *>((uintptr_t)out_handle);
+            j.state = out_state;
+        }
+    }
+
     const D3D12_RESOURCE_DESC d = j.res->GetDesc();
     char l[420];
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1u)

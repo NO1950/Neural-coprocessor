@@ -22854,11 +22854,7 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         if (vfunnel_key < 0)
         {
             vfunnel_key = (ui_ini_read("MVecFunnel", 1) != 0) ? 1 : 0;
-            mgpu::mvecsel::init(vfunnel_key == 1);
-            if (vfunnel_key == 1)
-                mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL read-only: the lane copies the handle the game "
-                                 "declares for THIS frame. The funnel ranks for the log; it never replaces the "
-                                 "declaration (transport-only rule, 2026-11-21).");
+            mgpu::mvecsel::init(vfunnel_key == 1);   // print ONE armed line, from init() in mvec_sel.hpp
         }
         if (vfunnel_key == 1 && mvec_handle != 0ull)
         {
