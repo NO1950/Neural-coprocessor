@@ -1013,7 +1013,11 @@ bool handoff(float r, float g, float b)
     }
     g_cv.notify_one();
     const unsigned long long n = g_handoffs.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-    if (n % 1200ull == 0ull)
+    // [PORT v2 gauge, 2026-11-23] 300, NOT 1200. The 0.5.1 cadence prints one line per
+    // ~24 s of source frames, and a PBZ test run is 60-90 s, so a run carries one line and
+    // it lands in the start-up window. 300 gives one every ~6 s. The cadence of a counter
+    // line is a gauge, not behaviour: nothing below this line changes.
+    if (n % 300ull == 0ull)
     {
         char l[520];
         snprintf(l, sizeof l, "[MGPU][R341] FrameGen=4 after %llu handoffs: generated %llu | presented gen %llu real %llu | dropped (thread busy) %llu | "
