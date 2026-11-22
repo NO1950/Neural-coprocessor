@@ -28214,10 +28214,22 @@ void stream_poll()
                                          depth_here ? s.tex_depth[ii] : nullptr, s.tex_in[ii], mv_el_frame, f,
                                          (use_cq && s.cqf != nullptr) ? s.cqf : nullptr, (unsigned long long)f);
                     const long long r388_f0 = mgpu::fginstr::lock_t0();   // R388: frame generation's share of this hold
+                    // ---- [PORT-1:1 2026-11-23] THE KEEP, RESTORED VERBATIM FROM 0.5.1's CALL SITE ----
+                    //
+                    // nc-051 gpu1_context.cpp:30267/30286 passes the lane's KEEP when this frame has no fresh
+                    // vectors:   keep_fresh = (tex_mvec_keep != nullptr && mvec_keep_f != 0 && f >= mvec_keep_f);
+                    //           record(..., mvec_here ? tex_mvec_r[ii] : (keep_fresh ? tex_mvec_keep : nullptr), ...)
+                    // 0.6.0's call site passed nullptr instead, so on every frame the seal called "no vectors" the
+                    // module did ++g_nomv and returned: DLSS-G generated nothing that frame and the cadence
+                    // alternated 2x / 1x. Measured on the control run, SAME module code on both sides:
+                    //   0.5.1: skipped no vectors/depth 0,    generated 3599/3600 = 99.97%   (the run that does not flicker)
+                    //   0.6.0: skipped no vectors/depth 580,  generated 2116/2700 = 78%      (the run that flickers)
+                    // This is 0.5.1's line, restored.
+                    const bool keep_fresh = (s.tex_mvec_keep != nullptr && s.mvec_keep_f != 0ull && f >= s.mvec_keep_f);
                     mgpu::fgx::record(s.nl, s.nr_final,
-                                     mvec_here ? s.tex_mvec_r[ii] : nullptr,
-                                     depth_here ? s.tex_depth[ii] : nullptr,
-                                     mv_el_frame, f);
+                                                     mvec_here ? s.tex_mvec_r[ii] : (keep_fresh ? s.tex_mvec_keep : nullptr),
+                                                     depth_here ? s.tex_depth[ii] : nullptr,
+                                                     mv_el_frame, f);
                     if (r388_f0 != 0) mgpu::fginstr::fg_recorded(r388_f0);
                 }
                 if (!s.profile)
