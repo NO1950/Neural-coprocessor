@@ -48,6 +48,7 @@
 #include "chain_colour_space.hpp"   // R345 (Knownmind, H1): ChainColorSpace, absent = no call
 #include "calibrator.hpp"   // R104: jitter compensation
 #include "mgpu_ini_parser.hpp"
+#include "mvec_zero_probe.hpp"   // [PORT R486/R811] content statistics of the DELIVERED vector/depth pack
 #include "screen.hpp"   // R108: the idle screen. Compiled since R108, called since V26.
 #include "sl_probe.hpp"   // SL1: is our own device an SL proxy
 #include "t119_keys.hpp"         // R300 (T1.19): Dom's keys, every one absent = off
@@ -10718,6 +10719,16 @@ namespace
         unsigned dp_n = 0;                      // probes completed (3 max)
         unsigned dp_agree = 0, dp_disagree = 0;
         bool dp_written = false;                // the ini was corrected this session
+        // [PORT R486/R811] 2026-11-19: periodic read-only content samples of the
+        // pack the consumer reads. Same shape as vp_rb: one READBACK buffer, copy
+        // on the transport list, map the next frame (0.6.0 already maps vp_rb
+        // without a fence wait - this follows that pattern).
+        ID3D12Resource *z_rb = nullptr;         // R486: mvec_bytes2, READBACK
+        bool z_pending = false;
+        unsigned long long z_f = 0ull;
+        ID3D12Resource *zd_rb = nullptr;        // R811: depth_bytes, READBACK
+        bool zd_pending = false;
+        unsigned long long zd_f = 0ull;
 
         // R58 risk B. The shipped code sets DLSSNR.DepthInverted to 0 and this
         // title is UE5, which renders reversed-Z: R56 measured depth clustered
@@ -12212,6 +12223,10 @@ namespace {
         g_mv_cand_req.store(-1, std::memory_order_relaxed);   // R278f
         for (int i = 0; i < 4; ++i) { s.cp_kx_votes[i] = 0; s.cp_ky_votes[i] = 0; }   // R278b: 4 buckets
         if (s.vp_rb != nullptr) { s.vp_rb->Release(); s.vp_rb = nullptr; }   // R257
+        if (s.z_rb != nullptr) { s.z_rb->Release(); s.z_rb = nullptr; }      // [PORT R486]
+        s.z_pending = false; s.z_f = 0ull;
+        if (s.zd_rb != nullptr) { s.zd_rb->Release(); s.zd_rb = nullptr; }   // [PORT R811]
+        s.zd_pending = false; s.zd_f = 0ull;
         if (s.r315_rb != nullptr) { s.r315_rb->Release(); s.r315_rb = nullptr; }   // R315b
         s.r315_rb_pending = false; s.mvec2_off = 0;
         g_r315_phase.store(R315_WINDOW, std::memory_order_relaxed);
@@ -26132,6 +26147,56 @@ void stream_poll()
                     }
                 }
 
+                // [PORT R486/R811] 2026-11-19: drain the previous content sample.
+                // Read-only: it maps a READBACK buffer and logs; it touches no source,
+                // no bind and no gate. Mapped the frame after the copy was recorded,
+                // exactly as the R257 block below does.
+                if (s.z_pending && s.z_rb != nullptr)
+                {
+                    s.z_pending = false;
+                    unsigned char *pm = nullptr;
+                    D3D12_RANGE rr{ 0, (SIZE_T)s.mvec_bytes2 };
+                    if (SUCCEEDED(s.z_rb->Map(0, &rr, (void **)&pm)) && pm != nullptr)
+                    {
+                        const mgpu::mzero::stats st = mgpu::mzero::sample(
+                            pm, (unsigned)s.mvec_fp2.Footprint.RowPitch, s.mvec_w, s.mvec_h, s.mvec_format);
+                        D3D12_RANGE none{ 0, 0 }; s.z_rb->Unmap(0, &none);
+                        if (st.n != 0u)
+                        {
+                            char zl[380];
+                            snprintf(zl, sizeof zl,
+                                     "[MGPU][R486] mvec ZERO f=%llu | window %ux%u fmt=%u | zero=%.1f%% | |x| mean=%.4f "
+                                     "| |y| mean=%.4f | peak=%.3f | nan=%u of %u | READ-ONLY: the pack the consumer reads",
+                                     s.z_f, s.mvec_w, s.mvec_h, s.mvec_format, st.zero_pct, st.mean_abs_x,
+                                     st.mean_abs_y, st.max_mag, st.nan_count, st.n);
+                            mgpu::diag::info(zl);
+                        }
+                    }
+                }
+                if (s.zd_pending && s.zd_rb != nullptr)
+                {
+                    s.zd_pending = false;
+                    unsigned char *pm = nullptr;
+                    D3D12_RANGE rr{ 0, (SIZE_T)s.depth_bytes };
+                    if (SUCCEEDED(s.zd_rb->Map(0, &rr, (void **)&pm)) && pm != nullptr)
+                    {
+                        const mgpu::mzero::scalar_stats st = mgpu::mzero::sample_scalar(
+                            pm, (unsigned)s.depth_fp.Footprint.RowPitch, s.depth_w, s.depth_h, s.depth_format);
+                        D3D12_RANGE none{ 0, 0 }; s.zd_rb->Unmap(0, &none);
+                        if (st.n != 0u)
+                        {
+                            char dl[380];
+                            snprintf(dl, sizeof dl,
+                                     "[MGPU][R811] depth ZERO f=%llu | window %ux%u fmt=%u | zero=%.1f%% | min=%.6f "
+                                     "max=%.6f mean=%.6f | constant_plane=%s | nan=%u of %u | READ-ONLY",
+                                     s.zd_f, s.depth_w, s.depth_h, s.depth_format, st.zero_pct, st.min_v, st.max_v,
+                                     st.mean, (std::fabs(st.max_v - st.min_v) < 1e-9) ? "YES (suspicious)" : "no",
+                                     st.nan_count, st.n);
+                            mgpu::diag::info(dl);
+                        }
+                    }
+                }
+
                 // R257: read last frame's vector probe, then record this frame's.
                 if (s.vp_pending && s.vp_rb != nullptr)
                 {
@@ -26366,6 +26431,60 @@ void stream_poll()
                         {
                             s.nl->CopyBufferRegion(s.dp_rb, 0, s.nxfer, slot_off + s.depth_off, s.depth_bytes);
                             s.dp_pending = true;
+                        }
+                    }
+                }
+                // [PORT R486/R811] 2026-11-19: record this frame's content sample.
+                // Same batch, same readback pattern as R257 above; keys default off,
+                // so a build without them behaves exactly as before.
+                {
+                    static int on = -1, don = -1;
+                    static unsigned long long every = 60ull, z_next = 0ull, zd_next = 0ull;
+                    if (on < 0)
+                    {
+                        on  = (ini_read_float("MVecZeroProbe", 0.0f) >= 0.5f) ? 1 : 0;
+                        don = (ini_read_float("DepthZeroProbe", 0.0f) >= 0.5f) ? 1 : 0;
+                        float ev = ini_read_float("MVecZeroEvery", 60.0f);
+                        if (ev < 10.0f) ev = 10.0f;
+                        if (ev > 600.0f) ev = 600.0f;
+                        every = (unsigned long long)ev;
+                        if (on)
+                        {
+                            char bl[260];
+                            snprintf(bl, sizeof bl, "[MGPU][R486] MVecZeroProbe=1: every %llu source frames a window of the "
+                                     "DELIVERED vector pack is read back and its content logged. Read-only: no source, no bind, "
+                                     "no gate is touched.", every);
+                            mgpu::diag::info(bl);
+                        }
+                        if (don)
+                        {
+                            char bl[260];
+                            snprintf(bl, sizeof bl, "[MGPU][R811] DepthZeroProbe=1: every %llu source frames a window of the "
+                                     "DELIVERED depth pack is read back and its range logged. Read-only.", every);
+                            mgpu::diag::info(bl);
+                        }
+                    }
+                    if (s.nl != nullptr)
+                    {
+                        if (on == 1 && s.mvec_bytes2 != 0 && f >= z_next && !s.z_pending)
+                        {
+                            if (s.z_rb == nullptr && s.ndev_b != nullptr)
+                                (void)make_buf(s.ndev_b, s.mvec_bytes2, D3D12_HEAP_TYPE_READBACK, &s.z_rb);
+                            if (s.z_rb != nullptr)
+                            {
+                                s.nl->CopyBufferRegion(s.z_rb, 0, s.nxfer, slot_off + s.mvec_off, s.mvec_bytes2);
+                                s.z_pending = true; s.z_f = f; z_next = f + every;
+                            }
+                        }
+                        if (don == 1 && s.depth_bytes != 0 && f >= zd_next && !s.zd_pending)
+                        {
+                            if (s.zd_rb == nullptr && s.ndev_b != nullptr)
+                                (void)make_buf(s.ndev_b, s.depth_bytes, D3D12_HEAP_TYPE_READBACK, &s.zd_rb);
+                            if (s.zd_rb != nullptr)
+                            {
+                                s.nl->CopyBufferRegion(s.zd_rb, 0, s.nxfer, slot_off + s.depth_off, s.depth_bytes);
+                                s.zd_pending = true; s.zd_f = f; zd_next = f + every;
+                            }
                         }
                     }
                 }
