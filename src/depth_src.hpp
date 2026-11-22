@@ -59,5 +59,16 @@ void note_sealed();
 // instead of the tap's, so a depth+stencil declaration (PBZ: format 19, 8 bytes/texel) has a lane
 // that can legally carry it. It does not touch, transition or keep the resource.
 bool declared_desc(unsigned long long &handle, unsigned &w, unsigned &h, unsigned &fmt, unsigned max_age_ms);
+
+// [PORT R672, 2026-11-05 -> 0.6.0] THE DEPTH HALF OF THE CHAIN LINE. One struct, one call, so the
+// periodic [R672] CHAIN can say declared -> copied -> same -> sealed with the AGE of each, instead
+// of a conclusion resting on one counter from one side of the route.
+struct chain_info
+{
+    unsigned long long declared = 0ull, copied = 0ull;
+    unsigned declared_age_ms = 0xFFFFFFFFu, copied_age_ms = 0xFFFFFFFFu, route = 0u;
+    unsigned long long attempts = 0ull, copies = 0ull, sealed = 0ull;
+};
+void chain(chain_info &out);
 }   // namespace depthsrc
 }   // namespace mgpu

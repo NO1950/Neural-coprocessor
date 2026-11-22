@@ -36,6 +36,9 @@ std::atomic<bool> g_said_fmt{false}, g_said_size{false}, g_said_ms{false}, g_sai
 // thread at arm. The age bound is what keeps a stale declaration from sizing a lane.
 std::atomic<unsigned long long> g_decl_handle{0ull}, g_decl_tick{0ull};
 std::atomic<unsigned> g_decl_w{0u}, g_decl_h{0u}, g_decl_fmt{0u};
+// [PORT R672] the copy that actually landed: which resource, from which route, and when.
+std::atomic<unsigned long long> g_copy_handle{0ull}, g_copy_tick{0ull};
+std::atomic<unsigned> g_copy_route{0u};
 
 void note_declared_desc(unsigned long long res)
 {
@@ -268,6 +271,10 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
                  ln.slot, ln.width, ln.height);
         mgpu::diag::info(l);
     }
+    // [PORT R672] the copy landed: this is the "copied" end of the chain, with its own age.
+    g_copy_handle.store((unsigned long long)(uintptr_t)j.res, std::memory_order_relaxed);
+    g_copy_route.store((unsigned)j.route, std::memory_order_relaxed);
+    g_copy_tick.store((unsigned long long)GetTickCount64(), std::memory_order_relaxed);
     return true;
 }
 
@@ -413,6 +420,25 @@ bool declared_desc(unsigned long long &handle, unsigned &w, unsigned &h, unsigne
     h = g_decl_h.load(std::memory_order_relaxed);
     fmt = g_decl_fmt.load(std::memory_order_relaxed);
     return handle != 0ull && w != 0u && h != 0u && fmt != 0u;
+}
+
+// [PORT R672] the depth half of the chain line: what the game declared, what actually got copied,
+// and the age of each, so "not copied" can be told apart from "copied something else" and from
+// "copied nothing within the last second".
+void chain(chain_info &out)
+{
+    out = chain_info{};
+    const unsigned long long now = (unsigned long long)GetTickCount64();
+    const unsigned long long dt = g_decl_tick.load(std::memory_order_relaxed);
+    const unsigned long long ct = g_copy_tick.load(std::memory_order_relaxed);
+    out.declared = g_decl_handle.load(std::memory_order_relaxed);
+    out.copied = g_copy_handle.load(std::memory_order_relaxed);
+    out.route = g_copy_route.load(std::memory_order_relaxed);
+    out.declared_age_ms = (dt != 0ull && now >= dt) ? (unsigned)(now - dt) : 0xFFFFFFFFu;
+    out.copied_age_ms = (ct != 0ull && now >= ct) ? (unsigned)(now - ct) : 0xFFFFFFFFu;
+    out.attempts = g_attempts.load(std::memory_order_relaxed);
+    out.copies = g_copies.load(std::memory_order_relaxed);
+    out.sealed = g_sealed.load(std::memory_order_relaxed);
 }
 }   // namespace depthsrc
 }   // namespace mgpu

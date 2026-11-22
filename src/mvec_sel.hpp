@@ -99,6 +99,8 @@ std::uint64_t g_skipped_decl = 0ull;
 
 // printed verdicts, so [R486d] fires on change and not per frame
 std::uint64_t g_last_pick = ~0ull;
+// [PORT R672] the last handle the game DECLARED (not the pick), for the chain line.
+std::atomic<std::uint64_t> g_last_decl{0ull};
 unsigned g_last_unit = 99u;
 std::uint64_t g_lines = 0ull, g_changes = 0ull;
 std::uint64_t g_last_totals_f = ~0ull;   // [DF-14] frame of the last totals line (f==0 must not flood)
@@ -168,6 +170,10 @@ inline void init(bool on)
 
 inline bool on() { return g_on.load(std::memory_order_relaxed); }
 
+// [PORT R672] the handle the game declared on the last call. The chain line needs the "declared"
+// end of the vector route without re-reading the table; one relaxed load.
+inline std::uint64_t last_declared() { return g_last_decl.load(std::memory_order_relaxed); }
+
 // [DF-13c] The format of an identity, by handle. No delivery path substitutes any more (DF-14);
 // kept because the validator's next slice needs the same lookup when it refuses a declaration.
 inline unsigned pick_fmt(std::uint64_t h)
@@ -222,6 +228,7 @@ inline void note_declared(std::uint64_t h, unsigned w, unsigned hh, unsigned fmt
         r->unit = 0u; r->evidence = 0u; r->zero_pct = 0u; r->mean_milli = 0u;
     }
     r->last_f = f;
+    g_last_decl.store(h, std::memory_order_relaxed);   // [PORT R672] the declared end of the chain
 }
 
 // Called from the content probe with what it just measured for this handle.

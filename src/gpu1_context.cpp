@@ -2913,6 +2913,12 @@ namespace
     }
 
 
+    // [PORT R672] the format the depth CONSUMER texture was actually created with. Written once at
+    // arm and read by the chain line; it is NOT the same number as s.depth_format when the lane was
+    // built from a depth+stencil declaration (the R801c line prints both).
+    unsigned g_depth_tex_fmt = 0u;
+
+
     // P7.8: THE NEURAL TEXTURES MUST NOT BE _SRGB, AND THE PRESENT CHAIN MUST.
     //
     // Cyberpunk 2077 renders to DXGI 28, R8G8B8A8_UNORM_SRGB. The Blood of
@@ -15412,6 +15418,7 @@ namespace
                          (unsigned)depth_view_fmt, (unsigned)s.depth_format);
                 mgpu::diag::info(dl);
             }
+            g_depth_tex_fmt = (unsigned)depth_view_fmt;   // [PORT R672] what the chain line reports
             h = make_tex(ndev, s.depth_w, s.depth_h, depth_view_fmt,
                          D3D12_RESOURCE_FLAG_NONE,
                          D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[0]);
@@ -24198,6 +24205,42 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 }
                 else if ((got.depth_valid != 0u) != r331_depth_in_slot(s, slot, f))
                     ++s.depth_flag_disagree;
+
+                // [PORT R672, 2026-11-05 -> 0.6.0, 2026-11-22] THE CHAIN LINE, ONCE A SECOND.
+                //
+                // A conclusion about "is the depth/vector delivered" used to rest on ONE counter from
+                // ONE side of the route. This joins the route into one line: what the game declared,
+                // what was actually copied, whether they are the same, the lane the bytes went into,
+                // the texture the consumer got, and the seal's own verdict - each with its age, so
+                // "not copied" cannot be confused with "copied something else" or "copied a while ago".
+                // It reads state only; nothing here changes a frame.
+                {
+                    static unsigned long long chain_ms = 0ull;
+                    const unsigned long long now_ms = GetTickCount64();
+                    if (chain_ms == 0ull || now_ms - chain_ms >= 1000ull)
+                    {
+                        chain_ms = now_ms;
+                        mgpu::depthsrc::chain_info dc{};
+                        mgpu::depthsrc::chain(dc);
+                        const unsigned long long mdecl = mgpu::mvecsel::last_declared();
+                        const unsigned long long mcopy = s.mvec_last_src.load(std::memory_order_relaxed);
+                        char cl[1000];
+                        snprintf(cl, sizeof cl,
+                                 "[MGPU][R672] CHAIN f=%llu | DEPTH declared=0x%llx age=%ums copied=0x%llx route=%u age=%ums same=%d copies=%llu sealed=%llu | "
+                                 "lane %ux%u fmt=%u footprint_fmt=%u pitch=%u bytes=%llu tex_fmt=%u | seal valid=%llu invalid=%llu | "
+                                 "MVEC declared=0x%llx copied=0x%llx same=%d | lane %ux%u fmt=%u bytes=%llu | lane_source=%s",
+                                 f,
+                                 dc.declared, dc.declared_age_ms, dc.copied, dc.route, dc.copied_age_ms,
+                                 (dc.declared != 0ull && dc.declared == dc.copied) ? 1 : 0, dc.copies, dc.sealed,
+                                 s.depth_w, s.depth_h, s.depth_format, (unsigned)s.depth_fp.Footprint.Format,
+                                 (unsigned)s.depth_fp.Footprint.RowPitch, (unsigned long long)s.depth_bytes, g_depth_tex_fmt,
+                                 s.depth_seen_valid, s.depth_seen_invalid,
+                                 mdecl, mcopy, (mdecl != 0ull && mdecl == mcopy) ? 1 : 0,
+                                 s.mvec_w, s.mvec_h, s.mvec_format, (unsigned long long)s.mvec_bytes2,
+                                 (ini_read_float("DepthLane", 0.0f) >= 0.5f) ? "declared-preferred" : "tap");
+                        mgpu::diag::info(cl);
+                    }
+                }
 
                 // Periodic, because Frames=0 runs print no summary and a
                 // transport nobody can see the state of is a transport nobody
