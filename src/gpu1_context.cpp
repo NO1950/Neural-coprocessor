@@ -10325,6 +10325,19 @@ namespace
         // Made atomic, they need no lock at all, and the small mutex below is
         // left with exactly one job.
         std::atomic<unsigned char> mvec_slot_valid[RING] = {};
+        // [C2 / O6] WHICH HANDLE EACH SLOT'S COPY CAME FROM. The content sample must describe
+        // THE SLOT'S LAST WRITER, not the calibrator's last declared handle - audit O6/V8: the old
+        // reading was attached to the scene handle and certified a false verdict.
+        std::atomic<unsigned long long> mvec_slot_src[RING] = {};
+        // [C2] the content sample: our own readback of the delivered region, on our own cadence.
+        // Same source (s.nxfer) and same decoder as [R257], separate buffer so the author's 3-shot
+        // probe keeps its semantics and the two can never overwrite each other's pending copy.
+        ID3D12Resource *zw_rb = nullptr;
+        bool zw_pending = false;
+        unsigned zw_n = 0;
+        unsigned long long zw_f = 0ull;
+        unsigned long long zw_src = 0ull;
+        unsigned long long mvec_gate_skips = 0ull;   // [C2b] frames the validity gate refused
         // R382 (N01950's [R139b]; written only with NgxHook / FfxHook): the buffer of the last copy into the vector lane.
         std::atomic<unsigned long long> mvec_last_src{0};
         // ---- R331 (MVecSealValid=1): VALIDITY DECIDED WITH THE SEAL, NOT READ LIVE ----
@@ -12220,6 +12233,7 @@ namespace {
         g_mv_cand_req.store(-1, std::memory_order_relaxed);   // R278f
         for (int i = 0; i < 4; ++i) { s.cp_kx_votes[i] = 0; s.cp_ky_votes[i] = 0; }   // R278b: 4 buckets
         if (s.vp_rb != nullptr) { s.vp_rb->Release(); s.vp_rb = nullptr; }   // R257
+        if (s.zw_rb != nullptr) { s.zw_rb->Release(); s.zw_rb = nullptr; }   // [C2]
         if (s.r315_rb != nullptr) { s.r315_rb->Release(); s.r315_rb = nullptr; }   // R315b
         s.r315_rb_pending = false; s.mvec2_off = 0;
         g_r315_phase.store(R315_WINDOW, std::memory_order_relaxed);
@@ -22843,8 +22857,11 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         static int vfunnel_key = -1;
         if (vfunnel_key < 0)
         {
-            vfunnel_key = (ui_ini_read("MVecFunnel", 1) != 0) ? 1 : 0;
-            mgpu::mvecsel::init(vfunnel_key == 1);   // prints ONE armed line by itself
+            // [C2] ONE KEY, THREE MODES: 0 off, 1 read-only, 2 read-only + validity gate.
+            // No per-layer keys: the whole structure is governed by this one number.
+            vfunnel_key = ui_ini_read("MVecFunnel", 1);
+            if (vfunnel_key < 0) vfunnel_key = 0;
+            mgpu::mvecsel::init(vfunnel_key);   // prints ONE armed line (with the mode) by itself
             if (vfunnel_key == 1)
             {
                 static int vfunnel_pick = -1;
@@ -22855,7 +22872,7 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
                                      "transport-only rule (2026-11-21). This slice has no delivery path.");
             }
         }
-        if (vfunnel_key == 1 && mvec_handle != 0ull)
+        if (vfunnel_key >= 1 && mvec_handle != 0ull)
         {
             const unsigned long long vf = s.produced_a.load(std::memory_order_acquire);
             unsigned dw = s.mvec_w, dh = s.mvec_h, df = s.mvec_format;
@@ -22869,6 +22886,23 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         }
     }
 
+
+    // ---- [C2b 2026-11-23] THE VALIDITY GATE (MVecFunnel >= 2 ONLY) ----
+    //
+    // The declared field is measured elsewhere (the [R486] sample); this is the one place the answer
+    // is allowed to change a frame, and the only thing it can do is NOT COPY. The handle is not
+    // substituted, the value is not rescaled: the slot simply stays invalid, the seal says so, and
+    // the consumer is handed NONE - the rule the depth lane has followed since R61.
+    //
+    // Measured 2026-11-23: the same declared handle read zero=73% with 72.9% of its texels identical
+    // to one value, i.e. a CLEARED buffer, transported as if it were motion. That class is what this
+    // refuses. Unknown content never gates: absence of a measurement is not evidence against a field.
+    if (mgpu::mvecsel::mode() >= 2 && mvec_handle != 0ull && mgpu::mvecsel::refusal(mvec_handle))
+    {
+        ++s.mvec_gate_skips;
+        mgpu::mvecsel::note_gate_skip(mvec_handle);
+        return;
+    }
 
     // ---- try_lock, AND THIS IS A DELIBERATE TRADE ----
     //
@@ -23023,6 +23057,7 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         if (t_tap_copy_scope) ++s.mvec_copies_tap;   // R280o: same point, same condition, so tap <= copies
         else ++s.mvec_copies_own;                     // R289: counted directly - no subtraction, no fake delivery
     }
+    s.mvec_slot_src[slot].store(mvec_handle, std::memory_order_relaxed);   // [C2/O6] the slot's writer
     s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
     if (mgpu::altngx::wanted() || mgpu::altffx::wanted()) s.mvec_last_src.store(mvec_handle, std::memory_order_relaxed);   // R382: two relaxed loads when the path is off
     // D2.0 NR step one: record that this slot got its copy. Off: one load.
@@ -26189,6 +26224,36 @@ void stream_poll()
                     }
                 }
 
+                // ---- [C2 2026-11-23] THE CONTENT SAMPLE THE SIEVE NEEDS ----
+                //
+                // Same source and same decoder as [R257] (s.nxfer -> a READBACK buffer, vec_probe_eval), on
+                // OUR cadence, and its result goes into the sieve instead of only into a log line. This is
+                // the input layer 2 was written for: a handle's class (PIX / FRAC / DEAD) and how still it
+                // is. Read-only: nothing below this comment changes a frame.
+                if (s.zw_pending && s.zw_rb != nullptr)
+                {
+                    s.zw_pending = false; ++s.zw_n;
+                    unsigned char *pm = nullptr;
+                    D3D12_RANGE zr{ 0, (SIZE_T)s.mvec_bytes2 };
+                    if (SUCCEEDED(s.zw_rb->Map(0, &zr, (void **)&pm)) && pm != nullptr)
+                    {
+                        const vec_probe_result vr = vec_probe_eval(pm, s.mvec_w, s.mvec_h, (unsigned)s.mvec_fp2.Footprint.RowPitch, s.mvec_format);
+                        D3D12_RANGE znone{0, 0}; s.zw_rb->Unmap(0, &znone);
+                        const double zp = vr.n ? 100.0 * (double)vr.zeros / (double)vr.n : 0.0;
+                        // at_rest: below one pixel of motion on both axes. Passed so a stationary PIXEL
+                        // field cannot be mistaken for a SCREEN-FRACTION one (audit O4).
+                        const bool at_rest = (vr.mean_ax < 0.05 && vr.mean_ay < 0.05);
+                        mgpu::mvecsel::note_class(s.zw_src, zp, vr.mean_ax, s.mvec_w, at_rest, false);
+                        char zl[360];
+                        snprintf(zl, sizeof zl,
+                                 "[MGPU][R486] mvec ZERO f=%llu | h=0x%llx | field %ux%u fmt=%u | zero=%.1f%% | "
+                                 "|x| mean=%.4f max=%.4f | at_rest=%d | gated=%llu | %s",
+                                 s.zw_f, (unsigned long long)s.zw_src, s.mvec_w, s.mvec_h, s.mvec_format,
+                                 zp, vr.mean_ax, vr.max_ax, at_rest ? 1 : 0, s.mvec_gate_skips, vr.verdict);
+                        mgpu::diag::info(zl);
+                    }
+                }
+
                 // R257: read last frame's vector probe, then record this frame's.
                 if (s.vp_pending && s.vp_rb != nullptr)
                 {
@@ -26409,6 +26474,22 @@ void stream_poll()
                         s.vp_pending = true;
                     }
                 }
+                // ---- [C2] record the sample the map above reads: same bytes [R257] copies, our cadence ----
+                if (mgpu::mvecsel::on() && mvec_fresh && s.mvec_bytes2 != 0 && !s.zw_pending && !s.vp_pending && (f % 60ull) == 0ull &&
+                    (!s.r311c_thread || r309::r311c::idle()))
+                {
+                    if (s.zw_rb == nullptr && s.ndev_b != nullptr)
+                        (void)make_buf(s.ndev_b, s.mvec_bytes2, D3D12_HEAP_TYPE_READBACK, &s.zw_rb);
+                    if (s.zw_rb != nullptr)
+                    {
+                        const unsigned zslot = (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
+                        s.nl->CopyBufferRegion(s.zw_rb, 0, s.nxfer, slot_off + s.mvec_off, s.mvec_bytes2);
+                        s.zw_pending = true;
+                        s.zw_f = f;
+                        s.zw_src = s.mvec_slot_src[zslot].load(std::memory_order_relaxed);
+                    }
+                }
+
                 if (depth_here && s.dp_n < 3u && !s.dp_pending && (f == 300ull || f == 900ull || f == 1800ull))
                 {
                     if (s.depth_format != (unsigned)DXGI_FORMAT_R32_FLOAT)

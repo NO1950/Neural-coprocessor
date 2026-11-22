@@ -42,6 +42,8 @@
 #include "diag.hpp"
 #include "mvec_funnel.hpp"
 
+#include "mvec_desc.hpp"   // [C2] the census counters layer 1/2 score with
+
 namespace mgpu::mvecsel
 {
 namespace
@@ -69,6 +71,14 @@ struct decl_row
     // The sieve cannot filter on a description it does not have; saying so per row is the
     // difference between "the filter passed" and "the filter never ran" (audit V9).
     bool desc_ok = false;
+    // [C2] layer 1 / layer 2 inputs from the catalogue. in_census = the probe catalogued this
+    // handle as a vector candidate at all; rank/rank_valid = its position by the catalogue's own
+    // rank counter (invalid when that counter is blind).
+    bool in_census = false;
+    unsigned rank = 0u;
+    bool rank_valid = false;
+    unsigned long long barriers = 0ull;
+    unsigned srvs = 0u;
     std::uint64_t last_f = 0ull;      // the frame it was last declared on
     unsigned unit = 0u;               // 0 unknown, 1 PIX, 2 FRAC, 3 DEAD (measured, see header)
     unsigned evidence = 0u;           // consecutive samples that agreed with `unit`
@@ -99,6 +109,8 @@ std::uint64_t g_skipped_decl = 0ull;
 // printed verdicts, so [R486d] fires on change and not per frame
 std::uint64_t g_last_pick = ~0ull;
 unsigned g_last_unit = 99u;
+// [C2] the frame of the last declaration, for the gate's line. Nothing decides on it.
+std::uint64_t g_last_decl_f = 0ull;
 std::uint64_t g_lines = 0ull, g_changes = 0ull;
 std::uint64_t g_last_totals_f = ~0ull;   // [DF-14] frame of the last totals line (f==0 must not flood)
 // [DF-13b] measurements that could not be attached to a declared identity (table full, evicted, or
@@ -140,8 +152,12 @@ inline unsigned to_header_milli(double mean_abs, unsigned render_w)
 
 }   // namespace
 
-inline void init(bool on)
+inline std::atomic<int> g_mode{1};
+
+inline void init(int mode)
 {
+    g_mode.store(mode, std::memory_order_relaxed);
+    const bool on = (mode >= 1);
     // [DF-14] ONE ARM, ONE TABLE. These are statics; a re-arm (resolution change, a second
     // stream) must not inherit the previous arm's pins, classes or counters.
     g_n = 0u;
@@ -159,13 +175,25 @@ inline void init(bool on)
     g_skipped_decl = 0ull;
     g_on.store(on, std::memory_order_relaxed);
     if (on && !g_said.exchange(true))
-        mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL armed READ-ONLY: every handle the game declares is "
-                         "tracked with the unit its content measures in, and the four-layer net ranks them. "
-                         "Nothing is copied differently by this: the lane still copies what it copies today. "
-                         "MVecFunnel=0 silences it.");
+    {
+        if (mode >= 2)
+            mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL armed MODE 2 (read-only + VALIDITY GATE): every "
+                             "declared handle is tracked with the unit its content measures in and with its "
+                             "catalogue rank. A field measured STILL/DEAD (>=95% zero), or a declared handle "
+                             "the catalogue does not hold, is NOT copied this frame - the slot stays invalid "
+                             "and the consumer is handed NONE, exactly as the depth lane already does. The "
+                             "handle itself is never substituted. MVecFunnel=1 removes the gate, =0 the funnel.");
+        else
+            mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL armed MODE 1 (read-only): every handle the game "
+                             "declares is tracked with the unit its content measures in and with its catalogue "
+                             "rank, and the four-layer net ranks them. Nothing is copied differently by this: "
+                             "the lane still copies what it copies today. MVecFunnel=2 adds the validity gate, "
+                             "=0 silences the funnel.");
+    }
 }
 
 inline bool on() { return g_on.load(std::memory_order_relaxed); }
+inline int mode() { return g_mode.load(std::memory_order_relaxed); }
 
 // [DF-13c] The format of an identity, by handle. No delivery path substitutes any more (DF-14);
 // kept because the validator's next slice needs the same lookup when it refuses a declaration.
@@ -220,6 +248,17 @@ inline void note_declared(std::uint64_t h, unsigned w, unsigned hh, unsigned fmt
         // measurement has to be made again for the new resource.
         r->w = w; r->h = hh; r->fmt = fmt; r->desc_ok = desc_ok;
         r->unit = 0u; r->evidence = 0u; r->zero_pct = 0u; r->mean_milli = 0u;
+    }
+    // [C2] the catalogue counters, fetched with a try-lock: the game's thread never waits for a gauge.
+    {
+        mgpu::probe::mvec_stats_t st{};
+        if (mgpu::probe::mvec_stats(h, st))
+        {
+            r->in_census = true; r->rank = st.rank; r->rank_valid = st.rank_valid;
+            r->barriers = st.barriers; r->srvs = st.srvs;
+        }
+        else r->in_census = false;
+        g_last_decl_f = f;
     }
     r->last_f = f;
 }
@@ -438,10 +477,13 @@ inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned 
                           : (g_rows[i].unit == 3u) ? "DEAD" : "UNKNOWN";
             // [C1] `desc=` is appended at the END of this row's segment: the schema only grows,
             // and a reader of the old format still parses everything before it.
-            used += std::snprintf(l + used, sizeof l - used, " 0x%llx=%s(z=%u%%,m=%u,n=%u,desc=%s)",
+            used += std::snprintf(l + used, sizeof l - used,
+                                  " 0x%llx=%s(z=%u%%,m=%u,n=%u,desc=%s,cen=%u,rank=%s)",
                                   (unsigned long long)g_rows[i].handle, u,
                                   g_rows[i].zero_pct, g_rows[i].mean_milli, g_rows[i].evidence,
-                                  g_rows[i].desc_ok ? "snap" : "lane");
+                                  g_rows[i].desc_ok ? "snap" : "lane",
+                                  g_rows[i].in_census ? 1u : 0u,
+                                  g_rows[i].in_census ? (g_rows[i].rank_valid ? "N" : "blind") : "-");
         }
         // [DF-13b] the two counters that make this table auditable: how many measurements could NOT
         // be attached (table too small / handle never declared) and how many rounds lost the
@@ -459,6 +501,54 @@ inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned 
         mgpu::diag::info(l);
     }
     return r.handle;
+}
+
+
+// ---- [C2b 2026-11-23] THE VALIDITY GATE (MVecFunnel >= 2) ----
+//
+// WHAT IT IS NOT. It never substitutes a handle, never rescales a value and never drops a frame the
+// game declared as MOVING. It answers one question about the DECLARED field: does what we are about
+// to hand the consumer look like a motion field at all?
+//
+// WHY IT EXISTS. Measured 2026-11-23 (PBZ): the same declared handle read zero=73% with 72.9% of
+// its texels identical to one value - a CLEARED buffer (a load/cut frame), transported as if it were
+// motion. The depth lane has refused that class since R61 ("an honest absence beats a false flat
+// plane", [R63] skipped=). This is the same rule for the vector lane.
+//
+// TWO CONDITIONS, both conservative:
+//   * unit == DEAD  - the content probe measured >= 95% zero for this handle (sticky, CLASS_HYST);
+//   * desc_ok && !in_census - the game declared a handle the probe never catalogued as a vector
+//     candidate. A handle we cannot describe is not one we can vouch for.
+// Unknown content (no sample yet) does NOT gate: absence of measurement is not evidence against.
+std::uint64_t g_gated = 0ull, g_gated_said = 0ull;
+
+inline bool refusal(std::uint64_t h)
+{
+    if (!on() || mode() < 2) return false;
+    if (h == 0ull) return false;
+    if (g_busy.exchange(true, std::memory_order_acq_rel)) return false;   // never wait, never guess
+    struct guard_t { ~guard_t() { g_busy.store(false, std::memory_order_release); } } guard;
+    (void)guard;
+    const decl_row *r = find(h);
+    if (r == nullptr) return false;                 // never declared on this route: not our call
+    if (r->unit == 3u) return true;                 // measured STILL/DEAD
+    if (r->desc_ok && !r->in_census) return true;   // declared but not a catalogued candidate
+    return false;
+}
+
+inline void note_gate_skip(std::uint64_t h)
+{
+    ++g_gated;
+    if (g_gated_said == 0ull || g_gated >= g_gated_said + 300ull)
+    {
+        g_gated_said = g_gated;
+        char l[300];
+        std::snprintf(l, sizeof l,
+                      "[MGPU][R486d] VALIDITY GATE f=%llu: the declared field 0x%llx was NOT copied this frame "
+                      "(the consumer gets NONE, the handle is unchanged). skipped so far=%llu. MVecFunnel=1 removes the gate.",
+                      (unsigned long long)g_last_decl_f, (unsigned long long)h, (unsigned long long)g_gated);
+        mgpu::diag::info(l);
+    }
 }
 
 }   // namespace mgpu::mvecsel

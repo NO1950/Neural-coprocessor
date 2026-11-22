@@ -21,6 +21,7 @@
 // having in the log rather than a gap to be surprised by later.
 
 #include <windows.h>
+#include "mvec_desc.hpp"   // [C1/C2] the two accessors the vector sieve uses
 #include <d3d12.h>
 
 #include <atomic>
@@ -3547,6 +3548,30 @@ bool describe_mvec(unsigned long long handle, unsigned &w, unsigned &h, unsigned
     }
     return false;
 }
+
+bool mvec_stats(unsigned long long handle, mvec_stats_t &out)
+{
+    if (handle == 0ull) return false;
+    std::unique_lock<std::mutex> lk(g_table_lock, std::try_to_lock);
+    if (!lk.owns_lock()) return false;   // never make the game's thread wait for a gauge
+    const unsigned n = g_mvec.n.load(std::memory_order_relaxed);
+    int me = -1;
+    for (unsigned i = 0; i < n; ++i) if (g_mvec.t[i].handle == handle) { me = (int)i; break; }
+    if (me < 0) return false;
+    const unsigned long long mine = g_mvec.t[me].b.load(std::memory_order_relaxed);
+    unsigned better = 0u;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        if ((int)i == me) continue;
+        if (g_mvec.t[i].b.load(std::memory_order_relaxed) > mine) ++better;
+    }
+    out.rank = better;
+    out.rank_valid = (mine != 0ull);
+    out.barriers = g_mvec.t[me].e.load(std::memory_order_relaxed);
+    out.srvs = (unsigned)g_mvec.t[me].a.load(std::memory_order_relaxed);
+    return true;
+}
+
 
 // R280: mvec_extract's two calls. offer: a two-channel scene-sized candidate an
 // add-on created (ReShade fires no init_resource for those) enters the census
