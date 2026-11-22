@@ -49,6 +49,7 @@
 #include "calibrator.hpp"   // R104: jitter compensation
 #include "mgpu_ini_parser.hpp"
 #include "mvec_zero_probe.hpp"   // [PORT R486/R811] content statistics of the DELIVERED vector/depth pack
+#include "mvec_sel.hpp"          // [PORT DF-13] the vector funnel: declaration table, unit class, [R486d]
 #include "screen.hpp"   // R108: the idle screen. Compiled since R108, called since V26.
 #include "sl_probe.hpp"   // SL1: is our own device an SL proxy
 #include "t119_keys.hpp"         // R300 (T1.19): Dom's keys, every one absent = off
@@ -10729,6 +10730,16 @@ namespace
         ID3D12Resource *zd_rb = nullptr;        // R811: depth_bytes, READBACK
         bool zd_pending = false;
         unsigned long long zd_f = 0ull;
+        // [PORT DF-13] 2026-11-22: the identity each slot's copy actually wrote. The content
+        // probe must classify the handle it MEASURED, not the calibrator's scene handle (O6).
+        // Written at the copy point on the game thread, read at the harvest on the bridge thread.
+        std::atomic<unsigned long long> mvec_slot_src[RING] = {};
+        unsigned long long z_src = 0ull;        // the slot's source when this sample was recorded
+        bool z_fresh_src = true;                // a copy landed for that slot (not a carried field)
+        // [PORT DF-13] a race-free mirror of mvec_bound: the funnel runs on the game thread
+        // BEFORE mvec_cs, so reading the plain counter there is a data race. One relaxed store
+        // beside each increment; the funnel reads this.
+        std::atomic<unsigned long long> mvec_bound_a{0};
 
         // R58 risk B. The shipped code sets DLSSNR.DepthInverted to 0 and this
         // title is UE5, which renders reversed-Z: R56 measured depth clustered
@@ -12225,6 +12236,8 @@ namespace {
         if (s.vp_rb != nullptr) { s.vp_rb->Release(); s.vp_rb = nullptr; }   // R257
         if (s.z_rb != nullptr) { s.z_rb->Release(); s.z_rb = nullptr; }      // [PORT R486]
         s.z_pending = false; s.z_f = 0ull;
+        s.z_src = 0ull; s.z_fresh_src = true;                                 // [PORT DF-13] no identity carried across arms
+        for (unsigned i = 0; i < stream_state::RING; ++i) s.mvec_slot_src[i].store(0ull, std::memory_order_relaxed);   // [PORT DF-13]
         if (s.zd_rb != nullptr) { s.zd_rb->Release(); s.zd_rb = nullptr; }   // [PORT R811]
         s.zd_pending = false; s.zd_f = 0ull;
         if (s.r315_rb != nullptr) { s.r315_rb->Release(); s.r315_rb = nullptr; }   // R315b
@@ -22828,6 +22841,58 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
 {
     stream_state &s = str();
 
+    // [PORT DF-13, 2026-11-21 -> 0.6.0, 2026-11-22] THE VECTOR FUNNEL, READ-ONLY, AT THE ONE
+    // PLACE A FIELD IS DECLARED.
+    //
+    // Everything the funnel needs is here: the handle the game is handing over for THIS frame,
+    // and the frame number. The unit each handle's content reads in comes back from the content
+    // probe ([R486]) through mvecsel::note_class(). The funnel's answer is logged and IGNORED:
+    // the lane below copies exactly what it copies without this block, so it cannot change a
+    // frame. One relaxed load when the key is off.
+    {
+        static int vfunnel_key = -1;
+        if (vfunnel_key < 0)
+        {
+            vfunnel_key = (ui_ini_read("MVecFunnel", 1) != 0) ? 1 : 0;
+            mgpu::mvecsel::init(vfunnel_key == 1);
+            if (vfunnel_key == 1)
+                mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL read-only: the lane copies the handle the game "
+                                 "declares for THIS frame. The funnel ranks for the log; it never replaces the "
+                                 "declaration (transport-only rule, 2026-11-21).");
+        }
+        if (vfunnel_key == 1 && mvec_handle != 0ull)
+        {
+            const unsigned long long vf = s.produced_a.load(std::memory_order_acquire);
+            // The extent/format of a DECLARED handle are NOT taken here: this runs on the game's
+            // render thread on a handle handed over a moment ago, and a GetDesc() on it has no
+            // lifetime guarantee (the 19:13 dumps on the 0.5.1 tree). Until the probe catalogue
+            // can describe it, the candidate carries the LANE's extent, so L1's extent/format
+            // tests are inert on this route and every declared identity is eligible. Said here so
+            // nobody reads the ranking as if the size filter had run.
+            const unsigned dw = s.mvec_w, dh = s.mvec_h, df = s.mvec_format;
+            mgpu::mvecsel::note_declared(mvec_handle, dw, dh, df, vf);
+            const unsigned long long pick = mgpu::mvecsel::evaluate(vf, mvec_handle, s.mvec_w, s.mvec_h,
+                                                                    s.mvec_bound_a.load(std::memory_order_relaxed) != 0ull,
+                                                                    mgpu::fgmap::reuse_window());
+            // [DF-14] THE SUBSTITUTION IS REMOVED, NOT GUARDED. MVecFunnelPick used to replace the
+            // declared handle with the funnel's top-ranked identity. The transport-only rule
+            // forbids that class outright: the game's declaration is the only source, and the best
+            // we can do is transport it without changing a single bit. The key is parsed only so a
+            // stale ini line can SAY it was ignored.
+            static int vfunnel_pick = -1;
+            if (vfunnel_pick < 0)
+            {
+                vfunnel_pick = (ui_ini_read("MVecFunnelPick", 0) != 0) ? 1 : 0;
+                if (vfunnel_pick == 1)
+                    mgpu::diag::warn("[MGPU][R486d] MVecFunnelPick=1 IGNORED: substituting a different "
+                                     "handle for the one the game declared is forbidden by the "
+                                     "transport-only rule (2026-11-21). The declared handle is the "
+                                     "only source; [R486d] remains read-only evidence.");
+            }
+            (void)pick;
+        }
+    }
+
     // ---- try_lock, AND THIS IS A DELIBERATE TRADE ----
     //
     // This runs on the GAME'S RENDER THREAD, MID-SCENE - earlier in the frame
@@ -22981,6 +23046,7 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         if (t_tap_copy_scope) ++s.mvec_copies_tap;   // R280o: same point, same condition, so tap <= copies
         else ++s.mvec_copies_own;                     // R289: counted directly - no subtraction, no fake delivery
     }
+    s.mvec_slot_src[slot].store(mvec_handle, std::memory_order_relaxed);   // [PORT DF-13] identity of THIS slot's copy (O6)
     s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
     if (mgpu::altngx::wanted() || mgpu::altffx::wanted()) s.mvec_last_src.store(mvec_handle, std::memory_order_relaxed);   // R382: two relaxed loads when the path is off
     // D2.0 NR step one: record that this slot got its copy. Off: one load.
@@ -26163,12 +26229,32 @@ void stream_poll()
                         D3D12_RANGE none{ 0, 0 }; s.z_rb->Unmap(0, &none);
                         if (st.n != 0u)
                         {
-                            char zl[380];
+                            // [PORT DF-13] feed the measured unit back to the funnel: this is the
+                            // vector funnel's only content input on this route. Same numbers as the
+                            // log line below, so the log and the funnel cannot disagree.
+                            //
+                            // `at_rest` is two consecutive samples within 1% of each other (or a mean
+                            // below the 0.05 unit measurement floor): a stationary PIXEL field reads
+                            // like a FRACTION field, and note_class must not flip the class on that.
+                            static double last_zero = -1.0, last_mx = -1.0;
+                            const double dz = (last_zero >= 0.0) ? (st.zero_pct - last_zero) : 1.0;
+                            const double dm = (last_mx >= 0.0) ? (st.mean_abs_x - last_mx) : 1.0;
+                            const double mx_tol = 1e-3 + 0.01 * ((last_mx < 0.0) ? -last_mx : last_mx);
+                            const bool frozen_same = (last_zero >= 0.0) &&
+                                                     ((dz < 0.0 ? -dz : dz) <= 0.05) &&
+                                                     ((dm < 0.0 ? -dm : dm) <= mx_tol);
+                            last_zero = st.zero_pct; last_mx = st.mean_abs_x;
+                            const bool at_rest = frozen_same || (st.mean_abs_x > 0.0 && st.mean_abs_x < 0.05);
+                            mgpu::mvecsel::note_class(s.z_src, st.zero_pct, st.mean_abs_x, s.mvec_w, at_rest,
+                                                      !s.z_fresh_src);
+                            char zl[460];
                             snprintf(zl, sizeof zl,
                                      "[MGPU][R486] mvec ZERO f=%llu | window %ux%u fmt=%u | zero=%.1f%% | |x| mean=%.4f "
-                                     "| |y| mean=%.4f | peak=%.3f | nan=%u of %u | READ-ONLY: the pack the consumer reads",
+                                     "| |y| mean=%.4f | peak=%.3f | nan=%u of %u | READ-ONLY: the pack the consumer reads | "
+                                     "h=0x%llx fresh=%u frozen=%d (fresh=0: the slot CARRIES the previous field)",
                                      s.z_f, s.mvec_w, s.mvec_h, s.mvec_format, st.zero_pct, st.mean_abs_x,
-                                     st.mean_abs_y, st.max_mag, st.nan_count, st.n);
+                                     st.mean_abs_y, st.max_mag, st.nan_count, st.n,
+                                     s.z_src, s.z_fresh_src ? 1u : 0u, frozen_same ? 1 : 0);
                             mgpu::diag::info(zl);
                         }
                     }
@@ -26474,6 +26560,11 @@ void stream_poll()
                             {
                                 s.nl->CopyBufferRegion(s.z_rb, 0, s.nxfer, slot_off + s.mvec_off, s.mvec_bytes2);
                                 s.z_pending = true; s.z_f = f; z_next = f + every;
+                                // [PORT DF-13] which identity this sample belongs to, and whether the
+                                // slot got a fresh copy or carries the previous field (O6). Taken at
+                                // record time, read at the harvest one frame later.
+                                s.z_src = s.mvec_slot_src[slot].load(std::memory_order_relaxed);
+                                s.z_fresh_src = mvec_fresh;
                             }
                         }
                         if (don == 1 && s.depth_bytes != 0 && f >= zd_next && !s.zd_pending)
@@ -27220,7 +27311,7 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) ++s.mvec_bound;
+                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); }   // [PORT DF-13] mirror
                     }
                     else if (!r309_zero && s.mvec_mode == 3 && fg_act && s.tex_mvec_keep != nullptr &&
                              s.mvec_keep_f != 0ull &&
@@ -27252,7 +27343,7 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) { ++s.mvec_bound; mgpu::fgmap::on_reuse(); }
+                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); mgpu::fgmap::on_reuse(); }   // [PORT DF-13] mirror
                     }
                     else if (!r309_zero && s.mvec_mode == 3)
                     {
