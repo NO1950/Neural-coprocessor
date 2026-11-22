@@ -3531,6 +3531,23 @@ unsigned long long mvec_source()
     return g_mvec_src.load(std::memory_order_relaxed);
 }
 
+// [C1 2026-11-23] See probe.hpp. Read-only, takes the same lock the dump does, returns the
+// numbers the catalogue recorded WHEN THE RESOURCE WAS CREATED. Nothing here calls into D3D12.
+bool describe_mvec(unsigned long long handle, unsigned &w, unsigned &h, unsigned &fmt)
+{
+    if (handle == 0ull) return false;
+    std::lock_guard<std::mutex> lk(g_table_lock);
+    const unsigned n = g_mvec.n.load(std::memory_order_relaxed);
+    for (unsigned i = 0; i < n; ++i)
+    {
+        if (g_mvec.t[i].handle != handle) continue;
+        if (g_mvec.t[i].width == 0u || g_mvec.t[i].height == 0u) continue;
+        w = g_mvec.t[i].width; h = g_mvec.t[i].height; fmt = g_mvec.t[i].format;
+        return true;
+    }
+    return false;
+}
+
 // R280: mvec_extract's two calls. offer: a two-channel scene-sized candidate an
 // add-on created (ReShade fires no init_resource for those) enters the census
 // by the same test as the event path. defer: see the dump's publish site.

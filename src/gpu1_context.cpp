@@ -63,7 +63,9 @@
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
-#include "fg_switch.hpp"  // [PORT v2] FgOurs=1 -> our own DLSS-G module (fg_ours.cpp); absent -> the line above
+#include "fg_switch.hpp"
+#include "mvec_sel.hpp"    // [C1] the vector sieve, layer 1 made real (read-only: it never delivers)
+#include "mvec_desc.hpp"   // [C1] the one probe accessor the sieve needs (see the header)  // [PORT v2] FgOurs=1 -> our own DLSS-G module (fg_ours.cpp); absent -> the line above
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
 #include "alt_ngx_hook.hpp"   // R382: is N01950's contract path in use (NgxHook / FfxHook)
 #include "alt_ffx_hook.hpp"
@@ -10502,6 +10504,11 @@ namespace
         unsigned long long mvec_stable = 0;
         unsigned long long mvec_unpacks = 0;
         unsigned long long mvec_bound = 0, mvec_skipped = 0;
+        // [C1] THE SAME COUNTER, READABLE OUTSIDE mvec_cs. The sieve runs at the top of
+        // stream_mvec_copy(), BEFORE that function takes mvec_cs; a plain 64-bit read of
+        // mvec_bound there can tear, and a torn value becomes a wrong `producing` answer.
+        // Written only where mvec_bound is written, under the same lock.
+        std::atomic<unsigned long long> mvec_bound_a{0};
         unsigned long long mvec_seen_valid = 0, mvec_seen_invalid = 0;
         unsigned long long mvec_contract = 0;
         unsigned long long mvec_flag_disagree = 0;
@@ -22814,6 +22821,55 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
 {
     stream_state &s = str();
 
+    // ---- [C1 2026-11-23] THE VECTOR SIEVE, LAYER 1 MADE REAL, AT THE ONE PLACE A FIELD IS DECLARED ----
+    //
+    // The sieve is READ-ONLY in this slice (DF-14): the lane below copies exactly what it copies
+    // without this block, so it cannot change a frame. What changed today is WHERE the identity's
+    // description comes from.
+    //
+    // LAYER 1 ASKS "is this the render extent, the right format". Until now the answer was supplied
+    // by the LANE's own w/h/fmt, i.e. the question was answered by the thing it was meant to check -
+    // the extent and format tests could never fail (audit V9: "plausible() is vacuously true"). The
+    // description now comes from the probe catalogue, snapshotted at init_resource - the moment the
+    // resource was created and its lifetime was owned - through probe::describe_mvec().
+    //
+    // NOT A GetDesc() HERE, AND THAT IS THE WHOLE POINT. This runs on the GAME's render thread on a
+    // handle handed over a moment ago; a GetDesc() on it is what the 19:13 dumps could not exclude
+    // (stream_mvec_copy+0x4c3). A catalogue lookup is a plain array scan under the probe's own lock.
+    //
+    // When the handle is not in the catalogue the row says desc=lane and the layer-1 extent test is
+    // INERT for it - stated, not hidden. A filter that silently passes is worse than no filter.
+    {
+        static int vfunnel_key = -1;
+        if (vfunnel_key < 0)
+        {
+            vfunnel_key = (ui_ini_read("MVecFunnel", 1) != 0) ? 1 : 0;
+            mgpu::mvecsel::init(vfunnel_key == 1);   // prints ONE armed line by itself
+            if (vfunnel_key == 1)
+            {
+                static int vfunnel_pick = -1;
+                vfunnel_pick = (ui_ini_read("MVecFunnelPick", 0) != 0) ? 1 : 0;
+                if (vfunnel_pick == 1)
+                    mgpu::diag::warn("[MGPU][R486d] MVecFunnelPick=1 IGNORED: substituting a different "
+                                     "handle for the one the game declared is forbidden by the "
+                                     "transport-only rule (2026-11-21). This slice has no delivery path.");
+            }
+        }
+        if (vfunnel_key == 1 && mvec_handle != 0ull)
+        {
+            const unsigned long long vf = s.produced_a.load(std::memory_order_acquire);
+            unsigned dw = s.mvec_w, dh = s.mvec_h, df = s.mvec_format;
+            const bool desc_ok = mgpu::probe::describe_mvec(mvec_handle, dw, dh, df);
+            mgpu::mvecsel::note_declared(mvec_handle, dw, dh, df, vf, desc_ok);
+            const unsigned long long pick =
+                mgpu::mvecsel::evaluate(vf, mvec_handle, s.mvec_w, s.mvec_h,
+                                        s.mvec_bound_a.load(std::memory_order_relaxed) != 0ull,
+                                        mgpu::fgmap::reuse_window());
+            (void)pick;
+        }
+    }
+
+
     // ---- try_lock, AND THIS IS A DELIBERATE TRADE ----
     //
     // This runs on the GAME'S RENDER THREAD, MID-SCENE - earlier in the frame
@@ -27102,7 +27158,7 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) ++s.mvec_bound;
+                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); }
                     }
                     else if (!r309_zero && s.mvec_mode == 3 && fg_act && s.tex_mvec_keep != nullptr &&
                              s.mvec_keep_f != 0ull &&
@@ -27134,7 +27190,7 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) { ++s.mvec_bound; mgpu::fgmap::on_reuse(); }
+                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); mgpu::fgmap::on_reuse(); }
                     }
                     else if (!r309_zero && s.mvec_mode == 3)
                     {
