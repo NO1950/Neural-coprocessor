@@ -10338,6 +10338,13 @@ namespace
         unsigned long long zw_f = 0ull;
         unsigned long long zw_src = 0ull;
         unsigned long long mvec_gate_skips = 0ull;   // [C2b] frames the validity gate refused
+        // [C3a] CARRY. The last slot that carried a REAL copy (a fresh field) and its frame, so a
+        // frame with no usable declaration can be handed that field instead of NONE - the vector
+        // mirror of the depth lane's DepthCarry. Bounded by fgmap::reuse_window(); only a fresh
+        // copy moves it, so a long stretch without declarations stops carrying rather than ageing.
+        std::atomic<unsigned> mvec_fresh_slot{0u};
+        std::atomic<unsigned long long> mvec_fresh_f{0ull};
+        std::atomic<unsigned long long> mvec_carried{0ull};
         // R382 (N01950's [R139b]; written only with NgxHook / FfxHook): the buffer of the last copy into the vector lane.
         std::atomic<unsigned long long> mvec_last_src{0};
         // ---- R331 (MVecSealValid=1): VALIDITY DECIDED WITH THE SEAL, NOT READ LIVE ----
@@ -22623,9 +22630,28 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     seal.mvec_pitch  = s.mvec_fp2.Footprint.RowPitch;
     seal.mvec_mode   = (unsigned)s.mvec_mode;
     seal.mvec_valid  = 0u;
+    // [C3a] THE CARRY DECISION, MADE WHERE THE SEAL ASKS THE QUESTION.
+    //
+    // The GPU copy that makes it true is issued further down, on the same list and before the
+    // seal is staged, so the seal and the bytes it describes are covered by one fence. The rule
+    // is the depth lane's: a frame without a usable declaration is handed the last FRESH field
+    // while one exists inside the consumer's own reuse window; after that it is NONE.
+    bool mvec_carry = false;
     if (s.mvec_mode == 3)
     {
         if (s.mvec_bytes2 != 0 && s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u) seal.mvec_valid = 1u;
+        else if (mgpu::mvecsel::mode() >= 2 && s.mvec_bytes2 != 0)
+        {
+            const unsigned long long lf = s.mvec_fresh_f.load(std::memory_order_relaxed);
+            const unsigned prev = s.mvec_fresh_slot.load(std::memory_order_relaxed);
+            const unsigned long long win = (unsigned long long)mgpu::fgmap::reuse_window() + 1ull;
+            if (lf != 0ull && prev != slot && fi > lf && (fi - lf) <= win)
+            {
+                mvec_carry = true; seal.mvec_valid = 1u;
+                s.mvec_carried.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            else ++s.mvec_missing;
+        }
         else ++s.mvec_missing;
     }
     if (s.seal_valid_on != 0u)   // R331: the vector tag, from the same read as seal.mvec_valid
@@ -22727,6 +22753,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     LARGE_INTEGER pq0{};
     if (t119_pd) { QueryPerformanceCounter(&pq0); mgpu::p0t::mark(gl, fi, 0); }
     ID3D12Resource *const xdst = mgpu::stage::dst(s.gxfer);   // R333: the staging ring when up, gxfer otherwise
+    if (mvec_carry)
+    {   // [C3a] the bytes the seal above promises: the last fresh field, into THIS slot.
+        const unsigned prev = s.mvec_fresh_slot.load(std::memory_order_relaxed);
+        const UINT64 dst_off = (UINT64)slot * s.slot_bytes + s.mvec_off;
+        const UINT64 src_off = (UINT64)prev * s.slot_bytes + s.mvec_off;
+        gl->CopyBufferRegion(xdst, dst_off, xdst, src_off, s.mvec_bytes2);
+        s.mvec_slot_src[slot].store(s.mvec_slot_src[prev].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
+    }
     gl->CopyBufferRegion(xdst, slot_off, s.gup, (UINT64)slot * SEAL_STRIDE, sizeof(MgpuSeal));
 
     D3D12_RESOURCE_BARRIER b{};
@@ -23058,6 +23093,8 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         else ++s.mvec_copies_own;                     // R289: counted directly - no subtraction, no fake delivery
     }
     s.mvec_slot_src[slot].store(mvec_handle, std::memory_order_relaxed);   // [C2/O6] the slot's writer
+    s.mvec_fresh_slot.store(slot, std::memory_order_relaxed);            // [C3a] the carry anchor
+    s.mvec_fresh_f.store(s.produced_a.load(std::memory_order_acquire) + 1ull, std::memory_order_relaxed);
     s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
     if (mgpu::altngx::wanted() || mgpu::altffx::wanted()) s.mvec_last_src.store(mvec_handle, std::memory_order_relaxed);   // R382: two relaxed loads when the path is off
     // D2.0 NR step one: record that this slot got its copy. Off: one load.
@@ -26247,9 +26284,10 @@ void stream_poll()
                         char zl[360];
                         snprintf(zl, sizeof zl,
                                  "[MGPU][R486] mvec ZERO f=%llu | h=0x%llx | field %ux%u fmt=%u | zero=%.1f%% | "
-                                 "|x| mean=%.4f max=%.4f | at_rest=%d | gated=%llu | %s",
+                                 "|x| mean=%.4f max=%.4f | at_rest=%d | gated=%llu carried=%llu | %s",
                                  s.zw_f, (unsigned long long)s.zw_src, s.mvec_w, s.mvec_h, s.mvec_format,
-                                 zp, vr.mean_ax, vr.max_ax, at_rest ? 1 : 0, s.mvec_gate_skips, vr.verdict);
+                                 zp, vr.mean_ax, vr.max_ax, at_rest ? 1 : 0, s.mvec_gate_skips,
+                                 s.mvec_carried.load(std::memory_order_relaxed), vr.verdict);
                         mgpu::diag::info(zl);
                     }
                 }

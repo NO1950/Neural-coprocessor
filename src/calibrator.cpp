@@ -1007,6 +1007,29 @@ static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
         latch_scene_handle((unsigned long long)(uintptr_t)(*out));
         g_handle_known.store(true, std::memory_order_relaxed);
 
+        // ---- [C3 2026-11-23] SAY WHICH FEATURE'S BLOCK IS NOW THE CONTRACT ----
+        //
+        // The author's filter latches id=1 (SuperSampling) AND id=13 (Ray Reconstruction), but with
+        // SceneHandleSet absent the eval path accepts ONLY the most recent of them. On a title with
+        // ray tracing on, the block that matters is RR's, and which one is live was previously
+        // inferable only by reading [R134] and counting. One line, at create time (a handful per
+        // launch), names it - and names the case where two scene features exist, which is the only
+        // case where the two can disagree about the vectors.
+        {
+            const unsigned int idv2 = (unsigned int)id;
+            char sl[340];
+            snprintf(sl, sizeof sl,
+                     "[MGPU][R803] SCENE SOURCE: feature id=%u handle=0x%llx is now the scene block source "
+                     "(%s). SceneHandleSet=%d: 0 = only the most recent scene feature is accepted, "
+                     "1 = every latched scene handle is.",
+                     idv2, (unsigned long long)(uintptr_t)(*out),
+                     (idv2 == FEATURE_ID_RAY_RECONSTRUCTION) ? "RAY RECONSTRUCTION"
+                                                            : (idv2 == (unsigned int)NVSDK_NGX_Feature_SuperSampling)
+                                                                  ? "SUPER SAMPLING" : "other scene id",
+                     mgpu::t119::scene_handle_set() ? 1 : 0);
+            mgpu::diag::info(sl);
+        }
+
         // THE ONE PLACE THE CREATE FLAGS ARE GUARANTEED TO EXIST. Read here,
         // from the block the game just used, before anything else touches it.
         unsigned int fl = 0;
