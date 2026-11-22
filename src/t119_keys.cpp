@@ -22,6 +22,10 @@ namespace
     mgpu::perf::config  g_pc;
     mgpu::pdiag::config g_dc;
     bool g_said = false;
+    // [A-arm 2026-11-23] MVecContract: 1 (default/absent) = the contract's evaluate copy may
+    // write the vector lane; 0 = it may not, so the BARRIER route's copy (the census/transport
+    // source) is the lane's last writer - the order the verified 0.5.1 run delivered.
+    std::atomic<bool> g_mvcopy{true};
 
     const char *val(const char *b, std::size_t n, const char *k) { return mgpu::config::find(b, n, k); }
     bool is1(const char *b, std::size_t n, const char *k) { const char *v = val(b, n, k); return v != nullptr && *v == '1'; }
@@ -32,6 +36,10 @@ void load(const char *b, std::size_t n)
 {
     if (b == nullptr) return;
     g_shs.store(is1(b, n, "SceneHandleSet"), std::memory_order_relaxed);
+    {
+        const char *mc = val(b, n, "MVecContract");
+        g_mvcopy.store(mc == nullptr || atoi(mc) != 0, std::memory_order_relaxed);
+    }
     g_fdiag.store(is1(b, n, "FeatureDiag"), std::memory_order_relaxed);
 
     // ---- temporal / jitter (Dom's T1.9-T1.11). Same meanings as his keys. ----
@@ -126,6 +134,7 @@ void load(const char *b, std::size_t n)
 }
 
 bool scene_handle_set()     { return g_shs.load(std::memory_order_relaxed); }
+bool mvec_contract()        { return g_mvcopy.load(std::memory_order_relaxed); }   // [A-arm]
 bool feature_diag()         { return g_fdiag.load(std::memory_order_relaxed); }
 bool temporal_active()      { return g_tact.load(std::memory_order_relaxed); }
 mgpu::tdiag::config temporal_config() { std::lock_guard<std::mutex> lk(g_mx); return g_tc; }

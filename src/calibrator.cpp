@@ -721,7 +721,25 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
             // make auto identical to on and there would be no fallback, just
             // a second name for the same setting.
             const int ec = g_eval_copy_mode.load(std::memory_order_relaxed);
-            if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
+            // ---- [A-arm 2026-11-23] WHICH ROUTE IS THE LANE'S LAST WRITER ----
+            //
+            // Measured: 0.5.1's lane probe read the TRANSPORT SOURCE handle ([R71] == [R486] h),
+            // while this tree reads the CONTRACT handle ([R139b] SAME=yes, [R486] h == declared) -
+            // because this copy runs after the barrier route's copy every frame and overwrites it.
+            // MVecContract=0 turns it off, which restores the order the two-day run delivered.
+            if (ec == 1 && !mgpu::t119::mvec_contract() && cl != nullptr && g_mvec_hook_fn != nullptr)
+            {
+                static bool said_off = false;
+                if (!said_off)
+                {
+                    said_off = true;
+                    mgpu::diag::warn("[MGPU][R106c] MVecContract=0: the contract's evaluate copy is DISABLED, so the "
+                                     "vector lane's last writer is the BARRIER route (the census/transport source) - the "
+                                     "0.5.1 delivery order. [R139b] should now read SAME=no, and [R486] h should equal "
+                                     "[R71] TRANSPORT SOURCE.");
+                }
+            }
+            else if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
             {
                 // ---- R106b: ONCE PER FRAME, AND ONLY THE SUPERSAMPLING
                 //      FEATURE. THIS IS WHAT WAS CORRUPTING THE PICTURE ----
