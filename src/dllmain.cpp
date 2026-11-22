@@ -129,6 +129,7 @@
 #include "probe.hpp"
 #include "sl_probe.hpp"   // SL1
 #include "fg_gpu1.hpp"    // R392: the panel's live switches of the frame-generation discovery keys (ui_get / ui_set)
+#include "fg_switch.hpp"  // [PORT v2] the route switch
 #include "sl_camera.hpp"  // R379: the game's camera block for frame generation from slSetConstants, off unless FGCamera=1
 #include "alt_ffx_hook.hpp"  // R381: N01950's FidelityFX hook as the FSR contract route, off unless FfxHook=1
 #include "alt_ngx_hook.hpp"  // R377: N01950's inline NGX hook as an alternative route, off unless NgxHook=1
@@ -1667,11 +1668,11 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
             }
             {
                 ImGui::Indent();
-                const bool dyn_live = mgpu::fg::on();
-                bool dv = dyn_live ? (mgpu::fg::ui_get(4) != 0) : (pm_dyn_file != 0);
+                const bool dyn_live = mgpu::fgx::on();
+                bool dv = dyn_live ? (mgpu::fgx::ui_get(4) != 0) : (pm_dyn_file != 0);
                 if (ImGui::Checkbox("Dynamic: off when the display can't show 2x", &dv))
                 {
-                    const int r395_now = dyn_live ? mgpu::fg::ui_set(4, dv ? 1 : 0) : (dv ? 1 : 0);
+                    const int r395_now = dyn_live ? mgpu::fgx::ui_set(4, dv ? 1 : 0) : (dv ? 1 : 0);
                     if (mgpu::gpu1::ui_ini_write_word("FGDisplayCheck", r395_now == 1 ? "1" : "0")) pm_dyn_file = r395_now;
                 }
                 ImGui::Unindent();
@@ -1691,10 +1692,10 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
                 }
                 if (pm_vs_want != pm_vs_file) differs = true;
             }
-            if (mgpu::fg::on())
+            if (mgpu::fgx::on())
             {   // R395: what the display check sees
                 int r395_disp = 0, r395_would = 0;
-                const int r395_st = mgpu::fg::ui_display_check(&r395_disp, &r395_would);
+                const int r395_st = mgpu::fgx::ui_display_check(&r395_disp, &r395_would);
                 if (r395_st == 1)
                     ImGui::TextDisabled("frame generation is off: the display shows %d frames a second, 2x would be %d", r395_disp, r395_would);
                 else if (r395_st >= 2)
@@ -3600,7 +3601,7 @@ static void on_present(reshade::api::command_queue *queue,
     // R400 (FGGameClock): the game chain's present as a time mark for frame generation. One relaxed load with the key absent.
     if (swapchain != nullptr &&
         reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())) == g_r353_game_chain.load(std::memory_order_relaxed))
-        mgpu::fg::game_present_mark();
+        mgpu::fgx::game_present_mark();
     // DX11 probe: one load when off. The immediate context and the current
     // back buffer, as natives; the module holds no ReShade type.
     if (swapchain != nullptr && queue != nullptr && mgpu::dx11probe::on())

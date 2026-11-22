@@ -62,6 +62,8 @@ add_library(mgpu_bridge SHARED
     src/gpu0_stage.cpp
     src/chain_colour_space.cpp
     src/fg_gpu1.cpp
+    src/fg_ours.cpp               # [PORT v2] our 0.5.1 DLSS-G route (FgOurs=1); inert otherwise
+    src/presenter_stub.cpp        # [PORT v2] the presenter API, INERT (0.5.1's stub, verbatim)
     src/fg_instr.cpp
     src/present_wait.cpp          # R375: waitable present chain, frame latency 1 (PresentLatency1; off by default)
     src/depth_src.cpp             # R376: the game's own depth as a lane source (DepthSource; off by default)

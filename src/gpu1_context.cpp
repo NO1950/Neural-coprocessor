@@ -63,6 +63,7 @@
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
+#include "fg_switch.hpp"  // [PORT v2] FgOurs=1 -> our own DLSS-G module (fg_ours.cpp); absent -> the line above
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
 #include "alt_ngx_hook.hpp"   // R382: is N01950's contract path in use (NgxHook / FfxHook)
 #include "alt_ffx_hook.hpp"
@@ -12139,7 +12140,7 @@ namespace {
         if (s.sr_nrout  != nullptr) { s.sr_nrout->Release();  s.sr_nrout  = nullptr; }
         if (s.sr_expose != nullptr) { s.sr_expose->Release(); s.sr_expose = nullptr; }
         s.nr_final = nullptr;   // borrowed; released with tex_out / tex_pong
-        mgpu::fg::release();   // R341: stops the pacing thread and drains its presents before the textures go
+        mgpu::fgx::release();   // R341: stops the pacing thread and drains its presents before the textures go
         if (s.nr_read != nullptr) { s.nr_read->Release(); s.nr_read = nullptr; }
         if (s.sc_read != nullptr) { s.sc_read->Release(); s.sc_read = nullptr; }   // R338
         free(s.sc_prev); s.sc_prev = nullptr;
@@ -15329,7 +15330,7 @@ namespace
             fgi.ndev = ndev; fgi.w = s.width; fgi.h = s.height; fgi.fmt = nrfmt;
             fgi.mvec_w = s.mvec_w; fgi.mvec_h = s.mvec_h; fgi.depth_w = s.depth_w; fgi.depth_h = s.depth_h;
             fgi.depth_inverted = s.depth_inverted != 0; fgi.mvec_scale_x = s.mvec_scale_x; fgi.mvec_scale_y = s.mvec_scale_y;
-            (void)mgpu::fg::arm(fgi);
+            (void)mgpu::fgx::arm(fgi);
         }
 
         // P8.0. Always created, like tex_pong and for the same reason: the mode
@@ -18466,7 +18467,7 @@ void stream_shutdown()
     if (mgpu::t119::gpu0_timers())     mgpu::p0t::shutdown();                 // R300h
 
     stream_state &s = str();
-    mgpu::fg::stop();   // R341a (F4): join the pacing thread BEFORE s.cs - its present_frame takes s.cs
+    mgpu::fgx::stop();   // R341a (F4): join the pacing thread BEFORE s.cs - its present_frame takes s.cs
     std::lock_guard<std::mutex> lk(s.cs);
 
     // V38. FIRST CALLER WINS. s.armed is NOT cleared by stream_release(), so
@@ -19288,7 +19289,7 @@ void ui_read(ui_state &out)
     snprintf(out.nr_dll_version, sizeof out.nr_dll_version, "%s", g_r351_version);
     out.stage_on = mgpu::stage::active();
     out.nrs_pass_mask = s.nrs_pass_mask;   // R367
-    out.fg_on    = mgpu::fg::on();
+    out.fg_on    = mgpu::fgx::on();
     out.n16_ini_ok    = s.n16_ini_ok;   // R219-2
     mgpu::nr16::ini_values(out.n16_ini_on, out.n16_ini_power);
     out.sr_mv_lowres = s.sr_mv_lowres;
@@ -28022,23 +28023,23 @@ void stream_poll()
 
                 // R341: the in-between frame, from this frame's final output and its bound vectors / depth
                 // (both still NON_PIXEL_SHADER_RESOURCE here). One relaxed load when FrameGen is not 4.
-                if (mgpu::fg::on() && final_pass_ok && s.nr_final != nullptr)
+                if (mgpu::fgx::on() && final_pass_ok && s.nr_final != nullptr)
                 {
                     // R396 (FrameGen=5): this frame's vectors, depth and input colour are bound now, one evaluate before
                     // its neural output exists - the previous neural frame is pushed along them. Returns at once for
                     // every other generator. The fence is the copy queue's for this frame (null with the inline unpack).
-                    mgpu::fg::stream_scale(s.mvec_scale_x, s.mvec_scale_y);   // R397: two stores; used only with FGMvScaleNow=1
-                    mgpu::fg::forward_take(mvec_here ? s.tex_mvec_r[ii] : nullptr,
+                    mgpu::fgx::stream_scale(s.mvec_scale_x, s.mvec_scale_y);   // R397: two stores; used only with FGMvScaleNow=1
+                    mgpu::fgx::forward_take(mvec_here ? s.tex_mvec_r[ii] : nullptr,
                                            depth_here ? s.tex_depth[ii] : nullptr, s.tex_in[ii], mv_el_frame, f,
                                            (use_cq && s.cqf != nullptr) ? s.cqf : nullptr, (unsigned long long)f);
                     // R399 (FGAhead, FrameGen 3 / 4): the same moment - the in-between frame of the neural frame on screen and
                     // this picked frame's own picture is made now, on the neural queue ahead of this list. One relaxed load
                     // with the key absent.
-                    mgpu::fg::ahead_take(s.nq, mvec_here ? s.tex_mvec_r[ii] : nullptr,
+                    mgpu::fgx::ahead_take(s.nq, mvec_here ? s.tex_mvec_r[ii] : nullptr,
                                          depth_here ? s.tex_depth[ii] : nullptr, s.tex_in[ii], mv_el_frame, f,
                                          (use_cq && s.cqf != nullptr) ? s.cqf : nullptr, (unsigned long long)f);
                     const long long r388_f0 = mgpu::fginstr::lock_t0();   // R388: frame generation's share of this hold
-                    mgpu::fg::record(s.nl, s.nr_final,
+                    mgpu::fgx::record(s.nl, s.nr_final,
                                      mvec_here ? s.tex_mvec_r[ii] : nullptr,
                                      depth_here ? s.tex_depth[ii] : nullptr,
                                      mv_el_frame, f);
@@ -28830,7 +28831,7 @@ void stream_poll()
         }
         r388_hold.end(2);     // R388
         lk.unlock();          // R341a (F4): the pacing thread's present_frame takes s.cs; join it with the lock released
-        mgpu::fg::stop();
+        mgpu::fgx::stop();
         lk.lock();
         r388_hold.begin();
         stream_release();
