@@ -4006,6 +4006,29 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                                 mgpu::diag::info(r308);
                             }
                         }
+                        // ---- [A-arm-2 2026-11-23] MVecContract=0: THE R103 OVERRIDE IS SWITCHED OFF ----
+                        //
+                        // MEASURED on the verified 0.5.1 build (11-21 notes): the table carried no vector at
+                        // all - `[R139b] declared contract mvec=0x0 | SAME=no table` - so this block never ran,
+                        // TRANSPORT SOURCE kept the CENSUS pick, the barrier hook handed that one over, and the
+                        // lane probe read it: `[R486] h == [R71] src`, |x| 86-112, zero 0.0%.
+                        //
+                        // On this tree [R139b] is non-zero, so this block rewrites the transport source to the
+                        // contract handle EVERY FRAME and the lane carries that one instead. MVecContract=0
+                        // restores the 0.5.1 arrangement: the census pick stays, the barrier route delivers it.
+                        else if (!mgpu::t119::mvec_contract())
+                        {
+                            static bool said_r103c = false;
+                            if (!said_r103c)
+                            {
+                                said_r103c = true;
+                                mgpu::diag::warn("[MGPU][R103c] MVecContract=0: the R103 override is OFF, so TRANSPORT "
+                                                 "SOURCE keeps whatever the CENSUS published and the barrier route delivers it - "
+                                                 "the arrangement the verified 0.5.1 build had, where the contract table carried "
+                                                 "no vector at all. [R139b] should now read SAME=no, and [R486] h should equal "
+                                                 "[R71] TRANSPORT SOURCE.");
+                            }
+                        }
                         else
                         {
                             mgpu::calibrator::table ct;
