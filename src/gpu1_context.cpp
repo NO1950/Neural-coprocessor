@@ -15390,11 +15390,33 @@ namespace
         // became wrong.
         if (SUCCEEDED(h) && s.depth_mode != 0 && s.depth_w != 0 && s.depth_h != 0)
         {
-            h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+            // [DF-3b, 2026-11-22] THE CONSUMER TEXTURE'S FORMAT IS THE COPY's FORMAT, NOT THE
+            // RESOURCE'S. When the lane was built from a depth+stencil declaration (PBZ: format 19,
+            // R32G8X24_TYPELESS) the copyable footprint D3D12 hands back is the DEPTH PLANE -
+            // format 39 (R32_TYPELESS) at 4 bytes/texel, which is what the shared region holds.
+            // Creating this texture at 19 would make the GPU1 unpack copy a 4-byte footprint into an
+            // 8-byte texture: not a legal copy, and the consumer would read undefined depth. A
+            // typeless footprint format becomes R32_FLOAT for the view (same family, what NGX
+            // expects for depth); everything else keeps the resource's own format.
+            DXGI_FORMAT depth_view_fmt = (DXGI_FORMAT)s.depth_fp.Footprint.Format;
+            if (depth_view_fmt == DXGI_FORMAT_UNKNOWN) depth_view_fmt = (DXGI_FORMAT)s.depth_format;
+            if (depth_view_fmt == DXGI_FORMAT_R32_TYPELESS) depth_view_fmt = DXGI_FORMAT_R32_FLOAT;
+            {
+                char dl[300];
+                snprintf(dl, sizeof dl,
+                         "[MGPU][R801c] DEPTH CONSUMER TEXTURE: lane described as fmt=%u (pitch %u, %llu B/slot), "
+                         "copyable footprint fmt=%u, texture created as fmt=%u. The unpack copies the footprint; "
+                         "a texture at the lane's %u-byte description would not receive it.",
+                         s.depth_format, (unsigned)s.depth_fp.Footprint.RowPitch,
+                         (unsigned long long)s.depth_bytes, (unsigned)s.depth_fp.Footprint.Format,
+                         (unsigned)depth_view_fmt, (unsigned)s.depth_format);
+                mgpu::diag::info(dl);
+            }
+            h = make_tex(ndev, s.depth_w, s.depth_h, depth_view_fmt,
                          D3D12_RESOURCE_FLAG_NONE,
                          D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[0]);
             if (SUCCEEDED(h))
-                h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+                h = make_tex(ndev, s.depth_w, s.depth_h, depth_view_fmt,
                              D3D12_RESOURCE_FLAG_NONE,
                              D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[1]);
         }
