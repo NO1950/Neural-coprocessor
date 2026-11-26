@@ -20,6 +20,9 @@
 
 namespace mgpu::tex_census
 {
+    // [SIEVE-L2 2026-11-26] the sampler's arm step; defined at namespace scope below and used by on_present.
+    void sieve_arm_next(unsigned long long f);
+
 namespace
 {
     struct entry
@@ -54,10 +57,95 @@ namespace
     unsigned g_reported = 0;             // reports made (3 at most)
     // R279c: the peek state the barrier handler needs, defined before it.
     reshade::api::resource g_rb = { 0 };
-    unsigned long long g_peek_due = 0;   // frame to map at (0 = none pending)
+    // [PROBE-AUDIT 2026-11-26, P0-1] The barrier handler WRITES these two and the present thread reads
+    // them: plain globals were a data race on the return path of the very handoff being fixed. Relaxed
+    // atomics are enough - a late store costs one more frame of deferral, never a torn value.
+    std::atomic<unsigned long long> g_peek_due{0};   // frame to map at (0 = none pending)
     unsigned g_pk_w = 0, g_pk_h = 0, g_pk_fmt = 0, g_pk_pitch = 0;
-    unsigned long long g_pk_handle = 0, g_pk_at = 0;
+    unsigned long long g_pk_handle = 0;
+    std::atomic<unsigned long long> g_pk_at{0};
     std::atomic<unsigned long long> g_arm{0};
+    // ---- [SIEVE-L2 2026-11-26] THE SIEVE'S CONTENT SAMPLE ----
+    // One candidate at a time (the sieve's pick), a 256x256 window, the same known-state/sentinel/map-later
+    // rules as the peek. g_win switches the shared copy call to the window box so the peek's own full-texture
+    // path stays byte-identical.
+    std::atomic<bool> g_sieve{false};     // SieveGrade=1: the module's events are on for focus()/grade()
+    std::atomic<bool> g_census{false};    // TexCensus=1: the table and the reports are wanted
+    bool g_win = false;                   // the PENDING copy is the 256x256 window (present thread only)
+    // ---- [PROBE-AUDIT 2026-11-26, P0-1] THE JOB IS A VALUE, NOT THREE GLOBALS ----
+    //
+    // The arm used to publish ONLY the handle (g_arm) and leave the rectangle, the format and the pitch in
+    // plain globals (g_box / g_win / g_pk_*). The barrier handler claimed the handle with a
+    // compare_exchange and THEN read those globals - and it runs on the thread that RECORDS COMMAND LISTS,
+    // which is not the present thread that wrote them. Between the claim and the read the present thread
+    // can arm the next candidate (the claim already zeroed g_arm, and the 30-frame rate limit has usually
+    // passed), so the handler could copy candidate A through candidate B's window. A 256x256 box derived
+    // from a 3840-wide candidate applied to a 1920-wide resource is outside that resource, and an
+    // out-of-range CopyTextureRegion is a device removal - on this rig a silent instant death with no
+    // dump and no TDR, which is exactly the shape of the 00:55:38 run.
+    //
+    // A job is now a value in a two-slot buffer: the writer fills a spare slot and publishes the INDEX
+    // BEFORE the handle (release), the handler loads the handle, snapshots the slot into a local, verifies
+    // the handle inside the snapshot, and only then claims it. A slot is overwritten only when no job is
+    // pending and no claim is in flight, and the handler owns its copy from the moment it is made.
+    //
+    // The ordering lives in g_job_ix's release/acquire pair and in g_arm's: the payload array itself is
+    // plain memory, exactly like the candidate tables this project already publishes this way. The
+    // protocol, not the compiler, is what keeps a write and a read of the same slot apart - and it does,
+    // because the writer runs only while g_arm == 0 and the reader zeroes g_arm only after snapshotting.
+    struct sieve_job
+    {
+        unsigned long long h = 0ull;
+        unsigned long long frame = 0ull;
+        reshade::api::subresource_box box{};
+        unsigned w = 0u, hh = 0u;      // the SAMPLED resource's own extent: the box was derived from it
+        unsigned fmt = 0u, pitch = 0u;
+        bool win = false;              // true = the 256x256 window copy, false = the peek's full texture
+    };
+    const unsigned JOB_SLOTS = 2u;
+    sieve_job g_jobs[JOB_SLOTS];
+    std::atomic<unsigned> g_job_ix{0u};        // the slot the handler must read (published before g_arm)
+    // P0-3: the sieve path never set g_sent_ok (only peek_copy did), so every SAMPLE line claimed the
+    // sentinel had not been planted. This one belongs to the sieve and is set where the memset happens.
+    std::atomic<bool> g_sieve_sent{false};
+    // Gauges that must be able to speak: a refused arm, a job refused at use time. Both are zero on a
+    // healthy run; a non-zero either one is the finding, printed on the SAMPLE line.
+    std::atomic<unsigned> g_arm_refused{0u};
+    std::atomic<unsigned> g_job_bad{0u};
+    // [PROBE-AUDIT 2026-11-26] FAULT INJECTION, off unless SieveFaultTest=1. With it set, every arm's box
+    // is deliberately made invalid (right beyond the resource's own width), so the use-time check must
+    // refuse the job and "jobs refused at use" must climb while no sample lands. A gauge that has never
+    // been seen to fail cannot be trusted; this is how this one is made to fail on purpose. Read once, at
+    // chain init, so the arm path never touches the ini.
+    bool g_fault_test = false;
+    // The two halves of the handoff. make_job() is a plain value builder so both armed paths (peek and
+    // sieve) fill the SAME shape; job_publish() is the only writer of g_jobs/g_job_ix/g_arm and must be
+    // called only when no job is pending (g_arm == 0), which is what keeps the spare slot spare.
+    sieve_job make_job(unsigned long long h, unsigned long long f, unsigned w, unsigned hh, unsigned fmt,
+                       unsigned pitch, bool win, const reshade::api::subresource_box &box)
+    {
+        sieve_job j;
+        j.h = h; j.frame = f; j.w = w; j.hh = hh; j.fmt = fmt; j.pitch = pitch; j.win = win; j.box = box;
+        return j;
+    }
+    void job_publish(const sieve_job &j)
+    {
+        const unsigned next = (g_job_ix.load(std::memory_order_relaxed) + 1u) % JOB_SLOTS;
+        g_jobs[next] = j;
+        g_job_ix.store(next, std::memory_order_release);     // the payload is live BEFORE the handle
+        g_arm.store(j.h, std::memory_order_release);
+    }
+    struct sieve_grade_t { unsigned long long h = 0ull; unsigned zero = 0u, milli = 0u, pos = 0u; bool has = false; };
+    sieve_grade_t g_sg[16];                 // one entry per watched handle
+    watch_item g_wl[16];                    // the watch list: the sieve's L1 keep set
+    std::atomic<unsigned> g_wl_n{ 0u };
+    unsigned g_wl_cur = 0u;
+    unsigned long long g_next_arm_frame = 0ull;   // rate limit: one arm per SIEVE_ARM_EVERY frames
+    const unsigned long long SIEVE_ARM_EVERY = 30ull;
+    const unsigned long long SIEVE_ARM_TIMEOUT = 120ull;   // no barrier in this many frames = not in use
+    unsigned char g_wl_miss[16] = {};             // consecutive timeouts per entry
+    unsigned char g_wl_dead[16] = {};             // parked after two timeouts, until the list changes
+    unsigned g_samp_w = 0u, g_samp_h = 0u;        // the SAMPLED RESOURCE's extent (the window is 256x256)
     // Two-channel DXGI formats and their bytes per pixel; 0 = not two-channel.
     unsigned two_ch_bpp(unsigned f)
     {
@@ -161,25 +249,70 @@ namespace
         // R279c: the armed peek - at the engine's RT -> SRV of the armed texture.
         // Taken with an exchange (one thread wins), recorded before our lock so our
         // own barriers re-entering this handler cannot deadlock or re-trigger.
+        //
+        // [PROBE-AUDIT 2026-11-26, P0-1] SNAPSHOT THE JOB, THEN CLAIM IT - in that order.
+        // The payload is a value in g_jobs[] now (see the note at its declaration), so this thread reads
+        // it into a LOCAL before the compare_exchange. Claiming first and reading globals afterwards was
+        // the bug: between the two the present thread could arm the next candidate and overwrite the
+        // window, which puts a box out of range for the resource being copied. The handle inside the
+        // snapshot is verified, so a rewrite that raced the snapshot is rejected rather than used.
         {
-            const unsigned long long armed = g_arm.load(std::memory_order_relaxed);
+            const unsigned long long armed = g_arm.load(std::memory_order_acquire);
             if (armed != 0 && olds != nullptr && news != nullptr)
                 for (uint32_t k = 0; k < count; ++k)
                 {
                     if (res[k].handle != armed) continue;
                     const unsigned o = static_cast<unsigned>(olds[k]), n = static_cast<unsigned>(news[k]);
-                    if (((o & rt) == 0 && (o & uav) == 0) || (n & srv) == 0) continue;   // R279d: RT or UAV -> SRV
+                    (void)o;
+                    // [SIEVE-L2 2026-11-26] ANY BARRIER OF THE WATCHED RESOURCE. The earlier rule waited for
+                    // RT/UAV -> SRV and never fired on this title (the candidates carry barriers but not that
+                    // transition). A barrier is a synchronisation point and `news[k]` is the state the ENGINE
+                    // declared; copying from it and restoring it is correct whatever transition it was, which
+                    // makes the rule independent of how a title names its passes.
+                    if (n == 0u || (n & (unsigned)reshade::api::resource_usage::copy_source) != 0u) continue;
+                    const sieve_job job = g_jobs[g_job_ix.load(std::memory_order_acquire) % JOB_SLOTS];
+                    if (job.h != armed || job.fmt == 0u)
+                    {
+                        // Two different things look alike here. If g_arm still names this handle, the payload
+                        // disagrees with the handle it was published with - that is the defect this gauge
+                        // exists to see. If g_arm has moved on, the present thread timed this job out and
+                        // armed the next one inside our window, which is the designed outcome: drop it.
+                        unsigned long long want = armed;
+                        if (g_arm.compare_exchange_strong(want, 0ull)) ++g_job_bad;
+                        continue;
+                    }
+                    // Belt and braces on the dimensions the copy is about to use. The window was derived
+                    // from this same job's extent, so a violation here means the handoff itself is broken
+                    // and the copy must not be recorded at all.
+                    if (job.box.right > job.w || job.box.bottom > job.hh ||
+                        job.pitch == 0u || (job.win && (job.w < 256u || job.hh < 256u)))
+                    {
+                        // Drop the job as well as the copy: leaving it armed would park the whole rotation
+                        // on a job that can never be used until the 200-frame timeout, and the SAMPLE line
+                        // it eventually printed ("saw no barrier") would describe the wrong failure.
+                        unsigned long long want = armed;
+                        (void)g_arm.compare_exchange_strong(want, 0ull);
+                        g_sieve_sent.store(false, std::memory_order_release);
+                        ++g_job_bad;
+                        continue;
+                    }
                     unsigned long long want = armed;
-                    if (!g_arm.compare_exchange_strong(want, 0ull)) break;
+                    if (!g_arm.compare_exchange_strong(want, 0ull)) break;   // someone else claimed / timed out
                     const reshade::api::resource src = { armed };
                     cl->barrier(src, news[k], reshade::api::resource_usage::copy_source);
-                    cl->copy_texture_to_buffer(src, 0, nullptr, g_rb, 0, g_pk_pitch / peek_bpp(g_pk_fmt), g_pk_h);
+                    // [SIEVE-L2] window when the sieve armed this copy, the full texture on the peek path.
+                    cl->copy_texture_to_buffer(src, 0, job.win ? &job.box : nullptr, g_rb, 0,
+                                               job.win ? 256u : (job.pitch / peek_bpp(job.fmt)),
+                                               job.win ? 256u : job.hh);
                     cl->barrier(src, reshade::api::resource_usage::copy_source, news[k]);
-                    g_pk_at = f;
-                    g_peek_due = f + 8ull;
+                    g_pk_at.store(f, std::memory_order_relaxed);
+                    g_peek_due.store(f + 8ull, std::memory_order_release);
                     break;
                 }
         }
+        // [SIEVE-L2] in SieveGrade-only mode the census table is not wanted: the focus path is the copy
+        // above, and the table's per-barrier mutex would be cost with no reader.
+        if (!g_census.load(std::memory_order_relaxed)) return;
         std::lock_guard<std::mutex> lk(g_cs);
         for (uint32_t k = 0; k < count; ++k)
         {
@@ -400,8 +533,10 @@ namespace
             if (g_sent_ok) { memset(wp, SENT, (size_t)need); g_api_dev->unmap_buffer_region(g_rb); }
         }
         g_pk_w = w; g_pk_h = hh; g_pk_fmt = fmt; g_pk_pitch = pitch; g_pk_handle = h;
+        g_win = false;   // [PROBE-AUDIT] the peek copies the whole texture; peek_read must not take the sieve branch
         g_arm_frame = f;
-        g_arm.store(h, std::memory_order_release);   // the barrier handler records the copy
+        // [PROBE-AUDIT 2026-11-26, P0-1] the peek publishes a job too: same handoff, whole texture, no box.
+        job_publish(make_job(h, f, w, hh, fmt, pitch, false, reshade::api::subresource_box{}));
         snprintf(l, sizeof l, "[MGPU][R279c] PEEK %u/3 ARMED at f=%llu: 0x%llx %ux%u fmt=%u (into RT %llu, RT->SRV %llu since birth). "
                               "Copied at the engine's next RT->SRV of it, inside the frame. Sentinel %s.",
                  g_peeks + 1, f, h, w, hh, fmt, to_rt, rt_srv, g_sent_ok ? "written (0xA5)" : "NOT written (map for write failed)");
@@ -422,6 +557,8 @@ namespace
         const float c0 = centre_of(g_pk_fmt);
         const float near_ = (bpp == 2) ? (1.5f / 255.0f) : 0.002f;
         double mn[4] = { 1e30, 1e30, 1e30, 1e30 }, mx[4] = { -1e30, -1e30, -1e30, -1e30 }, sum[4] = { 0, 0, 0, 0 }, sq[4] = { 0, 0, 0, 0 };
+        double sumabs[2] = { 0.0, 0.0 };
+        unsigned long long both_zero = 0ull;
         unsigned long long n = 0, at_c[4] = { 0, 0, 0, 0 }, pos[4] = { 0, 0, 0, 0 }, sent_px = 0;   // R279c: pixels still all-sentinel
         const unsigned char *base = (const unsigned char *)data;
         for (unsigned y = 0; y < g_pk_h; y += 2)
@@ -444,28 +581,80 @@ namespace
                     const float d = v - c0;
                     if (d < near_ && d > -near_) ++at_c[c];
                     if (d > 0.0f) ++pos[c];
+                    if (c < 2u) sumabs[c] += (double)(v < 0.0f ? -v : v);
+                }
+                // [SIEVE-L2] the funnel's "dead field" test needs both channels near zero, not one.
+                {
+                    const float vx = chan(px, g_pk_fmt, 0);
+                    const float vy = (nch > 1u) ? chan(px, g_pk_fmt, 1) : 0.0f;
+                    const float ax = (vx < 0.0f) ? -vx : vx, ay = (vy < 0.0f) ? -vy : vy;
+                    if (ax < 1e-5f && ay < 1e-5f) ++both_zero;
                 }
                 ++n;
             }
         }
         g_api_dev->unmap_buffer_region(g_rb);
         if (n == 0) return;
-        char l[520];
-        snprintf(l, sizeof l, "[MGPU][R279c] PEEK %u/3 (copied f=%llu, armed f=%llu): sentinel %s - %.1f%% of sampled pixels still 0xA5 "
-                              "(100%% = the copy never landed; 0%% = every sampled pixel was written by the copy).",
-                 g_peeks + 1, g_pk_at, g_arm_frame, g_sent_ok ? "was written" : "was NOT written",
-                 100.0 * (double)sent_px / (double)n);
+        // [SIEVE-L2] the sieve's numbers, taken before the peek's own log lines are built.
+        if (g_win)
+        {
+            unsigned slot = 16u;
+            for (unsigned i = 0; i < 16u; ++i) if (g_sg[i].has && g_sg[i].h == g_pk_handle) { slot = i; break; }
+            if (slot == 16u) for (unsigned i = 0; i < 16u; ++i) if (!g_sg[i].has) { slot = i; break; }
+            if (slot == 16u) slot = 0u;
+            g_sg[slot].h = g_pk_handle;
+            g_sg[slot].zero = (unsigned)(100.0 * (double)both_zero / (double)n);
+            g_sg[slot].milli = (unsigned)(1000.0 * sumabs[0] / (double)n);
+            g_sg[slot].pos = (unsigned)(100.0 * (double)pos[0] / (double)n);
+            g_sg[slot].has = true;
+            // [SIEVE-L2 2026-11-26] SAY THE NUMBERS WHEN THEY ARRIVE. The pick and the sampled candidate are
+            // different handles while the rotation walks the list, so waiting for the sieve's pick line to
+            // show a grade would report "pending" for most of the run.
+            char gl[240];
+            snprintf(gl, sizeof gl, "[MGPU][R279e] SIEVE GRADE 0x%llx %ux%u f=%u: zero=%u%% mean=%um pos=%u%% (%llu samples)",
+                     (unsigned long long)g_sg[slot].h, g_samp_w, g_samp_h, g_pk_fmt,
+                     g_sg[slot].zero, g_sg[slot].milli, g_sg[slot].pos, n);
+            mgpu::diag::info(gl);
+        }
+        char l[560];
+        // [PROBE-AUDIT 2026-11-26, P0-3] WHICH SENTINEL, FOR WHICH CONSUMER. The two armed paths plant the
+        // 0xA5 fill in different places, so the flag that proves it has to come from the same path: the
+        // sieve's from g_sieve_sent (set where its memset is), the peek's from g_sent_ok. Reading the
+        // peek's flag on a sieve sample reported "the map failed" on every sample of every SieveGrade-only
+        // run, and the landed test - the only thing that can prove the copy happened - never ran.
+        const bool sent = g_win ? g_sieve_sent.load(std::memory_order_acquire) : g_sent_ok;
+        const unsigned long long at = g_pk_at.load(std::memory_order_relaxed);
+        if (!sent)
+        {
+            // No sentinel was planted for THIS sample, so the percentage would be a lie. Say which link
+            // failed - the arm's write map - and keep the two gauges on the same line.
+            snprintf(l, sizeof l, "[MGPU][R279c] SAMPLE %u (copied f=%llu, armed f=%llu): the 0xA5 sentinel was "
+                                  "NOT planted at the arm (its readback could not be mapped for WRITE then), so the "
+                                  "landed test is skipped for this sample. The copy itself was issued at the "
+                                  "resource's barrier in this frame. [PROBE-AUDIT] arms refused %u, jobs refused at use %u.",
+                     g_peeks + 1, at, g_arm_frame,
+                     g_arm_refused.load(std::memory_order_relaxed), g_job_bad.load(std::memory_order_relaxed));
+        }
+        else
+        {
+            snprintf(l, sizeof l, "[MGPU][R279c] SAMPLE %u (copied f=%llu, armed f=%llu): %.1f%% of sampled pixels "
+                                  "still 0xA5 (100%% = the copy never landed; 0%% = every sampled pixel was written). "
+                                  "[PROBE-AUDIT] arms refused %u, jobs refused at use %u.",
+                     g_peeks + 1, at, g_arm_frame, 100.0 * (double)sent_px / (double)n,
+                     g_arm_refused.load(std::memory_order_relaxed), g_job_bad.load(std::memory_order_relaxed));
+        }
         mgpu::diag::info(l);
         for (unsigned c = 0; c < nch; ++c)
         {
             const double mean = sum[c] / (double)n, var = sq[c] / (double)n - mean * mean;
             snprintf(l, sizeof l, "[MGPU][R279b] PEEK %u/3 (copied f=%llu) channel %c: min=%.4f max=%.4f mean=%.4f sd=%.4f | "
                                   "at the no-motion centre (%.2f +- %.4f) %.1f%% | above it %.1f%% | %llu samples (every 2nd row, 4th column)",
-                     g_peeks + 1, g_pk_at, "xyzw"[c], mn[c], mx[c], mean, var > 0 ? std::sqrt(var) : 0.0,
+                     g_peeks + 1, at, "xyzw"[c], mn[c], mx[c], mean, var > 0 ? std::sqrt(var) : 0.0,
                      c0, near_, 100.0 * (double)at_c[c] / (double)n, 100.0 * (double)pos[c] / (double)n, n);
             mgpu::diag::info(l);
         }
     }
+
 
     void on_present(reshade::api::command_queue *q, reshade::api::swapchain *sc,
                     const reshade::api::rect *, const reshade::api::rect *, uint32_t, const reshade::api::rect *)
@@ -473,21 +662,47 @@ namespace
         if (sc == nullptr || !is_game(sc->get_device())) return;
         const unsigned long long f = g_frame.fetch_add(1, std::memory_order_relaxed) + 1;
         // R279b: the peek, three times; the read eight frames after each copy.
-        if (g_peek.load(std::memory_order_relaxed) && q != nullptr)
+        // [SIEVE-L2] the map is common to both consumers: whichever armed the copy, it is read here.
+        if (q != nullptr)
         {
             if (g_api_dev == nullptr) g_api_dev = sc->get_device();
-            if (g_peek_due != 0 && f >= g_peek_due) { g_peek_due = 0; peek_read(); ++g_peeks; }
-            else if (!g_hotkey && g_peek_due == 0 && g_arm.load() == 0 && g_peeks < 3u && (f == 1500ull || f == 3300ull || f == 6600ull)) peek_copy(q, f);   // R303: not in hotkey mode
-            else if (g_arm.load() != 0 && f > g_arm_frame + 600ull)
-            {   // R279c: armed, but the engine never transitioned it RT -> SRV in 600 frames
-                g_arm.store(0);
+            const unsigned long long due = g_peek_due.load(std::memory_order_acquire);
+            if (due != 0 && f >= due) { g_peek_due.store(0, std::memory_order_relaxed); peek_read(); ++g_peeks; }
+            // [SIEVE-L2 2026-11-26] the sieve's sampler: arm the next watched candidate when nothing is in
+            // flight, at most once every SIEVE_ARM_EVERY frames.
+            else if (g_sieve.load(std::memory_order_relaxed) && g_arm.load(std::memory_order_acquire) == 0 && f >= g_next_arm_frame) sieve_arm_next(f);
+            else if (g_peek.load(std::memory_order_relaxed) && !g_hotkey && due == 0 && g_arm.load(std::memory_order_acquire) == 0 && g_peeks < 3u && (f == 1500ull || f == 3300ull || f == 6600ull)) peek_copy(q, f);   // R303: not in hotkey mode
+            else if (g_arm.load(std::memory_order_acquire) != 0 && f > g_arm_frame + SIEVE_ARM_TIMEOUT)
+            {
+                // [SIEVE-L2 2026-11-26] a watched resource that saw NO barrier within SIEVE_ARM_TIMEOUT frames
+                // is not in use; waiting 600 frames on it cost 10 s per dead candidate and stalled the whole
+                // rotation. Two misses and the entry is parked for this watch list (a new census resets it).
+                // [SIEVE-L2b 2026-11-26] ONE MISS NOW, not two, and the timeout is 120 frames not 200.
+                // Measured 03:40: 13 watched, 13 of 20 samples were 200-frame timeouts on handles whose
+                // census barrier count was already 0 - 3.3 s each, and the whole rotation never reached the
+                // candidates that do barrier. A resource that shows no barrier in 1.3 s of frames is not in
+                // the frame's stream; the list is rebuilt whenever the census set changes, so parking it is
+                // cheap and re-entering it costs nothing.
+                const unsigned long long hh = g_arm.exchange(0ull);
+                g_sieve_sent.store(false, std::memory_order_release);   // that job never landed; nothing to certify
                 ++g_peeks;
-                char l[220];
-                snprintf(l, sizeof l, "[MGPU][R279c] PEEK %u/3: armed at f=%llu, no RT->SRV of it seen in 600 frames - disarmed, nothing copied.", g_peeks, g_arm_frame);
+                bool parked = false;
+                for (unsigned i = 0; i < 16u; ++i)
+                    if (g_wl[i].h == hh)
+                    {
+                        if (++g_wl_miss[i] >= 1u) { g_wl_dead[i] = 1u; parked = true; }
+                        break;
+                    }
+                char l[340];
+                snprintf(l, sizeof l, "[MGPU][R279c] SAMPLE %u: 0x%llx saw no barrier in %llu frames - skipped%s. "
+                                      "[PROBE-AUDIT] arms refused so far %u, jobs refused at use %u.",
+                         g_peeks, hh, SIEVE_ARM_TIMEOUT, parked ? " for this watch list (parked)" : "",
+                         g_arm_refused.load(std::memory_order_relaxed), g_job_bad.load(std::memory_order_relaxed));
                 mgpu::diag::info(l);
             }
         }
-        if ((f == 1200ull && g_reported == 0) || (f == 3000ull && g_reported == 1) || (f == 6000ull && g_reported == 2))
+        if (g_census.load(std::memory_order_relaxed) &&
+            ((f == 1200ull && g_reported == 0) || (f == 3000ull && g_reported == 1) || (f == 6000ull && g_reported == 2)))
         {
             ++g_reported;
             report(f, "fixed");
@@ -527,7 +742,7 @@ namespace
                     if (g_peek.load(std::memory_order_relaxed) && q != nullptr)
                     {
                         if (g_api_dev == nullptr) g_api_dev = sc->get_device();
-                        if (g_peek_due == 0 && g_arm.load() == 0 && g_peeks < 3u) peek_copy(q, f);
+                        if (g_peek_due.load(std::memory_order_acquire) == 0 && g_arm.load(std::memory_order_acquire) == 0 && g_peeks < 3u) peek_copy(q, f);
                         else
                         {
                             char l[220];
@@ -550,6 +765,130 @@ namespace
     }
 }   // namespace
 
+void watch_set(const watch_item *items, unsigned n)
+{
+    // [SIEVE-L2 2026-11-26] THE WATCH LIST, NOT A PICK. gpu1 hands its L1 keep set; the module samples them
+    // round-robin, one 256x256 window at a time, one sample in flight. Every candidate therefore accumulates
+    // measured evidence, and the funnel's content layer chooses from facts for all of them instead of from
+    // whichever handle happened to be picked first.
+    if (items == nullptr || n == 0u) { g_wl_n.store(0u, std::memory_order_release); return; }
+    if (n > 16u) n = 16u;
+    watch_item tmp[16];
+    unsigned k = 0u;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        if (items[i].h == 0ull || items[i].w < 256u || items[i].hh < 256u || peek_bpp(items[i].fmt) == 0u) continue;
+        tmp[k++] = items[i];
+    }
+    // [SIEVE-L2 2026-11-26] THE PARK STATE SURVIVES AN UNCHANGED LIST. gpu1 calls this on every sieve tick
+    // (10 s); resetting the misses each time put the parked, never-barriered candidates straight back into
+    // the rotation and burned another 200 frames on each of them - measured 00:46:19..00:46:41, the same
+    // three handles were skipped twice. Only a change of set is a reason to forget what we measured.
+    bool same = (k == g_wl_n.load(std::memory_order_acquire));
+    for (unsigned i = 0; same && i < k; ++i)
+        if (tmp[i].h != g_wl[i].h || tmp[i].w != g_wl[i].w || tmp[i].hh != g_wl[i].hh || tmp[i].fmt != g_wl[i].fmt)
+            same = false;
+    for (unsigned i = 0; i < k; ++i) g_wl[i] = tmp[i];
+    if (!same)
+    {
+        for (unsigned i = 0; i < 16u; ++i) { g_wl_miss[i] = 0u; g_wl_dead[i] = 0u; }
+        g_wl_cur = 0u;
+    }
+    else if (k != 0u)
+    {
+        // [SIEVE-L2b 2026-11-26] AN ALL-PARKED LIST MUST NOT BE A SILENT SAMPLER. Parking after one miss is
+        // only safe if something puts the entries back: an unchanged census set would otherwise leave every
+        // entry parked and the rotation stopped for the rest of the session, with no line saying so. One full
+        // re-sweep per watch_set call (the sieve tick, 10 s) is the bound - the same cost as a list change,
+        // and it cannot silence the instrument.
+        bool all_parked = true;
+        for (unsigned i = 0; i < k; ++i) if (g_wl_dead[i] == 0u) { all_parked = false; break; }
+        if (all_parked)
+        {
+            for (unsigned i = 0; i < 16u; ++i) { g_wl_miss[i] = 0u; g_wl_dead[i] = 0u; }
+            g_wl_cur = 0u;
+            mgpu::diag::info("[MGPU][R279c] SAMPLE rotation: every watched candidate was parked as never-barriered - "
+                             "re-arming the whole list for another pass (the set is unchanged).");
+        }
+    }
+    g_wl_n.store(k, std::memory_order_release);
+}
+
+void sieve_arm_next(unsigned long long f)
+{
+    // Arm the next watched candidate; the copy is recorded by on_barrier at the NEXT barrier of that resource,
+    // whatever transition it is, and mapped 8 frames later - the peek's rules, unchanged.
+    const unsigned n = g_wl_n.load(std::memory_order_acquire);
+    if (n == 0u || g_api_dev == nullptr) return;
+    if (g_arm.load(std::memory_order_acquire) != 0ull || g_peek_due.load(std::memory_order_acquire) != 0ull) return;
+    // [SIEVE-L2] skip entries parked as not-in-use; if every entry is parked there is nothing to sample.
+    unsigned tries = 0u;
+    while (tries < n && g_wl_dead[g_wl_cur % n] != 0u) { g_wl_cur = (g_wl_cur + 1u) % n; ++tries; }
+    if (tries >= n) return;
+    const watch_item it = g_wl[g_wl_cur % n];
+    g_wl_cur = (g_wl_cur + 1u) % n;
+    const unsigned bpp = peek_bpp(it.fmt);
+    if (bpp == 0u) return;
+    // [PROBE-AUDIT 2026-11-26] A REFUSED ARM MUST NOT RETRY EVERY PRESENT. The frame budget used to be
+    // armed only at the END of a successful arm, so any early return above re-entered here on the very
+    // next present - hundreds of failing map_buffer_region calls a second on the present thread instead
+    // of one every 30 frames. Every refusal below now sets the budget too, and counts itself.
+    if (it.w < 256u || it.hh < 256u)
+    { g_next_arm_frame = f + SIEVE_ARM_EVERY; ++g_arm_refused; return; }
+    const unsigned pitch = ((256u * bpp) + 255u) & ~255u;
+    const unsigned long long need = (unsigned long long)pitch * 256ull;
+    if (g_rb.handle != 0 && g_rb_size < need) { g_api_dev->destroy_resource(g_rb); g_rb = { 0 }; g_rb_size = 0; }
+    if (g_rb.handle == 0)
+    {
+        if (!g_api_dev->create_resource(reshade::api::resource_desc(need, reshade::api::memory_heap::gpu_to_cpu,
+                                                                     reshade::api::resource_usage::copy_dest),
+                                        nullptr, reshade::api::resource_usage::copy_dest, &g_rb))
+        { g_next_arm_frame = f + SIEVE_ARM_EVERY; ++g_arm_refused; return; }
+        g_rb_size = need;
+    }
+    {   // 0xA5 sentinel: bytes still 0xA5 after the copy were never written (R85/R279c).
+        // [PROBE-AUDIT 2026-11-26, P0-3] THE SENTINEL'S OWN FLAG. This path never set g_sent_ok (only
+        // peek_copy did), so peek_read believed the sentinel had never been planted and skipped the one
+        // test that proves the copy landed - on every SieveGrade-only run, while printing that the map had
+        // failed. g_sieve_sent is the sieve's own answer, set exactly where the memset happens.
+        void *wp = nullptr;
+        const bool mapped = g_api_dev->map_buffer_region(g_rb, 0, UINT64_MAX, reshade::api::map_access::write_only, &wp) && wp != nullptr;
+        if (!mapped)
+        {
+            g_sieve_sent.store(false, std::memory_order_release);
+            g_next_arm_frame = f + SIEVE_ARM_EVERY; ++g_arm_refused;
+            return;
+        }
+        memset(wp, SENT, (size_t)need);
+        g_api_dev->unmap_buffer_region(g_rb);
+        g_sieve_sent.store(true, std::memory_order_release);
+    }
+    const unsigned x0 = (it.w - 256u) / 2u, y0 = (it.hh - 256u) / 2u;
+    reshade::api::subresource_box box{};
+    box.left = x0; box.top = y0; box.front = 0u;
+    box.right = x0 + 256u; box.bottom = y0 + 256u; box.back = 1u;
+    if (g_fault_test) box.right = it.w + 1u;   // [PROBE-AUDIT] injected: one texel outside the resource
+    g_win = true;
+    g_pk_w = 256u; g_pk_h = 256u; g_pk_fmt = it.fmt; g_pk_pitch = pitch;
+    g_samp_w = it.w; g_samp_h = it.hh; g_pk_handle = it.h;
+    g_arm_frame = f;
+    g_next_arm_frame = f + SIEVE_ARM_EVERY;
+    job_publish(make_job(it.h, f, it.w, it.hh, it.fmt, pitch, true, box));
+}
+
+bool grade(unsigned long long handle, unsigned &zero_pct, unsigned &mean_milli, unsigned &pos_pct)
+{
+    for (unsigned i = 0; i < 16u; ++i)
+        if (g_sg[i].has && g_sg[i].h == handle)
+        {
+            zero_pct = g_sg[i].zero;
+            mean_milli = g_sg[i].milli;
+            pos_pct = g_sg[i].pos;
+            return true;
+        }
+    return false;
+}
+
 void init(void *game_device, unsigned screen_w, unsigned screen_h)
 {
     // R303: a second D3D12 chain must not change the scene size. On Far Cry 6
@@ -558,7 +897,31 @@ void init(void *game_device, unsigned screen_w, unsigned screen_h)
     // dllmain now calls this for the game's chain only; this check stays so a
     // future caller cannot reintroduce it. Same device = the game's own resize.
     if (g_on.load()) { if (game_device == g_dev) { g_w = screen_w; g_h = screen_h; } return; }
-    if (mgpu::gpu1::ui_ini_read("TexCensus", 0) != 1) return;
+    // [SIEVE-L2 2026-11-26] two independent consumers of this file's events: the census (TexCensus=1, its
+    // table and reports) and the sieve's content sampler (SieveGrade=1, focus()/grade() only). The sampler
+    // path registers the two events it needs and stops - no table, no hotkey, no reports.
+    const bool census_on = (mgpu::gpu1::ui_ini_read("TexCensus", 0) == 1);
+    const bool sieve_on = (mgpu::gpu1::ui_ini_read("SieveGrade", 0) == 1);
+    if (!census_on && !sieve_on) return;
+    g_sieve.store(sieve_on);
+    g_census.store(census_on);
+    // [PROBE-AUDIT] read ONCE here, never on the arm path: the fault injection is a build-scoped decision.
+    g_fault_test = (mgpu::gpu1::ui_ini_read("SieveFaultTest", 0) == 1);
+    if (g_fault_test)
+        mgpu::diag::warn("[MGPU][R279] SieveFaultTest=1: FAULT INJECTION ON - every armed box is deliberately "
+                         "made one texel too wide, so the use-time check must refuse every job and "
+                         "'jobs refused at use' must climb while no sample lands. THIS RUN MEASURES NOTHING.");
+    if (!census_on)
+    {
+        g_dev = game_device; g_w = screen_w; g_h = screen_h;
+        reshade::register_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::register_event<reshade::addon_event::present>(on_present);
+        g_on.store(true);
+        mgpu::diag::info("[MGPU][R279] SIEVE GRADE ON (SieveGrade=1): the sieve's content sampler only - a "
+                         "256x256 window of the focused candidate at its known-state write->SRV edge, mapped 8 "
+                         "frames later. No census table, no reports, nothing delivered.");
+        return;
+    }
     g_dev = game_device; g_w = screen_w; g_h = screen_h;
     g_peek.store(mgpu::gpu1::ui_ini_read("TexPeek", 0) == 1);   // R279b
     g_peek_fmt.store(mgpu::gpu1::ui_ini_read("TexPeekFormat", 0)); // R279d: 0 = the velocity usage signature

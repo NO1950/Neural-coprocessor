@@ -48,6 +48,7 @@
 #include "chain_colour_space.hpp"   // R345 (Knownmind, H1): ChainColorSpace, absent = no call
 #include "calibrator.hpp"   // R104: jitter compensation
 #include "mgpu_ini_parser.hpp"
+#include "mv_reproj.hpp"   // [R812] the vector lane's [R811b]: does the field reproject the picture? Pure CPU, no D3D.
 #include "screen.hpp"   // R108: the idle screen. Compiled since R108, called since V26.
 #include "sl_probe.hpp"   // SL1: is our own device an SL proxy
 #include "t119_keys.hpp"         // R300 (T1.19): Dom's keys, every one absent = off
@@ -65,6 +66,8 @@
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
 #include "fg_switch.hpp"
 #include "mvec_sel.hpp"    // [C1] the vector sieve, layer 1 made real (read-only: it never delivers)
+#include "probe.hpp"       // [SIEVE-L1 2026-11-25] the census accessor + scene_extent() the pool is built from
+#include "tex_census.hpp"  // [SIEVE-L2 2026-11-26] the focused content sample (256x256, known-state, map-later)
 #include "mvec_desc.hpp"   // [C1] the one probe accessor the sieve needs (see the header)  // [PORT v2] FgOurs=1 -> our own DLSS-G module (fg_ours.cpp); absent -> the line above
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
 #include "alt_ngx_hook.hpp"   // R382: is N01950's contract path in use (NgxHook / FfxHook)
@@ -581,7 +584,14 @@ namespace
         if (cnt0 > 1000ull && e0 >= still)
         {
             ++g_sw_cur.motion;
-            g_sw_cur.ratio_sum += (e0 > 0.0) ? eb / e0 : 1.0;
+            // [N2-e 2026-11-25] CLAMP. Measured 22:50: setting #4 printed a score of 8.7e200 - the per-probe
+            // ratio eb/e0 explodes when the reconstruction's error is huge or e0 is microscopic, and one such
+            // probe swamps a whole setting's average (the other four probes of that setting were ~1.0). A ratio
+            // above 10 carries no information: "far worse than none" is all it can mean. The average is what
+            // the pin decision reads, so a single outlier must not own it.
+            double r = (e0 > 0.0) ? eb / e0 : 1.0;
+            if (!(r >= 0.0) || r > 10.0) r = 10.0;
+            g_sw_cur.ratio_sum += r;
             if (eb > e0 * 1.10) ++g_sw_cur.worse;
         }
         if (decisive) { ++g_sw_cur.decisive; if (bestc >= 0 && bestc < 13) ++g_sw_cur.win[bestc]; }
@@ -630,11 +640,58 @@ static std::atomic<int> g_r315_phase{R315_WINDOW};
 // Key absent: g_hist_gate is 0, the stamp is never read, nothing else runs.
 static std::atomic<int> g_game_dlss{-1};
 static std::atomic<int> g_hist_gate{0};
+// [OURS 2026-11-24] NRScaleResolveDepth, made live. The key was read once at arm and handed to
+// the composite as s.nrs_res_depth; the panel could not touch it, so a value that only shows
+// its effect on ONE frame in many could not be interrogated in a session (every A/B cost a
+// restart, and the eye had to compare across runs). -1 = "not set by the panel this session":
+// the arm value applies, so the shipped behaviour is unchanged. The composite reads this once
+// per frame; flipping it takes effect on the next frame and touches no resource, no barrier and
+// no lock (the depth pointer is only chosen, never created or destroyed here).
+// ui_get_res_depth / ui_set_res_depth sit with the other panel setters, below.
+static std::atomic<int> g_nrs_res_depth_live{-1};
 void note_game_dlss(int evaluated) { g_game_dlss.store(evaluated, std::memory_order_relaxed); }
 int  history_gate() { return g_hist_gate.load(std::memory_order_relaxed); }
 static thread_local bool t_r315_tail = false;
 int  r315_phase() { return g_r315_phase.load(std::memory_order_relaxed); }
 void r315_tail_scope(bool on) { t_r315_tail = on; }
+// [R486r 2026-11-23] Route of the next copy on this thread. Consumed once by stream_mvec_copy.
+// Only the evaluate copy needs to set it (2); the barrier route is the default (1), the tail is
+// recognised by t_r315_tail (3), the tap by t_tap_copy_scope (6). The tagged/declared doors set
+// 4/5 around their call. Pure bookkeeping: one TLS store, no D3D12 call.
+static thread_local unsigned char t_mvec_route = 0;
+void mvec_route_scope(int route) { t_mvec_route = (unsigned char)(route & 0xFF); }
+// [R486r] The probe key is read ONCE at arm, not on every stream_mvec_copy: ini_read_flag uses a
+// 64 KiB stack buffer, and the copy path must not pay that. The arm path already reads keys; this
+// adds one read per session, not one per frame.
+static std::atomic<int> g_mvec_route_probe{-1};
+void mvec_route_probe_init()
+{
+    if (g_mvec_route_probe.load(std::memory_order_relaxed) >= 0) return;
+    const int v = ini_read_flag("MVecRouteProbe") ? 1 : 0;
+    g_mvec_route_probe.store(v, std::memory_order_relaxed);
+    if (v != 0)
+        mgpu::diag::info("[MGPU][R486r] MVEC ROUTE PROBE armed (MVecRouteProbe=1): per-slot last writer + "
+                         "per-route counters. Read-only: no D3D12 call, no Map, no GetDesc, no wait.");
+}
+// [R812 2026-11-26] MVecReproj=1: cut two consecutive colour windows around each [C2] vector sample
+// and run the reprojection test on them. Off by default; read ONCE at arm (ini_read_flag has a 64 KiB
+// stack buffer and the evaluate path must not pay it). Off = two extra branches per evaluate.
+static std::atomic<int> g_mvec_reproj{-1};
+static bool mvec_reproj_on()
+{
+    int v = g_mvec_reproj.load(std::memory_order_relaxed);
+    if (v < 0)
+    {
+        v = ini_read_flag("MVecReproj") ? 1 : 0;
+        g_mvec_reproj.store(v, std::memory_order_relaxed);
+        if (v != 0)
+            mgpu::diag::info("[MGPU][R812] MV REPROJECTION armed (MVecReproj=1): the delivered field is warped "
+                             "against two consecutive colour windows and scored (null / +-raw / +-px). Meant to be "
+                             "the vector lane's [R811b]: a measurement, not a chooser - nothing is delivered "
+                             "differently because of it.");
+    }
+    return v != 0;
+}
 void r312_set_target(unsigned w, unsigned h, unsigned fmt)
 {
     g_r312_w.store(w, std::memory_order_relaxed); g_r312_h.store(h, std::memory_order_relaxed);
@@ -10329,14 +10386,86 @@ namespace
         // THE SLOT'S LAST WRITER, not the calibrator's last declared handle - audit O6/V8: the old
         // reading was attached to the scene handle and certified a false verdict.
         std::atomic<unsigned long long> mvec_slot_src[RING] = {};
+        // [R486r 2026-11-23] WHO WROTE THE SLOT LAST, AND WHEN. CPU-only bookkeeping for the
+        // "source empty at evaluate or lane overwritten later" question. No D3D12 call, no Map,
+        // no GetDesc, no wait: one relaxed store per successful copy, one relaxed load per sample.
+        // route: 1 barrier, 2 evaluate, 3 tail, 4 tagged, 5 declared (FFX), 6 tap, 0 unknown.
+        std::atomic<unsigned char> mvec_slot_route[RING] = {};
+        std::atomic<unsigned long long> mvec_slot_route_f[RING] = {};
+        std::atomic<unsigned long long> mvec_route_seq{0};
+        std::atomic<unsigned long long> mvec_route_n[7] = {};
         // [C2] the content sample: our own readback of the delivered region, on our own cadence.
         // Same source (s.nxfer) and same decoder as [R257], separate buffer so the author's 3-shot
         // probe keeps its semantics and the two can never overwrite each other's pending copy.
         ID3D12Resource *zw_rb = nullptr;
+        unsigned zw_wb = 0u;                       // [R812] the window's row bytes (256 * texel bytes of the field's format)
         bool zw_pending = false;
+        unsigned char zw_fresh = 0u;               // [R141e] the sample's own fresh/0 = carried, 0.5.1's z_fresh
+        // [R141g 2026-11-23] STOP RESET (experimental, key StopReset=1): the C2 sample already says when
+        // the lane has gone still. The first still sample after a moving one asks the NEXT NR evaluate to
+        // discard its history once. This tests the "the error is accumulated over the motion and decays
+        // after it" reading of the transition: if the 5-6 s tail is our NR history, one reset at the stop
+        // collapses it; if it is upstream, nothing changes. Key absent: one load per C2 sample.
+        unsigned stop_reset_on = 0u;
+        unsigned char z_prev_rest = 0u;
+        std::atomic<unsigned> stop_reset_next{0u};
+        std::atomic<unsigned long long> stop_resets{0ull};
         unsigned zw_n = 0;
+        // ---- [R812 2026-11-26] THE COLOUR WINDOW FOR THE REPROJECTION TEST ----
+        // Two consecutive frames of the SAME 256x256 region of the transported colour, cut one frame
+        // before and on the frame the vector window ([C2]) is cut. Both come out of s.nxfer - our own
+        // staging buffer - so this touches no game resource and re-orders nothing in the delivery path.
+        // Without them the vector lane has no [R811b] equivalent: zero%/mean can say "not dead" but
+        // cannot tell a velocity field from a normal map, which is the whole question.
+        ID3D12Resource *rp_rb[2] = { nullptr, nullptr };   // READBACK, 256 KB each
+        unsigned rp_ix = 0u, rp_have = 0u;
+        unsigned long long rp_f[2] = { 0ull, 0ull };       // the frame each window was cut at
+        unsigned rp_ox[2] = { 0u, 0u }, rp_oy[2] = { 0u, 0u };   // its origin inside the colour resource
+        unsigned rp_cw = 0u, rp_ch = 0u;                   // the colour extent those origins belong to
         unsigned long long zw_f = 0ull;
         unsigned long long zw_src = 0ull;
+        // [R486r] the same snapshot's route fields, so [R486] can say WHICH writer the bytes it
+        // just measured belong to, and whether the slot was written again after the snapshot.
+        unsigned char zw_route = 0u;
+        unsigned zw_slot = 0u;
+        unsigned long long zw_route_f = 0ull;
+        unsigned long long zw_seq = 0ull;
+        // [R486n 2026-11-25] the vector content gauge's own cadence and the window it reads. 301, not 300:
+        // the lane alternates fresh/carried with the 2-frame real/generated pattern, so an even period
+        // samples the same class every time (the depth gauge had exactly that bug on 2026-11-25: 11 of 14
+        // samples came out `carried` while [R809c] said the true mix was 53% declared).
+        unsigned mvec_probe_every = 301u;
+        unsigned zw_win_x = 0u, zw_win_y = 0u;
+        // ---- [S1a 2026-11-25] THE DEPTH CONTENT PROBE, ON THE CONSUMER SIDE ([R811b]) ----
+        //
+        // WHAT [R244] CANNOT ANSWER, AND WHY THIS EXISTS. [R244] reads the TRANSPORT slot (ndev_b) and
+        // fires three times, at f=300/900/1800 - i.e. inside the loading/menu window this project
+        // refuses to draw conclusions from. Measured 2026-11-25: probe 1 read a CLEARED frame (100% at
+        // 0.0) and probes 2 and 3 said UNDECIDED. And the texture the model is actually handed is
+        // tex_depth[ii] AFTER the DepthCarry substitution, which the transport slot does not describe.
+        // So this one reads the delivered texture, from f>600, every 300th frame, and 256x256 only.
+        //
+        // WHY 256x256 AND NOT THE PLANE. The full-plane readback + CPU sweep is the documented 1 Hz
+        // self-injury in this project (see the note on the [R486] sample below, which still sweeps the
+        // whole field). 65,536 floats twice per 300 frames is ~1/200 of that work.
+        //
+        // src: 1 = the TAP's depth, 2 = the game's DECLARED depth, 3 = the declared depth CARRIED onto a
+        // tap frame by DepthCarry. The two conventions are not the same quantity (0.5.1 measured the
+        // declared field as linear 438-7067 and the tap's as 0.0014-0.023), so the buckets must be
+        // separate or the p50 is meaningless.
+        ID3D12Resource *dpx_rb = nullptr;
+        bool dpx_pending = false;
+        unsigned long long dpx_f = 0ull;
+        unsigned char dpx_src = 0u;
+        unsigned dpx_n = 0u;
+        // [S1b' 2026-11-25] HOW OFTEN, AS A KEY, so the gauge's own cost can be measured instead of
+        // argued. 0 = never (the control arm). The default is 301, NOT 300, and that is a measurement
+        // fix, not a taste: 300 is exactly 150 pairs of the real/generated alternation the game's own
+        // frame generation produces, so a 300-frame cadence lands on the SAME position of every pair -
+        // measured 2026-11-25 19:19, 11 of 14 samples came out `carried` while [R809c] said the true mix
+        // was 53% declared. An ODD period makes the class alternate. (It was not parity: all 14 samples
+        // were even frames and the class still varied - it is the period being an integer multiple of 2.)
+        unsigned dpx_every = 301u;
         unsigned long long mvec_gate_skips = 0ull;   // [C2b] frames the validity gate refused
         // [C3a] CARRY. The last slot that carried a REAL copy (a fresh field) and its frame, so a
         // frame with no usable declaration can be handed that field instead of NONE - the vector
@@ -10523,12 +10652,29 @@ namespace
         unsigned long long mvec_seen_handle = 0;
         unsigned long long mvec_stable = 0;
         unsigned long long mvec_unpacks = 0;
+        // [R141f 2026-11-23] WHERE THE UNPACK DECISION IS LOST. The copy-queue and inline unpack
+        // code is line-identical to 0.5.1, yet this tree's [R78] unpacked=209 vs its copies=4841
+        // while 0.5.1 is 5924/5931. These counters split the two paths and the r338 latch:
+        //   cq_*     : stream_cq_submit reaching the unpack site, r331_mvec_in_slot true, r338(slot,f) != (slot,f)
+        //   inline_* : the non-cq evaluate site, use_cq, mvec_here (r331_mvec_bound)
+        // Read-only; one relaxed add per call.
+        std::atomic<unsigned long long> mvec_cq_calls{0}, mvec_cq_r331{0}, mvec_cq_diff{0};
+        std::atomic<unsigned long long> mvec_inline_calls{0}, mvec_inline_use_cq{0}, mvec_inline_mvec{0};
         unsigned long long mvec_bound = 0, mvec_skipped = 0;
         // [C1] THE SAME COUNTER, READABLE OUTSIDE mvec_cs. The sieve runs at the top of
         // stream_mvec_copy(), BEFORE that function takes mvec_cs; a plain 64-bit read of
         // mvec_bound there can tear, and a torn value becomes a wrong `producing` answer.
         // Written only where mvec_bound is written, under the same lock.
         std::atomic<unsigned long long> mvec_bound_a{0};
+        // [R78 2026-11-23] 0.5.1's keep accounting, ported from nc-051:11099/26213. Without it the
+        // line shows unpacked=113/bound=1231 and the reader cannot tell "113 fresh, 1118 keep" from
+        // "the consumer stalled". Keep-age is what says whether the generated frames are handed a
+        // one-frame-old field or a 143-frame-old one.
+        std::atomic<unsigned long long> mvec_bound_fresh{0};
+        std::atomic<unsigned long long> mvec_bound_keep{0};
+        std::atomic<unsigned long long> mvec_keep_age1{0};
+        std::atomic<unsigned long long> mvec_keep_age2{0};
+        std::atomic<unsigned long long> mvec_keep_age3p{0};
         unsigned long long mvec_seen_valid = 0, mvec_seen_invalid = 0;
         unsigned long long mvec_contract = 0;
         unsigned long long mvec_flag_disagree = 0;
@@ -10593,6 +10739,31 @@ namespace
         // copies. mvec_keep_f: the frame it was copied on, 0 = never.
         ID3D12Resource *tex_mvec_keep = nullptr;
         unsigned long long mvec_keep_f = 0;
+
+        // ---- [OURS 2026-11-24] THE KEEP's THREE DEGREES OF FREEDOM, as keys ----
+        //
+        // Why they exist. The keep was built as part of the author's NRFrameFilter>=2 ("fix the
+        // vectors"): its REFRESH and its BIND both sit behind `(fg_act || fgx::on())`, and fg_act
+        // is `fgmap::act() && fgmap::fg_active()` with `act() = NRFrameFilter >= 2`. At the working
+        // point NRFrameFilter=0 with our own frame generation off, both are false: the kept texture
+        // is never refreshed and the branch can never fire, so the game's generated presents are
+        // handed DLSSNR.MVec = nullptr. "Keep" has therefore never been compared against "no vector"
+        // in that configuration - what was compared was null against null.
+        //
+        // vec_carry_any (KeepCarry=1) makes the carry what its name says: a frame with no fresh
+        // field is handed the last good one, whoever owns the presents. vec_keep_frac (KeepFrac)
+        // scales that handed field and is SIGNED, so a negative value tests the other side of the
+        // interval; vec_fresh_frac (FreshFrac) does the same for frames that DO have a fresh
+        // field; vec_keep_bind (KeepBind=0) drops the carry entirely (R61's unset), which makes
+        // "do not send it" a single variable too. Every one of them defaults to today's behaviour.
+        // VecLive=1 re-reads all four from mgpu.ini every 120 consumed frames (the FGLive idiom),
+        // so one session sweeps the space without a restart and without a new hotkey.
+        float vec_fresh_frac = 1.0f;
+        float vec_keep_frac = 1.0f;
+        unsigned vec_keep_bind = 1u;
+        unsigned vec_carry_any = 0u;
+        unsigned vec_live = 0u;
+        unsigned long long vec_live_at = 0ull;
 
         // ---- R30/R63: depth transport ----
         //
@@ -10675,6 +10846,25 @@ namespace
         // R376: set by stream_depth_from_game when a copy of the game's own depth landed in the slot (DepthSource
         // only; never set with the key absent). Read at the seal, cleared for the next frame beside mvec_slot_valid.
         std::atomic<unsigned char> depth_eval_valid[RING] = {};
+        // [DF-11 / DepthCarry] the last depth that came from the game's own declaration, and the frame it came
+        // from. Created always (like 0.5.1) so the key can be flipped between runs. On a frame whose depth did
+        // NOT come from the declaration - the game's own frame generation doubles its present rate, so half of
+        // the presents have no fresh evaluate and the tap's depth is a different convention - the kept depth is
+        // substituted for the tap's inside the bridge list that already orders this frame's evaluate: no new
+        // queue, no wait, no consumer change. Key absent/0: nothing below runs.
+        ID3D12Resource *tex_depth_keep = nullptr;
+        unsigned long long depth_keep_f = 0ull;
+        unsigned depth_carry_on = 0u;
+        unsigned long long depth_carry_kept = 0ull, depth_carry_used = 0ull, depth_carry_stale = 0ull;
+        unsigned char depth_route_kind[RING] = {};   // 1 = the tap, 2 = the game's declaration, 0 = none
+        // [R141i 2026-11-25] Test switch: evaluate every seal, including one that is not the newest.
+        // Default 0 keeps the newest gate (identical to 0.5.1's code); 1 tests whether the 5% of
+        // evaluates with a 2-frame-old history (the newest gate) is the flicker's vector path.
+        unsigned nr_eval_all = 0u;
+        // [R141j 2026-11-25] 0.5.1's no-vectors/depth skip for the FG record: only a depth that came
+        // from the game's own declaration may generate; a tap/carry frame passes nullptr and the
+        // module skips it (0.5.1's 484 skips at 7200 handoffs). Default 0 keeps today's behaviour.
+        unsigned fg_skip_tap = 0u;
 
         unsigned long long depth_unpacks = 0;
         unsigned long long depth_bound = 0, depth_skipped = 0;
@@ -11819,7 +12009,7 @@ namespace
         if (k == nullptr) return 0;
         if (*k < '0' || *k > '9') return 0;
         const int v = atoi(k);
-        return (v == 0 || v == 1 || v == 2) ? v : 0;   // R404: 2 = at finish_present of the same frame
+        return (v == 0 || v == 1 || v == 2 || v == 3) ? v : 0;   // R404: 2 = finish_present; 3 = conditional [R141o]
     }
 
     int ini_read_sr_int(const char *key, int dflt, int lo, int hi)
@@ -12185,6 +12375,8 @@ namespace {
         for (unsigned di = 0; di < 2; ++di)
             if (s.tex_depth[di] != nullptr)
             { s.tex_depth[di]->Release(); s.tex_depth[di] = nullptr; }
+        if (s.tex_depth_keep != nullptr) { s.tex_depth_keep->Release(); s.tex_depth_keep = nullptr; }   // [DF-11]
+        s.depth_keep_f = 0ull;
         s.mvec_dirty = true;
         s.mvec_in_read = false;
         if (s.tex_pong != nullptr) { s.tex_pong->Release(); s.tex_pong = nullptr; }
@@ -12241,12 +12433,21 @@ namespace {
         for (int i = 0; i < 4; ++i) { s.cp_kx_votes[i] = 0; s.cp_ky_votes[i] = 0; }   // R278b: 4 buckets
         if (s.vp_rb != nullptr) { s.vp_rb->Release(); s.vp_rb = nullptr; }   // R257
         if (s.zw_rb != nullptr) { s.zw_rb->Release(); s.zw_rb = nullptr; }   // [C2]
+        for (int k = 0; k < 2; ++k) if (s.rp_rb[k] != nullptr) { s.rp_rb[k]->Release(); s.rp_rb[k] = nullptr; }   // [R812]
+        s.rp_have = 0u; s.rp_ix = 0u;
         if (s.r315_rb != nullptr) { s.r315_rb->Release(); s.r315_rb = nullptr; }   // R315b
         s.r315_rb_pending = false; s.mvec2_off = 0;
         g_r315_phase.store(R315_WINDOW, std::memory_order_relaxed);
         s.vp_pending = false; s.vp_n = 0;
         if (s.dp_rb != nullptr) { s.dp_rb->Release(); s.dp_rb = nullptr; }   // R244
         s.dp_pending = false; s.dp_n = 0; s.dp_agree = s.dp_disagree = 0; s.dp_written = false;
+        // [S1a 2026-11-25] the [R811b] window readback. Caught in review AFTER the first S1 build was
+        // deployed: it was created lazily and never released, so every re-arm (a resolution change) leaked
+        // 262 KB. Small, but it is the exact shape this project already paid for once - a per-rebuild
+        // allocation that is never returned (the NGX buffers that took VRAM from 2.24 GB to 15.4 GB).
+        // Released in the same place, and under the same drain guarantee, as dp_rb/zw_rb above.
+        if (s.dpx_rb != nullptr) { s.dpx_rb->Release(); s.dpx_rb = nullptr; }   // [S1a]
+        s.dpx_pending = false; s.dpx_n = 0u;
         if (s.nfence != nullptr) { s.nfence->Release(); s.nfence = nullptr; }
         // ---- HANGFIX 2026-09-12: DRAIN *GPU 0* BEFORE FREEING WHAT IT READS ----
         //
@@ -15398,6 +15599,13 @@ namespace
                 h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
                              D3D12_RESOURCE_FLAG_NONE,
                              D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[1]);
+            // [DF-11 / DepthCarry, 0.5.1 parity] one more of the same size: the last depth from the game's
+            // declaration. Created always so DepthCarry can be flipped between runs without a rebuild.
+            if (SUCCEEDED(h))
+                h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &s.tex_depth_keep);
+            s.depth_keep_f = 0ull;
         }
 
         // ---- R78: the MVec pair, at the GAME'S velocity size and format ----
@@ -19881,9 +20089,30 @@ void intensity_step(int dir)
     }
 }
 
+// [OURS 2026-11-24] NRScaleResolveDepth as a LIVE switch. See g_nrs_res_depth_live near the top
+// of this file for why. Read on the bridge thread once per frame; written from the panel's render
+// thread. No allocation, no state machine, no lock: it only chooses whether the composite is
+// handed the depth texture it already bound for NGX.
+bool ui_get_res_depth()
+{
+    const int lv = g_nrs_res_depth_live.load(std::memory_order_relaxed);
+    return (lv >= 0) ? (lv != 0) : str().nrs_res_depth;
+}
+void ui_set_res_depth(bool on)
+{
+    g_nrs_res_depth_live.store(on ? 1 : 0, std::memory_order_relaxed);
+    (void)ui_ini_write("NRScaleResolveDepth", on ? 1 : 0);
+    char l[340];
+    snprintf(l, sizeof l,
+             "[MGPU][R141l] NRS RESOLVE DEPTH -> %s (LIVE from the next frame; mgpu.ini "
+             "NRScaleResolveDepth=%d). ON = the composite uses depth to cut the neural residual at "
+             "silhouettes. OFF = it never does, which is the value the 11-21 config ran with.",
+             on ? "ON" : "OFF", on ? 1 : 0);
+    mgpu::diag::info(l);
+}
+
 // R227. See the header. One flag, one reason, read at stream_request.
-static std::atomic<bool> g_no_real_vectors{false};
-static char g_no_real_vectors_why[160] = "";
+static std::atomic<bool> g_no_real_vectors{false};static char g_no_real_vectors_why[160] = "";
 void stream_note_no_real_vectors(const char *why)
 {
     if (why != nullptr) { strncpy(g_no_real_vectors_why, why, sizeof g_no_real_vectors_why - 1); g_no_real_vectors_why[sizeof g_no_real_vectors_why - 1] = '\0'; }
@@ -20054,6 +20283,10 @@ void stream_request()
                 s.sr_on = 0u;
             }
             s.signal_at    = (unsigned)ini_read_signal_at();
+            if (s.signal_at == 3u)
+                mgpu::diag::info("[MGPU][R141o] SignalAt=3 CONDITIONAL: game FG active -> 0 (effects-time, the "
+                                 "stable slow signal), inactive -> 2 (finish_present, one frame earlier). The "
+                                 "detector is the game's own DLSS-G NGX feature (id 11) at CreateFeature/Evaluate.");
             if (s.signal_at == 1u && mgpu::dx11producer::on())
             {   // R408: SignalAt=1 signals from the PRESENT event, whose queue on a DX11 title is a D3D11 context.
                 mgpu::diag::info("[MGPU][R408] SignalAt=1 is for D3D12 games; this is the DX11 producer - SignalAt=0 for this arm.");
@@ -20067,6 +20300,64 @@ void stream_request()
             s.rw_on         = (unsigned)ini_read_sr_int("RingWindow", 0, 0, 1);
             s.sr_mv_mode    = (unsigned)ini_read_sr_int("SRMvLowRes", 0, 0, 2);
             s.seal_valid_on = (unsigned)ini_read_sr_int("MVecSealValid", 0, 0, 1);   // R331
+            // [R141g 2026-11-23] StopReset=1: one DLSSNR.Reset on the first NR evaluate after the C2
+            // sample sees the lane go still. Diagnostic for the history-accumulation reading; absent/0
+            // leaves every path byte-identical.
+            s.stop_reset_on = (unsigned)ini_read_sr_int("StopReset", 0, 0, 1);
+            // [OURS 2026-11-24] The keep's three degrees of freedom, plus the live switch.
+            // Defaults are today's behaviour byte for byte: 1.0 / 1.0 / bind / carry-off.
+            // VecLive only decides whether the four are re-read while running; the values
+            // themselves are the sweep.
+            s.vec_fresh_frac = ini_read_float("FreshFrac", 1.0f);
+            s.vec_keep_frac  = ini_read_float("KeepFrac", 1.0f);
+            if (!(s.vec_fresh_frac >= -2.0f && s.vec_fresh_frac <= 2.0f)) s.vec_fresh_frac = 1.0f;
+            if (!(s.vec_keep_frac  >= -2.0f && s.vec_keep_frac  <= 2.0f)) s.vec_keep_frac  = 1.0f;
+            s.vec_keep_bind = (unsigned)ini_read_sr_int("KeepBind",  1, 0, 1);
+            s.vec_carry_any = (unsigned)ini_read_sr_int("KeepCarry", 0, 0, 1);
+            s.vec_live      = (unsigned)ini_read_sr_int("VecLive",   0, 0, 1);
+            s.vec_live_at   = 0ull;
+            {
+                char kv[340];
+                snprintf(kv, sizeof kv,
+                         "[MGPU][R78k] VEC FRACS at arm: fresh=%.2f keep=%.2f bind=%u carry=%u live=%u. "
+                         "fresh/keep multiply the mv_k the model is handed (signed); bind=0 hands a frame "
+                         "with no fresh field NO vectors; carry=1 carries the last good field whoever owns "
+                         "the presents.",
+                         s.vec_fresh_frac, s.vec_keep_frac, s.vec_keep_bind, s.vec_carry_any, s.vec_live);
+                mgpu::diag::info(kv);
+            }
+            s.z_prev_rest = 0u;
+            s.stop_reset_next.store(0u, std::memory_order_relaxed);
+            s.stop_resets.store(0ull, std::memory_order_relaxed);
+            if (s.stop_reset_on != 0u)
+                mgpu::diag::info("[MGPU][R141g] STOP RESET=1: the first [R486] C2 sample that says at_rest "
+                                 "after one that did not arms ONE DLSSNR.Reset on the next evaluate. One "
+                                 "reset per stop; counted in [R826]. Diagnostic: if the transition tail "
+                                 "collapses to a frame, the accumulated error was our NR history.");
+            // [R141h 2026-11-24] DepthCarry: 0.5.1's DF-11 depth keep, ported for parity. On a frame whose depth
+            // did not come from the game's own declaration, the last declared depth replaces the tap's in the
+            // bridge list ([R809c] counts it). Absent/0: nothing changes, and the tap's depth is left alone.
+            s.depth_carry_on = (unsigned)ini_read_sr_int("DepthCarry", 0, 0, 1);
+            s.nr_eval_all = (unsigned)ini_read_sr_int("NREvalAll", 0, 0, 1);
+            s.dpx_every = (unsigned)ini_read_sr_int("DepthProbeEvery", 301, 0, 3000);   // [S1b'] 0 = control arm, odd default
+            s.mvec_probe_every = (unsigned)ini_read_sr_int("MVecProbeEvery", 301, 0, 3000);   // [R486n] 0 = control arm, odd default
+            if (s.nr_eval_all != 0u)
+                mgpu::diag::info("[MGPU][R141i] NREVALALL=1: the NR evaluates every seal, including one that is "
+                                 "not the newest. Test switch for the [R87] 2+ elapsed tail; absent/0 = the "
+                                 "0.5.1 newest gate, unchanged.");
+            s.fg_skip_tap = (unsigned)ini_read_sr_int("FgSkipTapDepth", 0, 0, 1);
+            if (s.fg_skip_tap != 0u)
+                mgpu::diag::info("[MGPU][R141j] FGSKIPTAPDEPTH=1: the FG record gets the depth only when it "
+                                 "came from the game's declaration (depth_route_kind==2). A tap/carry frame "
+                                 "passes nullptr and the module skips it - 0.5.1's no-vectors/depth skip, "
+                                 "restored as a source fix.");
+            s.depth_keep_f = 0ull;
+            s.depth_carry_kept = s.depth_carry_used = s.depth_carry_stale = 0ull;
+            for (unsigned ri = 0; ri < stream_state::RING; ++ri) s.depth_route_kind[ri] = 0u;
+            if (s.depth_carry_on != 0u)
+                mgpu::diag::info("[MGPU][R141h] DEPTH CARRY=1: on a frame whose depth did not come from the "
+                                 "game's declaration, the last declared depth is substituted for the tap's "
+                                 "inside the bridge list ([R809c]). 0.5.1's DF-11, ported for parity.");
             if (s.seal_valid_on != 0u)
                 mgpu::diag::info("[MGPU][R331] MVecSealValid=1: the consumer binds depth and vectors by the frame "
                                  "tag written with the seal, not by the live slot flag; with the copy queue it "
@@ -20535,6 +20826,9 @@ static void r409_signal_door(void *queue_v)
 {
     stream_state &s = str();
     if (s.sig_fence.load(std::memory_order_relaxed) == nullptr) return;   // off / not armed: one load
+    // [R141o] SignalAt=3: while the game's own DLSS-G feature is evaluating, this early door stays
+    // shut and the effects-time (0) signal in the next frame is the one that runs. No lock, one load.
+    if (s.signal_at == 3u && mgpu::calibrator::game_fg_active()) return;
     s.sig_inflight.fetch_add(1u, std::memory_order_seq_cst);
     ID3D12Fence *f = s.sig_fence.load(std::memory_order_seq_cst);
     const unsigned long long n = s.produced_a.load(std::memory_order_acquire);
@@ -22150,7 +22444,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             return;
         }
         s.armed = true;
-        if (s.signal_at == 2u && s.gfence != nullptr) s.sig_fence.store(s.gfence, std::memory_order_seq_cst);   // R409: open the gate
+        if ((s.signal_at == 2u || s.signal_at == 3u) && s.gfence != nullptr) s.sig_fence.store(s.gfence, std::memory_order_seq_cst);   // R409: open the gate
         // R270b. Off unless mgpu.ini says LaunchRecord=1 (the launcher writes it).
         QueryPerformanceCounter(&s.ll_t0); s.ll_p0 = s.produced; s.ll_c0 = s.consumed;
         s.rec_on = ini_read_flag("LaunchRecord");
@@ -22252,12 +22546,20 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
         }
         s.n16_ini_ok = false;  // R219-2: same
+        mvec_route_probe_init();   // [R486r] read the key HERE (arm thread), never in stream_mvec_copy
         // R88: gxfer exists and the mvec geometry is final from here.
         // The flags are zeroed explicitly: std::atomic's default constructor
         // does not value-initialise before C++20, and relying on the static
         // storage being zero is the kind of assumption this file pays for.
         for (unsigned q = 0; q < stream_state::RING; ++q)
+        {
             s.mvec_slot_valid[q].store(0u, std::memory_order_relaxed);
+            s.mvec_slot_route[q].store(0u, std::memory_order_relaxed);      // [R486r]
+            s.mvec_slot_route_f[q].store(0ull, std::memory_order_relaxed);  // [R486r]
+        }
+        s.mvec_route_seq.store(0ull, std::memory_order_relaxed);            // [R486r]
+        for (unsigned r = 0; r < 7u; ++r)
+            s.mvec_route_n[r].store(0ull, std::memory_order_relaxed);       // [R486r]
         for (unsigned q = 0; q < stream_state::RING; ++q)   // R376
             s.depth_eval_valid[q].store(0u, std::memory_order_relaxed);
         for (unsigned q = 0; q < stream_state::TAG_RING; ++q)   // R331 / R331b
@@ -22438,7 +22740,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // L3: at SignalAt=1 the signal is issued from the PRESENT event
         // instead, one event earlier, which is a whole frame earlier. See
         // stream_on_present.
-        if (s.signal_at == 0u && mgpu::stage::signal(gq, s.gfence, s.produced))   // R333: routed, the old call when off
+        if ((s.signal_at == 0u || (s.signal_at == 3u && mgpu::calibrator::game_fg_active())) &&
+            mgpu::stage::signal(gq, s.gfence, s.produced))   // R333: routed, the old call when off; [R141o] conditional
             s.gsignaled = s.produced;   // R275
     }
 
@@ -22673,6 +22976,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // correct.
     ID3D12Resource *dsrc = nullptr;
     bool depth_ok = false;
+    s.depth_route_kind[slot] = 0u;   // [DF-11] which route this frame's depth took; the carry reads it
     if (s.depth_mode != 0)
     {
         // R376: the game's own depth already landed in this slot (DepthSource; with the key absent the flag is
@@ -22680,6 +22984,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         if (s.depth_bytes != 0 && s.depth_eval_valid[slot].load(std::memory_order_acquire) != 0u)
         {
             depth_ok = true;
+            s.depth_route_kind[slot] = 2u;   // [DF-11] the game's own declaration
             mgpu::depthsrc::note_sealed();
         }
         else if (depth_handle != 0 && s.depth_bytes != 0)
@@ -22696,6 +23001,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 (unsigned)dd.Format == s.depth_format)
             {
                 depth_ok = true;
+                s.depth_route_kind[slot] = 1u;   // [DF-11] the tap
             }
             else
             {
@@ -22866,9 +23172,50 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
 // the seal is recorded at finish-effects; command lists execute in submission
 // order, so the vectors are in the slot before the seal that describes them,
 // and the single fence signal covers both.
+// ---- [R486r 2026-11-23] WHICH ROUTE WROTE THE VECTOR SLOT LAST ----
+//
+// The question this answers: the lane reads zero. Is that because the evaluate copy itself wrote
+// zero (source empty at the hand-over moment, or a wrong assumed state), or because a later copy
+// (barrier / tail) overwrote a good evaluate copy? [R486] samples the slot AFTER the frame, so it
+// sees the last writer's bytes; until now the line could not say who that was.
+//
+// NOT A NEW READBACK AND NOT A NEW D3D12 CALL. stream_mvec_copy already runs under mvec_cs and
+// already stores mvec_slot_src; this adds one relaxed byte + one relaxed frame number + two
+// counters per successful copy, and [R486] adds four fields it reads from the same atomics. No
+// Map, no GetDesc, no wait, no resource state, no new buffer. MVecRouteProbe=0 (the default)
+// makes the record path one relaxed load and nothing else.
+static const char *mvec_route_name(unsigned char r)
+{
+    switch (r)
+    {
+    case 1u: return "BARRIER";
+    case 2u: return "EVAL";
+    case 3u: return "TAIL";
+    case 4u: return "TAGGED";
+    case 5u: return "DECLARED";
+    case 6u: return "TAP";
+    default: return "UNKNOWN";
+    }
+}
+
+static bool mvec_route_probe_on()
+{
+    // Cached at arm (mvec_route_probe_init). Before the arm it is -1 and the answer is false:
+    // no file read, no 64 KiB stack buffer on the game thread.
+    return g_mvec_route_probe.load(std::memory_order_relaxed) == 1;
+}
+
 void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
 {
     stream_state &s = str();
+
+    // [R486r] Consume the route this thread set (evaluate only; the other routes are recognised
+    // by their existing scopes). One TLS read + one TLS clear on every copy, key on or off.
+    const bool route_probe = mvec_route_probe_on();
+    unsigned char mvec_route = t_mvec_route;
+    t_mvec_route = 0u;
+    if (mvec_route == 0u)
+        mvec_route = t_r315_tail ? 3u : (t_tap_copy_scope ? 6u : 1u);
 
     // ---- [C1 2026-11-23] THE VECTOR SIEVE, LAYER 1 MADE REAL, AT THE ONE PLACE A FIELD IS DECLARED ----
     //
@@ -22916,7 +23263,8 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
             const unsigned long long pick =
                 mgpu::mvecsel::evaluate(vf, mvec_handle, s.mvec_w, s.mvec_h,
                                         s.mvec_bound_a.load(std::memory_order_relaxed) != 0ull,
-                                        mgpu::fgmap::reuse_window());
+                                        mgpu::fgmap::reuse_window(),
+                                        s.mvec_scale_x, s.mvec_scale_y);   // [DF-17] unit is relative to the bound scale
             (void)pick;
         }
     }
@@ -23093,6 +23441,14 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         else ++s.mvec_copies_own;                     // R289: counted directly - no subtraction, no fake delivery
     }
     s.mvec_slot_src[slot].store(mvec_handle, std::memory_order_relaxed);   // [C2/O6] the slot's writer
+    if (route_probe)   // [R486r] one relaxed byte + one relaxed frame + two counters; key off = one load above
+    {
+        const unsigned long long rf = s.produced_a.load(std::memory_order_acquire) + 1ull;
+        s.mvec_slot_route[slot].store(mvec_route, std::memory_order_relaxed);
+        s.mvec_slot_route_f[slot].store(rf, std::memory_order_relaxed);
+        s.mvec_route_seq.fetch_add(1ull, std::memory_order_relaxed);
+        if (mvec_route < 7u) s.mvec_route_n[mvec_route].fetch_add(1ull, std::memory_order_relaxed);
+    }
     s.mvec_fresh_slot.store(slot, std::memory_order_relaxed);            // [C3a] the carry anchor
     s.mvec_fresh_f.store(s.produced_a.load(std::memory_order_acquire) + 1ull, std::memory_order_relaxed);
     s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
@@ -23125,30 +23481,37 @@ void stream_mvec_copy_declared(void *cmd_list_v, unsigned long long mvec_handle,
     if (cmd_list_v == nullptr || mvec_handle == 0ull) return;
     t_t119_tag_state = declared_state;
     t_t119_tag_barrier = (declared_state != (unsigned)D3D12_RESOURCE_STATE_COPY_SOURCE);
+    t_mvec_route = 5u;   // [R486r] declared (FFX) door
     stream_mvec_copy(cmd_list_v, mvec_handle);
+    t_mvec_route = 0u;
     t_t119_tag_barrier = false;
 }
 
 // R376 (0.5.1 discovery): the door depth_src.cpp records the game's own depth through. The guard is
 // stream_mvec_copy's, for the same reasons (R88): mvec_live is cleared under mvec_cs before gxfer is freed, so
 // while this holds the lock with the flag set the buffer and the lane geometry are final. Nothing here waits.
-bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx)
+bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx, int *why)
 {
     stream_state &s = str();
-    if (fn == nullptr || !s.mvec_live.load(std::memory_order_acquire)) return false;
+    // [S1d 2026-11-25] WHY, ONE NUMBER PER DOOR. depth_src.cpp used to report the last of these three
+    // refusals as one lump ("stream not live, lane busy or slot already filled"), so 10% of a run's
+    // depth attempts could not be attributed. Codes: 1 not armed, 2 lock busy, 3 lane torn down,
+    // 4 lane empty, 5 slot already filled this frame, 6 the callback refused (its own reason).
+    if (why != nullptr) *why = 0;
+    if (fn == nullptr || !s.mvec_live.load(std::memory_order_acquire)) { if (why) *why = 1; return false; }
     std::unique_lock<std::mutex> lk(s.mvec_cs, std::try_to_lock);
-    if (!lk.owns_lock()) return false;
-    if (!s.mvec_live.load(std::memory_order_relaxed)) return false;
-    if (s.gxfer == nullptr || s.depth_mode == 0 || s.depth_bytes == 0) return false;
+    if (!lk.owns_lock()) { if (why) *why = 2; return false; }
+    if (!s.mvec_live.load(std::memory_order_relaxed)) { if (why) *why = 3; return false; }
+    if (s.gxfer == nullptr || s.depth_mode == 0 || s.depth_bytes == 0) { if (why) *why = 4; return false; }
     const unsigned slot = (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
-    if (s.depth_eval_valid[slot].load(std::memory_order_relaxed) != 0u) return false;   // one copy per frame: the first
+    if (s.depth_eval_valid[slot].load(std::memory_order_relaxed) != 0u) { if (why) *why = 5; return false; }   // one copy per frame: the first
     depth_lane_t ln{};
     ln.dst = mgpu::stage::dst(s.gxfer);   // R333: same layout either way
     ln.offset = (UINT64)slot * s.slot_bytes + s.depth_off;
     ln.width = s.depth_w; ln.height = s.depth_h; ln.format = s.depth_format;
     ln.row_pitch = (unsigned)s.depth_fp.Footprint.RowPitch;
     ln.slot = slot;
-    if (!fn(ctx, ln)) return false;
+    if (!fn(ctx, ln)) { if (why) *why = 6; return false; }
     s.depth_eval_valid[slot].store(1u, std::memory_order_release);
     return true;
 }
@@ -23181,7 +23544,9 @@ void stream_mvec_copy_tagged(void *cmd_list_v, unsigned long long mvec_handle,
     }
     t_t119_tag_state = declared_state;
     t_t119_tag_barrier = (declared_state != (unsigned)D3D12_RESOURCE_STATE_COPY_SOURCE);
+    t_mvec_route = 4u;   // [R486r] Streamline-tagged door
     stream_mvec_copy(cmd_list_v, mvec_handle);
+    t_mvec_route = 0u;
     t_t119_tag_barrier = false;
     if (!said.exchange(true))
     {
@@ -23469,8 +23834,24 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     unsigned r338_slot = slot; unsigned long long r338_f = f;   // R338: latched source (slot, f when MVecLatchOffset=0)
     r338_mvec_source(s, slot, f, r338_slot, r338_f);
     s.r338_slot_ii[ii] = r338_slot; s.r338_f_ii[ii] = r338_f;   // R338a: the pair every gate of frame f reads
-    if (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
-        s.mvec_bytes2 != 0 && r331_mvec_in_slot(s, r338_slot, r338_f))
+    // [R141f] read-only route counters (see stream_state)
+    {
+        s.mvec_cq_calls.fetch_add(1ull, std::memory_order_relaxed);
+        if (r338_slot != slot || r338_f != f) s.mvec_cq_diff.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    const bool r331_cq_possible = (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
+                                   s.mvec_bytes2 != 0);
+    const bool r331_cq_here = r331_cq_possible && r331_mvec_in_slot(s, r338_slot, r338_f);
+    if (r331_cq_here) s.mvec_cq_r331.fetch_add(1ull, std::memory_order_relaxed);
+    // [R141m 2026-11-25] MODE 2, the root of the CopyQueue=2 bug: at arm time the GPU-side wait on
+    // nfence=f IS the freshness proof; the CPU "written now" flag is false by design for the frame the
+    // copy is armed one ahead of. Vetoing the copy on that flag recorded no CopyTextureRegion and still
+    // advanced cq_issued, so the bind side later re-tested the live flag (true by then) and bound a lane
+    // that had never been copied. Only bypass when the source is this same frame (r338 not latched to
+    // another one), so the wait provably covers the bytes the copy reads.
+    const bool cq_gate_bypass = (s.cq_gated && r338_slot == slot && r338_f == f);
+    const bool cq_mvec_copy = r331_cq_possible && (cq_gate_bypass || r331_cq_here);
+    if (cq_mvec_copy)
     {
         r331_mvec_copied = true;
         D3D12_TEXTURE_COPY_LOCATION msu{}, mdu{};
@@ -24252,6 +24633,17 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         s.depth_unpacks, s.depth_bound, s.depth_skipped,
                         s.depth_inverted, s.depth_flag_disagree);
                     mgpu::diag::info(line);
+                    // [DF-11 / DepthCarry] the carry's three outcomes, same period as the route line.
+                    {
+                        char cl[300];
+                        snprintf(cl, sizeof cl,
+                                 "[MGPU][R809c] DEPTH CARRY: kept=%llu used=%llu stale=%llu | DepthCarry=%u "
+                                 "keep_f=%llu f=%llu. used>0 with stale small means the delivered depth is one "
+                                 "convention; used=0 everywhere means the key is off or the keep never filled.",
+                                 s.depth_carry_kept, s.depth_carry_used, s.depth_carry_stale,
+                                 s.depth_carry_on, s.depth_keep_f, f);
+                        mgpu::diag::info(cl);
+                    }
                 }
             }
 
@@ -24406,7 +24798,8 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         "frame(s) | consumer: "
                         "seals seen valid=%llu invalid=%llu contract mismatches=%llu flag "
                         "disagreements=%llu | region %ux%u fmt=%u pitch=%u bytes=%llu at slot "
-                        "offset %llu of %llu | GPU 1: unpacked=%llu bound=%llu skipped=%llu, "
+                        "offset %llu of %llu | GPU 1: unpacked=%llu bound=%llu skipped=%llu "
+                        "(bound-fresh=%llu bound-keep=%llu keep-age 1/2/3+=%llu/%llu/%llu), "
                         "scale=(%.3f, %.3f). %.1f%% of sealed frames carried vectors. COPIES IS "
                         "THE ONE TO WATCH: it counts frames where the bind hook fired and a copy "
                         "was recorded. If it stays at zero the probe published a handle nobody "
@@ -24428,21 +24821,63 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         (unsigned long long)s.mvec_off,
                         (unsigned long long)s.slot_bytes,
                         s.mvec_unpacks, s.mvec_bound, s.mvec_skipped,
+                        s.mvec_bound_fresh.load(std::memory_order_relaxed),
+                        s.mvec_bound_keep.load(std::memory_order_relaxed),
+                        s.mvec_keep_age1.load(std::memory_order_relaxed),
+                        s.mvec_keep_age2.load(std::memory_order_relaxed),
+                        s.mvec_keep_age3p.load(std::memory_order_relaxed),
                         s.mvec_scale_x, s.mvec_scale_y,
                         (mtot != 0) ? (100.0 * (double)s.mvec_seen_valid / (double)mtot) : 0.0);
                     mgpu::diag::info(ml);
+                    // [R141f 2026-11-23] the route split next to [R78]: which site saw a frame,
+                    // and where the r338 latch did not hold. Log-only; same cadence as [R78].
+                    {
+                        char ul[420];
+                        snprintf(ul, sizeof ul,
+                                 "[MGPU][R78u] UNPACK ROUTES: cq calls=%llu r331-true=%llu r338-diff=%llu | "
+                                 "inline calls=%llu use_cq=%llu mvec-here=%llu | unpacked=%llu",
+                                 s.mvec_cq_calls.load(std::memory_order_relaxed),
+                                 s.mvec_cq_r331.load(std::memory_order_relaxed),
+                                 s.mvec_cq_diff.load(std::memory_order_relaxed),
+                                 s.mvec_inline_calls.load(std::memory_order_relaxed),
+                                 s.mvec_inline_use_cq.load(std::memory_order_relaxed),
+                                 s.mvec_inline_mvec.load(std::memory_order_relaxed),
+                                 s.mvec_unpacks);
+                        mgpu::diag::info(ul);
+                    }
+                    // [OURS 2026-11-24] The keep's four keys, next to the counters they produce,
+                    // so the value in force is on the record at the same instant as the split it
+                    // caused. Same cadence as [R78]; the change line ([R78k] LIVE) is separate.
+                    {
+                        char kl[420];
+                        snprintf(kl, sizeof kl,
+                                 "[MGPU][R78k] VEC FRACS f=%llu: fresh=%.2f keep=%.2f bind=%u carry=%u live=%u | "
+                                 "bound-keep=%llu skipped=%llu keep_f=%llu (age %llu). keep=0 hands the carried "
+                                 "frame a field with no motion; bind=0 hands it none; carry=1 carries the last "
+                                 "good field whoever owns the presents.",
+                                 f, s.vec_fresh_frac, s.vec_keep_frac, s.vec_keep_bind, s.vec_carry_any, s.vec_live,
+                                 s.mvec_bound_keep.load(std::memory_order_relaxed),
+                                 s.mvec_skipped,
+                                 s.mvec_keep_f,
+                                 (s.mvec_keep_f != 0ull && f >= s.mvec_keep_f) ? (f - s.mvec_keep_f) : 0ull);
+                        mgpu::diag::info(kl);
+                    }
                     if (mgpu::altngx::wanted() || mgpu::altffx::wanted())
                     {   // R382 (N01950's [R139b], on the contract path only): which buffer wrote the lane last
                         mgpu::calibrator::table r139{};
                         const bool r139_have = mgpu::calibrator::read(r139) && (r139.have & mgpu::calibrator::KEY_MVEC) != 0u;
                         const unsigned long long r139_decl = r139_have ? r139.mvec : 0ull;
+                        // [DF-19 2026-11-25] WHICH PROVIDER THIS CAME FROM. Without it, "declared=0x0" could
+                        // not be told apart from "the FSR contract declared it and a DLSS table clobbered it",
+                        // and that ambiguity cost two wrong conclusions in one evening.
+                        const char *r139_src = (r139.src == 2u) ? "ffx" : (r139.src == 1u) ? "ngx" : "none";
                         const unsigned long long r139_last = s.mvec_last_src.load(std::memory_order_relaxed);
                         char bl[520];
                         snprintf(bl, sizeof bl,
-                                 "[MGPU][R139b] MVEC SOURCES: last-copy-src=0x%llx | declared contract mvec=0x%llx | SAME=%s. NO means "
+                                 "[MGPU][R139b] MVEC SOURCES: last-copy-src=0x%llx | declared contract mvec=0x%llx | SAME=%s | src=%s (1 ngx, 2 ffx, 0 none). NO means "
                                  "the lane's last writer is not the field the game handed its upscaler: another route copied "
                                  "after the contract copy in the same frame.",
-                                 r139_last, r139_decl, (r139_decl == 0ull) ? "no table" : ((r139_decl == r139_last) ? "yes" : "NO"));
+                                 r139_last, r139_decl, (r139_decl == 0ull) ? "no table" : ((r139_decl == r139_last) ? "yes" : "NO"), r139_src);
                         mgpu::diag::info(bl);
                     }
 
@@ -24869,6 +25304,285 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
         }
 }
 
+// ---- [SIEVE-L1 2026-11-25] THE VECTOR SIEVE'S CANDIDATE POOL ON A TITLE WITH NO VECTOR CONTRACT ----
+//
+// Measured 2026-11-25 (PBZ on TSR, no NGX/FSR/SL declaration): mvec_sel::evaluate() returns at its first
+// line because it builds its rows from DECLARED handles only, so with no declaration the funnel
+// (mvec_funnel::decide) was never called - the sieve did not run at all, and every "pick" made that day
+// was a human marking a sweep setting (MVecPin), i.e. overfitting, not the sieve.
+//
+// This feeds L3 (the census pool) from the probe's vector census and applies L1 identity before the
+// funnel: a candidate must sit within 10% of the SCENE's render extent, which is derived from the depth
+// census (the most-bound non-square depth resource) and never from a title constant. On this rig the
+// render extent is 2880x1620 while the swapchain is 3840x2160, so a 1920x1080 or 3840x2160 candidate falls
+// out of L1 on its own. Read-only: the funnel's state is a local, so no pin survives this call and nothing
+// about delivery changes. CONTENT IS UNGRADED in this cut - the pick is indicative, printed so the L1
+// keep/drop reasons are visible before the content layer exists.
+static void sieve_census_tick(stream_state &s, unsigned long long f)
+{
+    // [SIEVE-L1 2026-11-25] CADENCE: WALL CLOCK, NOT POLLS. stream_poll runs on the bridge thread in a spin -
+    // measured 87,000 calls in 94 s unarmed - so a "every 600 polls" gate fired about once a SECOND and this
+    // gauge wrote 95 lines in a 100-second run. A long-term gauge must not add work at the rate of the thing
+    // it measures: 10 s is enough for a candidate table that changes when the engine creates a resource.
+    static unsigned long long last_ms = 0ull;
+    static int last_rule = -999;
+    static unsigned last_raw = 0xffffffffu;
+    static unsigned long long last_sig = ~0ull;
+    static unsigned long long last_beat = 0ull;
+    const unsigned long long now_ms = GetTickCount64();
+    if (last_ms != 0ull && now_ms - last_ms < 10000ull) return;
+    last_ms = now_ms;
+    unsigned rw = 0u, rh = 0u;
+    const int rule = mgpu::probe::scene_extent(rw, rh, s.width, s.height);
+    mgpu::probe::mvec_candidate_info ci[24];
+    const unsigned raw = (rule != 0) ? mgpu::probe::mvec_census_snapshot(ci, 24u) : 0u;
+    // [SIEVE-L1 2026-11-25] A PROBE THAT CANNOT REPORT ITS OWN SILENCE IS NOT A PROBE. Say which gate stopped
+    // the sieve - and REPEAT it when the gate's state changes, not merely for the first three ticks: the
+    // 23:36 run's first three ticks were all before the census filled, and a 3-line cap then hid the fact
+    // that the census had reached 14 candidates afterwards.
+    if (rule == 0 || raw == 0u)
+    {
+        if (rule != last_rule || raw != last_raw)
+        {
+            last_rule = rule; last_raw = raw;
+            char l[380];
+            snprintf(l, sizeof l, "[MGPU][R486e] SIEVE tick f=%llu: render extent RULE=%s (depth census=%u entries, "
+                                  "mvec census=%u, swapchain %ux%u) - nothing to filter yet.",
+                     f, rule == 0 ? "none" : (rule == 1 ? "depth-census" : "census-mode"),
+                     mgpu::probe::depth_census_count(), raw, s.width, s.height);
+            mgpu::diag::info(l);
+        }
+        return;
+    }
+    last_rule = rule; last_raw = raw;
+    mvecfunnel::candidate cands[24];
+    unsigned n = 0u, n_kept = 0u;
+    for (unsigned i = 0; i < raw && n < 24u; ++i)
+    {
+        const unsigned cw = ci[i].w, ch = ci[i].h;
+        if (cw == 0u || ch == 0u) continue;
+        const unsigned dw = (cw > rw) ? (cw - rw) : (rw - cw);
+        const unsigned dh = (ch > rh) ? (ch - rh) : (rh - ch);
+        // [SIEVE-L2b 2026-11-26] A MEASURED CANDIDATE THE EXTENT FILTER DROPS IS STILL A CANDIDATE.
+        //
+        // Measured 03:40: the only field in this title that even looks like motion (0x17541a9570, 1920x1080
+        // R32G32_FLOAT, |x|~0.005, zero=0%) is 2/3 of the render extent, so L1 dropped it before the funnel
+        // could see it - and the funnel's pick was a 2880x1620 family whose content is 4.3e6, i.e. not
+        // motion at all. The extent test is EVIDENCE (the pick must sit at the render extent), not a gate on
+        // what may be MEASURED or CONSIDERED: a row that fails it enters as eligible=false, pays the
+        // structural penalty in score_of, and can still win on content if nothing better has any.
+        const bool fits = !((unsigned long long)dw * 10ull > rw || (unsigned long long)dh * 10ull > rh);
+        mvecfunnel::candidate &c = cands[n];
+        c.handle = ci[i].handle;
+        c.w = cw; c.h = ch; c.fmt = ci[i].fmt;
+        c.acq_age = 0u;
+        c.barriers = ci[i].barrier_hits;
+        c.in_census = true;
+        c.eligible = fits;   // [SIEVE-L2b] was hard-coded true, which handed every row the same 500
+        c.rank = 0u; c.rank_valid = false;
+        // [SIEVE-L2 2026-11-26] the content grade, when this handle has been sampled. The funnel's own L1
+        // filter ("dead field" zero>=95%, or implausibly large |v|) then decides on evidence instead of
+        // insertion order - which is exactly why the pick moved every tick before this existed.
+        unsigned gz = 0u, gm = 0u, gp = 0u;
+        if (mgpu::tex_census::grade(ci[i].handle, gz, gm, gp))
+        {
+            c.graded = true;
+            c.grade_zero = gz;
+            c.grade_mean_milli = gm;
+            c.unit_class = 0u;
+        }
+        else
+        {
+            c.graded = false;
+            c.unit_class = 0u;
+        }
+        if (fits) ++n_kept;
+        ++n;
+    }
+    if (n == 0u) return;
+    mvecfunnel::input in{};
+    in.frame = f;
+    in.render_w = rw; in.render_h = rh;
+    in.lane_w = s.width; in.lane_h = s.height;
+    in.producing = true;
+    in.reuse_window = 60u;
+    in.scale_x = (s.width > 1u) ? (float)s.width : 1.0f;
+    in.scale_y = (s.height > 1u) ? (float)s.height : 1.0f;
+    in.cands = cands; in.n = n;
+    mvecfunnel::state st{};   // read-only: nothing pinned here leaks into delivery
+    const mvecfunnel::result r = mvecfunnel::decide(in, st);
+    // [SIEVE-PUB 2026-11-26] RELEASE THE PUBLISH DEFER THE MOMENT THE SIEVE HAS A CANDIDATE.
+    //
+    // Measured 03:40 in one run, and it is the reason that run had NO picture at all:
+    //   [R277d] transport candidate 0x175417a870 of 9 eligible ... 2880x1620 fmt=34 barriers=2964
+    //   [R71]   TRANSPORT SOURCE res=0x0
+    // The census HAD ranked a real, barriered, render-extent candidate. It was not published because
+    // probe.cpp's publish site honours mvec_extract's defer ("do not publish a smaller buffer before
+    // gameplay"), and mvec_extract's release clock only counts windows in which a FOUR-CHANNEL candidate
+    // at EXACTLY the chain's size (3840x2160 here) was written. This title renders at 2880x1620, so that
+    // clock can never tick: the defer is a one-way latch, the lane stays empty, the arm never sizes the
+    // slot, and the consumer gets no vectors AND no depth - which reads on screen as "the bridge does
+    // nothing". Every upscaled title is in that state, not just this one.
+    //
+    // The sieve is the producer that decides the source on a title with no declaration, so it is the
+    // component that has to lift a defer that was only ever meant to hold the CENSUS back. Released
+    // once per change of the decision, and said out loud the first time it acts.
+    if (r.handle != 0ull)
+    {
+        static bool s_defer_said = false;
+        mgpu::probe::mvec_defer(false);
+        if (!s_defer_said)
+        {
+            s_defer_said = true;
+            unsigned qz = 0u, qm = 0u, qp = 0u;
+            const bool qg = mgpu::tex_census::grade(r.handle, qz, qm, qp);
+            char pl[520];
+            snprintf(pl, sizeof pl,
+                     "[MGPU][R486f] SIEVE PUBLISH: the publish defer is RELEASED (first pick 0x%llx, %ux%u f=%u, %s z=%u m=%u p=%u). "
+                     "TRANSPORT SOURCE may now be published by the census pick. Without this, a title that "
+                     "renders below its swapchain size keeps the lane empty for the whole session - R280's "
+                     "defer has no release path in that case. WHAT THE CONSUMER ACTUALLY GOT is [R486g], not this line.",
+                     (unsigned long long)r.handle, r.w, r.h, r.fmt,
+                     qg ? "graded" : "ungraded", qz, qm, qp);
+            mgpu::diag::warn(pl);
+        }
+    }
+    // ---- [R486g 2026-11-26] THE SOURCE ACTUALLY IN FORCE ----
+    //
+    // The line above used to be printed EVERY TIME THE SIEVE'S PICK CHANGED, and it said "RELEASED for
+    // 0x...". Read by anyone - me included, at 04:00 - that reads as "the transport source moved", and I
+    // drew exactly that conclusion: seven sources in ninety seconds, published as a churn finding. It was
+    // wrong. Once the stream is producing, dump() already holds its source (mvec_pick_lock, upstream), so the
+    // handle in force stayed 0x169db80000 for the last 27 s of that run while this line kept printing new
+    // numbers. The instrument, not the transport, was making the noise. This line reports what
+    // probe::mvec_source() really is, and prints only when THAT changes.
+    {
+        static unsigned long long s_src_said = ~0ull;
+        const unsigned long long now_src = mgpu::probe::mvec_source();
+        if (now_src != s_src_said)
+        {
+            s_src_said = now_src;
+            char sl[360];
+            snprintf(sl, sizeof sl,
+                     "[MGPU][R486g] TRANSPORT SOURCE IN FORCE = 0x%llx (sieve pick 0x%llx: %s). This is what the "
+                     "consumer is handed; [R486f] is only the sieve's own opinion.",
+                     now_src, (unsigned long long)r.handle,
+                     now_src == r.handle ? "the same handle" : "a DIFFERENT handle");
+            mgpu::diag::info(sl);
+        }
+    }
+    // ---- [SIEVE-STAB 2026-11-26] NEVER SAMPLE THE RESOURCE THE TRANSPORT IS USING ----
+    //
+    // The sampler's copy is not passive: it inserts barrier -> copy_texture_to_buffer -> barrier into the
+    // engine's own command list at that resource's next barrier (tex_census.cpp on_barrier). The transport
+    // copies from the PUBLISHED source at that same resource's write->read edge. So while the watch list
+    // contains the delivered handle - and it did, because the published source is one of the L1 keeps - our
+    // probe and the delivery path take turns transitioning the SAME resource twice per frame, and the
+    // transport reported missing=670 of 2401 frames (28%) in the run that froze. Upstream has no such
+    // sampler at all; this is ours, and it is the first thing to remove from the delivery path.
+    // Default: the delivered source is NOT sampled. SieveSampleTransportSrc=1 puts it back (for a run whose
+    // question is "what is in the field we are delivering", not "does the pipeline stay up").
+    static const bool s_sample_src = ini_read_flag("SieveSampleTransportSrc");
+    // [SIEVE-PUB 2026-11-26] the content arm, off by default: SievePublishPick=1 lets the sieve NAME the
+    // source instead of leaving the census to take the largest eligible one. The rule is evidence, not a
+    // title: among rows whose measured content is plausible (zero<95%, |v|/1000 <= 200 - the funnel's own
+    // dead-field test) take the largest area, then the most barriers. Nothing measured = name nothing, so
+    // the census pick stands exactly as it does today.
+    static const bool s_pub_pick = ini_read_flag("SievePublishPick");
+    const unsigned long long in_force = mgpu::probe::mvec_source();
+    // [SIEVE-L2 2026-11-26] MEASURE THE L1 KEEPS FIRST, AND THE REST ONLY AS SPARE CAPACITY.
+    //
+    // This used to hand tex_census EVERY census candidate. Measured 03:40: 13 watched, 13 of the 20
+    // samples died on "saw no barrier in 200 frames" (3.3 s each), and the handles that were sampled were
+    // the b=0 ones - the keeps are where the rotation must spend its time. The keeps go first; the rows
+    // the extent filter dropped follow, so the content evidence can still arrive for them (the funnel
+    // now sees them as eligible=false, see the loop above). watch_set keeps the ORDER it is given, and
+    // the rotation walks it in that order.
+    {
+        mgpu::tex_census::watch_item wi[24];
+        unsigned wn = 0u, spare = 0u;
+        for (unsigned i = 0; i < n && wn < 24u; ++i)          // pass 1: the L1 keeps
+            if (cands[i].eligible)
+            {
+                if (!s_sample_src && cands[i].handle == in_force) { ++spare; continue; }
+                wi[wn].h = cands[i].handle; wi[wn].w = cands[i].w; wi[wn].hh = cands[i].h; wi[wn].fmt = cands[i].fmt; ++wn;
+            }
+        for (unsigned i = 0; i < n && wn < 24u; ++i)          // pass 2: measured-but-extent-failing rows
+            if (!cands[i].eligible)
+            {
+                if (!s_sample_src && cands[i].handle == in_force) { ++spare; continue; }
+                wi[wn].h = cands[i].handle; wi[wn].w = cands[i].w; wi[wn].hh = cands[i].h; wi[wn].fmt = cands[i].fmt; ++wn;
+            }
+        mgpu::tex_census::watch_set(wi, wn);
+        if (spare != 0u)
+        {
+            static unsigned long long s_spare_said = ~0ull;
+            if (s_spare_said != in_force)
+            {
+                s_spare_said = in_force;
+                char sl[340];
+                snprintf(sl, sizeof sl,
+                         "[MGPU][R486h] SAMPLE ROTATION EXCLUDES THE DELIVERED SOURCE 0x%llx: the sampler inserts "
+                         "its own barriers into the engine's list, and the transport copies from this same resource. "
+                         "%u row(s) dropped from the watch list (%u remain). SieveSampleTransportSrc=1 samples it anyway.",
+                         in_force, spare, wn);
+                mgpu::diag::info(sl);
+            }
+        }
+    }
+    if (s_pub_pick)
+    {
+        // [SIEVE-PUB] name the field with the best measured content, largest area first, then barriers.
+        unsigned long long best = 0ull, best_bar = 0ull; unsigned best_area = 0u, best_w = 0u, best_h = 0u;
+        for (unsigned i = 0; i < n; ++i)
+        {
+            const mvecfunnel::candidate &c = cands[i];
+            if (!c.graded) continue;
+            if (c.grade_zero >= 95u || c.grade_mean_milli > 200u) continue;   // the funnel's dead-field test
+            const unsigned area = c.w * c.h;
+            if (best == 0ull || area > best_area || (area == best_area && c.barriers > best_bar))
+            { best = c.handle; best_area = area; best_bar = c.barriers; best_w = c.w; best_h = c.h; }
+        }
+        if (mgpu::probe::mvec_publish_sticky_get() != best)
+        {
+            mgpu::probe::mvec_publish_sticky(best);
+            char pl[320];
+            if (best != 0ull)
+                snprintf(pl, sizeof pl, "[MGPU][R486i] SIEVE NAMES THE SOURCE 0x%llx (%ux%u, graded plausible) - the census "
+                                        "must publish this one while it stays eligible.", best, best_w, best_h);
+            else
+                snprintf(pl, sizeof pl, "[MGPU][R486i] SIEVE NAMES NO SOURCE: no candidate has a graded, plausible field yet - "
+                                        "the census pick stands.");
+            mgpu::diag::info(pl);
+        }
+    }
+    unsigned pz = 0u, pm = 0u, pp = 0u;
+    const bool pg = (r.handle != 0ull) && mgpu::tex_census::grade(r.handle, pz, pm, pp);
+    // [SIEVE-L1 2026-11-25] PRINT ON CHANGE, HEARTBEAT ONCE A MINUTE. The candidate table only changes when the
+    // engine creates or retires a resource; repeating the same 700-byte line every 10 s would be a long-term
+    // gauge paying for itself in log I/O. A run whose pick is stable now costs three lines, not ninety.
+    unsigned long long sig = (unsigned long long)r.handle ^ ((unsigned long long)n << 56) ^ ((unsigned long long)rule << 48);
+    for (unsigned i = 0; i < n; ++i) sig = sig * 1099511628211ull ^ cands[i].handle;
+    const bool changed = (sig != last_sig);
+    const bool beat = (now_ms - last_beat >= 60000ull);
+    if (!changed && !beat) return;
+    last_sig = sig;
+    if (beat) last_beat = now_ms;
+    char l[760];
+    int at = 0;
+    at += snprintf(l + at, sizeof l - (size_t)at,
+                   "[MGPU][R486e] SIEVE (no contract): census=%u -> pool=%u (L1 kept=%u) (render extent %ux%u, rule=%s) | "
+                   "pick=0x%llx layer=%s reason=%s | grade=%s(z=%u m=%u p=%u) |",
+                   raw, n, n_kept, rw, rh, (rule == 1 ? "depth-census" : "census-mode"),
+                   (unsigned long long)r.handle, r.layer, r.reason,
+                   pg ? "measured" : "pending", pz, pm, pp);
+    for (unsigned i = 0; i < n && at > 0 && at < (int)sizeof l - 80; ++i)
+        at += snprintf(l + at, sizeof l - (size_t)at, " 0x%llx %ux%u f=%u b=%llu%s",
+                       (unsigned long long)cands[i].handle, cands[i].w, cands[i].h, cands[i].fmt,
+                       cands[i].barriers, cands[i].eligible ? "" : "*");
+    mgpu::diag::info(l);
+}
+
 void stream_poll()
 {
     stream_state &s = str();
@@ -24938,6 +25652,13 @@ void stream_poll()
     // block the gate - both run on the bridge thread - so it answers the other
     // question: is the bridge holding s.cs long enough to stall the GAME.
     sfdiag::hold_timer r168_poll(sfdiag::SITE_POLL);
+    // [SIEVE-L1 2026-11-25] run the pool + L1 identity check even when the stream is NOT armed: on a
+    // no-contract title the arm is exactly what these candidates are supposed to decide, so a gate on
+    // s.armed would hide the only frames where the question can be answered.
+    {
+        static unsigned long long sieve_poll_f = 0ull;
+        sieve_census_tick(s, ++sieve_poll_f);
+    }
     if (!s.armed || s.summarised) return;
 
     if (mgpu::t119::producer_active() && s.gfence != nullptr)
@@ -25498,6 +26219,47 @@ void stream_poll()
 
         unsigned slot = (unsigned)((f - 1) % stream_state::RING);
 
+        // ---- [OURS 2026-11-24] VecLive: the keep's four keys, re-read while running ----
+        //
+        // The FGLive idiom (fg_gpu1.cpp:726), on the bridge thread: one slurp of the whole
+        // file, find, compare, and say what changed. A half-written mgpu.ini is rejected
+        // WHOLE by ini_slurp (it validates), so a save racing this read leaves the values
+        // where they were rather than applying half a sweep point. Reading 58 KB once per
+        // 120 consumed frames (~3 s) is the same order as the [R486] probe already running
+        // every 30 frames, and it only happens with VecLive=1.
+        if (s.vec_live != 0u && f >= s.vec_live_at)
+        {
+            s.vec_live_at = f + 120ull;
+            static char vb[INI_BYTES];
+            if (ini_slurp(vb, sizeof vb))
+            {
+                const size_t vn = strlen(vb);
+                const char *pf = mgpu::config::find(vb, vn, "FreshFrac");
+                const char *pk = mgpu::config::find(vb, vn, "KeepFrac");
+                const char *pb = mgpu::config::find(vb, vn, "KeepBind");
+                const char *pc = mgpu::config::find(vb, vn, "KeepCarry");
+                float nf = (pf != nullptr) ? (float)atof(pf) : 1.0f;
+                float nk = (pk != nullptr) ? (float)atof(pk) : 1.0f;
+                if (!(nf >= -2.0f && nf <= 2.0f)) nf = 1.0f;
+                if (!(nk >= -2.0f && nk <= 2.0f)) nk = 1.0f;
+                const unsigned nb = ((pb != nullptr) && atoi(pb) == 0) ? 0u : 1u;
+                const unsigned nc = ((pc != nullptr) && atoi(pc) != 0) ? 1u : 0u;
+                if (nf != s.vec_fresh_frac || nk != s.vec_keep_frac ||
+                    nb != s.vec_keep_bind || nc != s.vec_carry_any)
+                {
+                    s.vec_fresh_frac = nf; s.vec_keep_frac = nk;
+                    s.vec_keep_bind = nb;  s.vec_carry_any = nc;
+                    char vl[320];
+                    snprintf(vl, sizeof vl,
+                             "[MGPU][R78k] VEC FRACS LIVE at f=%llu: fresh=%.2f keep=%.2f bind=%u carry=%u "
+                             "(mgpu.ini re-read just now). A fraction pointing the wrong way makes the "
+                             "picture WORSE - that is what the sweep is for, not a failure.",
+                             f, nf, nk, nb, nc);
+                    mgpu::diag::info(vl);
+                }
+            }
+        }
+
         // FAULT "stale": read the PREVIOUS slot once, at f=40. This is a
         // consumer-side injection on purpose - it models the ring's indexing
         // being wrong rather than the transport being wrong, and those have
@@ -25551,8 +26313,8 @@ void stream_poll()
         // NR3: evaluate only 1 generated frame in N; the rest keep the last
         // output on screen (the same path as a superseded frame below).
         const bool fg_thin = fg_gen && mgpu::fgmap::thin_this();
-        const bool run_nr = s.nr_ok && newest && s.neural && !fg_thin;
-        if (!newest) ++s.nr_skipped;
+        const bool run_nr = s.nr_ok && (newest || s.nr_eval_all != 0u) && s.neural && !fg_thin;
+        if (!newest && s.nr_eval_all == 0u) ++s.nr_skipped;
         if (mgpu::t119::perf_active())
             mgpu::perf::job_begin(f, slot, completed, run_nr, newest, s.game_frames, s.slot_game_frame[slot]);   // R300e1
         if (run_nr && mgpu::t119::producer_active()) mgpu::pdiag::note_evaluated(f);   // R300g3
@@ -26271,24 +27033,253 @@ void stream_poll()
                 {
                     s.zw_pending = false; ++s.zw_n;
                     unsigned char *pm = nullptr;
-                    D3D12_RANGE zr{ 0, (SIZE_T)s.mvec_bytes2 };
+                    // [R486n] the buffer now holds a 256x256 WINDOW (row pitch 1024), not the lane region.
+                    // [R812 2026-11-26] the row is 256 texels of the field's own format, so the size and the
+                    // stride passed to the decoder both come from s.zw_wb (1024 for r16g16, 2048 for r32g32).
+                    const unsigned zwb = (s.zw_wb != 0u) ? s.zw_wb : 1024u;
+                    D3D12_RANGE zr{ 0, (SIZE_T)(256ull * (unsigned long long)zwb) };
                     if (SUCCEEDED(s.zw_rb->Map(0, &zr, (void **)&pm)) && pm != nullptr)
                     {
-                        const vec_probe_result vr = vec_probe_eval(pm, s.mvec_w, s.mvec_h, (unsigned)s.mvec_fp2.Footprint.RowPitch, s.mvec_format);
+                        const vec_probe_result vr = vec_probe_eval(pm, 256u, 256u, zwb, s.mvec_format);
+                        // ---- [R812 2026-11-26] DOES THIS FIELD REPROJECT THE PICTURE? ----
+                        //
+                        // The pair is (colour at zw_f-1, colour at zw_f, vector window at zw_f). Both colour
+                        // windows were cut by the block above, from s.nxfer; this only maps them and runs
+                        // the pure correlator. Nothing is delivered differently because of the answer -
+                        // the line is a measurement, and its null hypothesis (no shift) is printed beside
+                        // it so a flat field cannot look like motion.
+                        if (mvec_reproj_on() && s.rp_have == 2u && s.rp_rb[0] != nullptr && s.rp_rb[1] != nullptr &&
+                            s.rp_cw >= 256u && s.rp_ch >= 256u)
+                        {
+                            int kc = -1, kp = -1;
+                            for (int k = 0; k < 2; ++k)
+                            {
+                                if (s.rp_f[k] == s.zw_f) kc = k;
+                                if (s.rp_f[k] + 1ull == s.zw_f) kp = k;
+                            }
+                            if (kc >= 0 && kp >= 0)
+                            {
+                                D3D12_RANGE rr{ 0, (SIZE_T)(256ull * 256ull * 4ull) };
+                                unsigned char *pc = nullptr, *pp = nullptr;
+                                const bool m1 = SUCCEEDED(s.rp_rb[kc]->Map(0, &rr, (void **)&pc)) && pc != nullptr;
+                                const bool m2 = m1 && SUCCEEDED(s.rp_rb[kp]->Map(0, &rr, (void **)&pp)) && pp != nullptr;
+                                if (m1 && m2)
+                                {
+                                    mgpu::mvreproj::window wp{}, wc{};
+                                    wp.data = pp; wp.pitch = 1024u; wp.w = wp.h = 256u; wp.row_bytes = 1024u;
+                                    wp.origin_x = s.rp_ox[kp]; wp.origin_y = s.rp_oy[kp];
+                                    wc.data = pc; wc.pitch = 1024u; wc.w = wc.h = 256u; wc.row_bytes = 1024u;
+                                    wc.origin_x = s.rp_ox[kc]; wc.origin_y = s.rp_oy[kc];
+                                    mgpu::mvreproj::window wv{};
+                                    wv.data = pm; wv.pitch = zwb; wv.w = wv.h = 256u; wv.row_bytes = zwb;
+                                    wv.origin_x = s.zw_win_x; wv.origin_y = s.zw_win_y;
+                                    const mgpu::mvreproj::result rj = mgpu::mvreproj::evaluate(
+                                        wp, wc, wv, s.mvec_format, s.mvec_w, s.mvec_h, s.rp_cw, s.rp_ch, 4u);
+                                    static const char *const hypv[7] = { "null", "uv+", "uv-", "pxF+", "pxF-", "pxC+", "pxC-" };
+                                    char rl[640];
+                                    snprintf(rl, sizeof rl,
+                                             "[MGPU][R812] MV REPROJECTION f=%llu | h=0x%llx | field %ux%u fmt=%u | "
+                                             "zncc null=%.3f | uv +=%.3f -=%.3f | pxF +=%.3f -=%.3f | pxC +=%.3f -=%.3f | "
+                                             "best=%s gain=%+.3f | nonzero=%u%% pairs=%u/%u. A velocity field beats 'null' at its "
+                                             "own v; a normal map or a packed mask cannot. No threshold is applied here on purpose.",
+                                             s.zw_f, (unsigned long long)s.zw_src, s.mvec_w, s.mvec_h, s.mvec_format,
+                                             rj.zncc_null,
+                                             rj.zncc[0][0], rj.zncc[0][1],
+                                             rj.zncc[1][0], rj.zncc[1][1],
+                                             rj.zncc[2][0], rj.zncc[2][1],
+                                             hypv[(rj.best >= 0 && rj.best < 7) ? rj.best : 0], rj.gain,
+                                             rj.nonzero_pct, rj.used, rj.samples);
+                                    mgpu::diag::info(rl);
+                                }
+                                D3D12_RANGE rnone{ 0, 0 };
+                                if (m2) s.rp_rb[kp]->Unmap(0, &rnone);
+                                if (m1) s.rp_rb[kc]->Unmap(0, &rnone);
+                            }
+                            s.rp_have = 0u;   // one pair per sample; the next pair is cut around the next one
+                        }
                         D3D12_RANGE znone{0, 0}; s.zw_rb->Unmap(0, &znone);
                         const double zp = vr.n ? 100.0 * (double)vr.zeros / (double)vr.n : 0.0;
-                        // at_rest: below one pixel of motion on both axes. Passed so a stationary PIXEL
-                        // field cannot be mistaken for a SCREEN-FRACTION one (audit O4).
-                        const bool at_rest = (vr.mean_ax < 0.05 && vr.mean_ay < 0.05);
-                        mgpu::mvecsel::note_class(s.zw_src, zp, vr.mean_ax, s.mvec_w, at_rest, false);
-                        char zl[360];
+                        // [R141e 2026-11-23] 0.5.1's frozen/at_rest, verbatim (nc-051:24918-24931):
+                        // 1% relative on the measurement, not exact equality; at_rest = frozen OR a
+                        // mean below the 0.05 px floor. `frozen` is a read-only flag, never a chooser.
+                        static double z_last_zero = -1.0, z_last_mx = -1.0;
+                        static unsigned z_frozen_run = 0u;
+                        const double dz = (z_last_zero >= 0.0) ? (zp - z_last_zero) : 1.0;
+                        const double dm = (z_last_mx >= 0.0) ? (vr.mean_ax - z_last_mx) : 1.0;
+                        const double mx_tol = 1e-3 + 0.01 * ((z_last_mx < 0.0) ? -z_last_mx : z_last_mx);
+                        const bool frozen_same = (z_last_zero >= 0.0) &&
+                                                 ((dz < 0.0 ? -dz : dz) <= 0.05) &&
+                                                 ((dm < 0.0 ? -dm : dm) <= mx_tol);
+                        z_frozen_run = frozen_same ? (z_frozen_run + 1u) : 0u;
+                        z_last_zero = zp; z_last_mx = vr.mean_ax;
+                        // [DF-18 2026-11-25] THE 0.05 FLOOR IS A PIXEL FLOOR, SO CONVERT TO PIXELS FIRST.
+                        //
+                        // Measured on the FSR lane (UV field, no vector contract, MVecScale=(2880,1620)):
+                        // mean 0.002-0.019 read as "at rest" by this floor on EVERY sample - and
+                        // note_class returns early when at_rest && the raw unit is FRAC, so the identity
+                        // never left UNKNOWN (n=0) and the sieve could not learn what the field even was.
+                        // The same false "at rest" also armed StopReset on a moving picture. The floor is
+                        // a physical quantity (pixels of motion this frame); the field's unit is not, so
+                        // the comparison happens in pixels and the raw value is still what the classifier
+                        // sees. This changes nothing when the scale is 1 (the DLSS-contract case).
+                        const double eff_ax = (s.mvec_scale_x > 1.5f) ? (vr.mean_ax * (double)s.mvec_scale_x) : vr.mean_ax;
+                        const bool at_rest = frozen_same || (eff_ax > 0.0 && eff_ax < 0.05);
+                        // [R141g] arm one reset on the still edge. `was` is the previous SAMPLE's
+                        // at_rest, so a run of still samples arms exactly once.
+                        if (s.stop_reset_on != 0u)
+                        {
+                            const unsigned char was_rest = s.z_prev_rest;
+                            s.z_prev_rest = at_rest ? 1u : 0u;
+                            if (at_rest && was_rest == 0u)
+                                s.stop_reset_next.store(1u, std::memory_order_release);
+                        }
+                        const bool carried = (s.zw_fresh == 0u);
+                        mgpu::mvecsel::note_class(s.zw_src, zp, vr.mean_ax, s.mvec_w, at_rest, carried);
+                        char zl[560];
+                        const unsigned long long rnow = s.mvec_route_seq.load(std::memory_order_relaxed);
+                        const char *rname = mvec_route_probe_on() ? mvec_route_name(s.zw_route) : "OFF";
                         snprintf(zl, sizeof zl,
                                  "[MGPU][R486] mvec ZERO f=%llu | h=0x%llx | field %ux%u fmt=%u | zero=%.1f%% | "
-                                 "|x| mean=%.4f max=%.4f | at_rest=%d | gated=%llu carried=%llu | %s",
+                                 "|x| mean=%.4f max=%.4f | frozen=%d run=%u | fresh=%u | at_rest=%d | gated=%llu carried=%llu | "
+                                 "route=%s slot=%u route_f=%llu after=%llu | %s"
+                                 " | [R486n] win=256x256@%u,%u of %ux%u (every %u frames)"
+                                 " | [DF-18] eff|x|=%.4f px (scale %.2f) -> %s",
                                  s.zw_f, (unsigned long long)s.zw_src, s.mvec_w, s.mvec_h, s.mvec_format,
-                                 zp, vr.mean_ax, vr.max_ax, at_rest ? 1 : 0, s.mvec_gate_skips,
-                                 s.mvec_carried.load(std::memory_order_relaxed), vr.verdict);
+                                 zp, vr.mean_ax, vr.max_ax, frozen_same ? 1 : 0, z_frozen_run, s.zw_fresh,
+                                 at_rest ? 1 : 0, s.mvec_gate_skips,
+                                 s.mvec_carried.load(std::memory_order_relaxed),
+                                 rname, s.zw_slot, s.zw_route_f,
+                                 (rnow >= s.zw_seq) ? (rnow - s.zw_seq) : 0ull, vr.verdict,
+                                 s.zw_win_x, s.zw_win_y, s.mvec_w, s.mvec_h, s.mvec_probe_every,
+                                 eff_ax, (double)s.mvec_scale_x, at_rest ? "still" : "moving");
                         mgpu::diag::info(zl);
+                    }
+                }
+
+                // ---- [S1a 2026-11-25] [R811b]: WHAT THE DEPTH THE CONSUMER GOT ACTUALLY CONTAINS ----
+                //
+                // Read one frame after the copy (the same one-frame deferral [R486] uses), so the readback
+                // is complete: no wait, no lock, no GetDesc. Two passes over 65,536 floats - min/max/zero
+                // and a 256-bin histogram for p50/p90. Bucketed by the CONVENTION the frame carried
+                // (1 tap, 2 declared, 3 declared-carried): the two are not the same quantity (0.5.1 measured
+                // the declared field as linear 438-7067 and the tap's as 0.0014-0.023), so one average over
+                // both would describe neither. Log-only; the frame is untouched.
+                if (s.dpx_pending && s.dpx_rb != nullptr)
+                {
+                    s.dpx_pending = false;
+                    void *dpm = nullptr;
+                    D3D12_RANGE drr{ 0, 256ull * 256ull * 4ull };
+                    if (SUCCEEDED(s.dpx_rb->Map(0, &drr, &dpm)) && dpm != nullptr)
+                    {
+                        const float *pf = static_cast<const float *>(dpm);
+                        const unsigned n = 256u * 256u;
+                        unsigned zeros = 0u, at0 = 0u, at1 = 0u, used = 0u;
+                        double sum = 0.0;
+                        float mn = 3.402823466e+38f, mx = -3.402823466e+38f;
+                        for (unsigned i = 0; i < n; ++i)
+                        {
+                            const float v = pf[i];
+                            if (!(v == v)) continue;            // NaN is not a depth sample
+                            if (v == 0.0f) ++at0;
+                            if (v == 1.0f) ++at1;
+                            if (v <= 0.0f) ++zeros;
+                            sum += (double)v;
+                            if (v < mn) mn = v;
+                            if (v > mx) mx = v;
+                            ++used;
+                        }
+                        double p50 = 0.0, p90 = 0.0;
+                        if (used != 0u && mx > mn)
+                        {
+                            unsigned hist[256] = {};
+                            const double sc = 255.0 / (double)(mx - mn);
+                            for (unsigned i = 0; i < n; ++i)
+                            {
+                                const float v = pf[i];
+                                if (!(v == v)) continue;
+                                unsigned b = (unsigned)(((double)v - (double)mn) * sc);
+                                if (b > 255u) b = 255u;
+                                ++hist[b];
+                            }
+                            unsigned acc = 0u, b50 = 0u, b90 = 0u;
+                            bool got50 = false, got90 = false;
+                            for (unsigned b = 0; b < 256u; ++b)
+                            {
+                                acc += hist[b];
+                                if (!got50 && (unsigned long long)acc * 2ull >= (unsigned long long)used) { b50 = b; got50 = true; }
+                                if (!got90 && (unsigned long long)acc * 10ull >= (unsigned long long)used * 9ull) { b90 = b; got90 = true; }
+                            }
+                            p50 = (double)mn + ((double)b50 + 0.5) * ((double)(mx - mn) / 256.0);
+                            p90 = (double)mn + ((double)b90 + 0.5) * ((double)(mx - mn) / 256.0);
+                        }
+                        D3D12_RANGE dnone{0, 0}; s.dpx_rb->Unmap(0, &dnone);
+                        const unsigned bk = (s.dpx_src >= 1u && s.dpx_src <= 3u) ? (unsigned)s.dpx_src : 0u;
+                        static const char *const kname[4] = { "none", "tap", "declared", "carried" };
+                        static unsigned long long bn[4] = {}, bz[4] = {};
+                        static double bp50[4] = {};
+                        const double zero_pct = used ? 100.0 * (double)zeros / (double)used : 0.0;
+                        if (bk != 0u) { ++bn[bk]; bz[bk] += zeros; bp50[bk] += (p50 > 0.0 ? p50 : 0.0); }
+                        char dl[600];
+                        snprintf(dl, sizeof dl,
+                                 "[MGPU][R811b] depth WINDOW f=%llu src=%s | %ux%u fmt=%u | zero=%.1f%% at0=%.1f%% "
+                                 "at1=%.1f%% | min=%.6f p50=%.6f p90=%.6f max=%.6f | sample %u/24",
+                                 s.dpx_f, kname[bk], s.depth_w, s.depth_h, (unsigned)s.depth_format,
+                                 zero_pct,
+                                 used ? 100.0 * (double)at0 / (double)used : 0.0,
+                                 used ? 100.0 * (double)at1 / (double)used : 0.0,
+                                 (double)mn, p50, p90, (double)mx, s.dpx_n);
+                        mgpu::diag::info(dl);
+                        const unsigned long long total = bn[1] + bn[2] + bn[3];
+                        if (total != 0ull && (total % 8ull) == 0ull)
+                        {
+                            char tl[460];
+                            snprintf(tl, sizeof tl,
+                                     "[MGPU][R811b] depth WINDOW totals: tap n=%llu zero=%.1f%% p50=%.6f | "
+                                     "declared n=%llu zero=%.1f%% p50=%.6f | carried n=%llu zero=%.1f%% p50=%.6f | "
+                                     "THE NUMBER THAT MATTERS: if the two conventions differ here, they differ by "
+                                     "orders of magnitude, not by a few percent.",
+                                     bn[1], bn[1] ? (double)bz[1] / (double)(bn[1] * 65536ull) * 100.0 : 0.0,
+                                     bn[1] ? bp50[1] / (double)bn[1] : 0.0,
+                                     bn[2], bn[2] ? (double)bz[2] / (double)(bn[2] * 65536ull) * 100.0 : 0.0,
+                                     bn[2] ? bp50[2] / (double)bn[2] : 0.0,
+                                     bn[3], bn[3] ? (double)bz[3] / (double)(bn[3] * 65536ull) * 100.0 : 0.0,
+                                     bn[3] ? bp50[3] / (double)bn[3] : 0.0);
+                            mgpu::diag::info(tl);
+                        }
+                    }
+                }
+
+                // ---- [R486r] ROUTE-ONLY LINE: NO CONTENT READBACK, WORKS WITH MVecFunnel=0 ----
+                //
+                // The [R486] block above needs the C2 content sample (a readback + decode). This
+                // line does not: it reads the same four atomics the copy path already wrote, so a
+                // run with MVecFunnel=0 still answers "who wrote the slot last" at zero GPU cost.
+                if (mvec_route_probe_on() && s.mvec_bytes2 != 0ull)
+                {
+                    static unsigned long long last_route_f = ~0ull;
+                    if (last_route_f == ~0ull || f >= last_route_f + 300ull)
+                    {
+                        last_route_f = f;
+                        const unsigned rslot = (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
+                        char rl[620];
+                        const unsigned long long keep_f = s.mvec_keep_f;
+                        const unsigned long long keep_age = (keep_f != 0ull && f >= keep_f) ? (f - keep_f) : 0ull;
+                        snprintf(rl, sizeof rl,
+                                 "[MGPU][R486r] MVEC ROUTE f=%llu | slot=%u last=%s(0x%llx f=%llu) | "
+                                 "keep_f=%llu keep_age=%llu | seq=%llu | "
+                                 "copies: barrier=%llu eval=%llu tail=%llu tagged=%llu declared=%llu tap=%llu",
+                                 f, rslot, mvec_route_name(s.mvec_slot_route[rslot].load(std::memory_order_relaxed)),
+                                 (unsigned long long)s.mvec_slot_src[rslot].load(std::memory_order_relaxed),
+                                 s.mvec_slot_route_f[rslot].load(std::memory_order_relaxed),
+                                 keep_f, keep_age,
+                                 s.mvec_route_seq.load(std::memory_order_relaxed),
+                                 (unsigned long long)s.mvec_route_n[1].load(std::memory_order_relaxed),
+                                 (unsigned long long)s.mvec_route_n[2].load(std::memory_order_relaxed),
+                                 (unsigned long long)s.mvec_route_n[3].load(std::memory_order_relaxed),
+                                 (unsigned long long)s.mvec_route_n[4].load(std::memory_order_relaxed),
+                                 (unsigned long long)s.mvec_route_n[5].load(std::memory_order_relaxed),
+                                 (unsigned long long)s.mvec_route_n[6].load(std::memory_order_relaxed));
+                        mgpu::diag::info(rl);
                     }
                 }
 
@@ -26512,19 +27503,112 @@ void stream_poll()
                         s.vp_pending = true;
                     }
                 }
+                // ---- [R812 2026-11-26] THE COLOUR WINDOW FOR THE REPROJECTION TEST ----
+                //
+                // Two consecutive frames, cut at the same UV centre the [C2] vector window is cut at, so
+                // the pair (colour F-1, colour F, vector F) is complete when the vector window is mapped.
+                // Source is s.nxfer - OUR staging copy of the game's frame - so nothing here reaches a game
+                // resource, and the copies sit beside the existing [C2]/[R258] ones rather than in front of
+                // the transport's own copy. Cost: two 256 KB copies per sample (every MVecProbeEvery frames).
+                if (mvec_reproj_on() && s.mvec_probe_every > 1u &&
+                    s.mvec_w > 256u && s.mvec_h > 256u && s.mvec_bytes2 != 0 &&
+                    s.fp.Footprint.RowPitch != 0u && s.fp.Footprint.Width >= 256u && s.fp.Footprint.Height >= 256u &&
+                    (unsigned)s.fp.Footprint.Format == 24u)   // R10G10B10A2_UNORM: the 4 B/px [R812] decodes
+                {
+                    const unsigned long long pe = (unsigned long long)s.mvec_probe_every;
+                    const unsigned long long ph = f % pe;
+                    if ((ph == 0ull || ph == pe - 1ull) && (!s.r311c_thread || r309::r311c::idle()))
+                    {
+                        const unsigned cw = s.fp.Footprint.Width, ch = s.fp.Footprint.Height;
+                        const double ucx = ((double)(s.mvec_w - 256u) / 2.0 + 128.0) / (double)s.mvec_w;
+                        const double ucy = ((double)(s.mvec_h - 256u) / 2.0 + 128.0) / (double)s.mvec_h;
+                        int ox = (int)(ucx * (double)cw) - 128, oy = (int)(ucy * (double)ch) - 128;
+                        if (ox < 0) ox = 0; if (oy < 0) oy = 0;
+                        if ((unsigned)ox + 256u > cw) ox = (int)cw - 256;
+                        if ((unsigned)oy + 256u > ch) oy = (int)ch - 256;
+                        if (ox >= 0 && oy >= 0)
+                        {
+                            const unsigned k = s.rp_ix & 1u;
+                            if (s.rp_rb[k] == nullptr && s.ndev_b != nullptr)
+                                (void)make_buf(s.ndev_b, 256ull * 256ull * 4ull, D3D12_HEAP_TYPE_READBACK, &s.rp_rb[k]);
+                            if (s.rp_rb[k] != nullptr)
+                            {
+                                const unsigned rowp = s.fp.Footprint.RowPitch;
+                                const unsigned long long base = slot_off + SEAL_STRIDE +
+                                                                (unsigned long long)oy * rowp +
+                                                                (unsigned long long)ox * 4ull;
+                                for (unsigned rr = 0u; rr < 256u; ++rr)
+                                    s.nl->CopyBufferRegion(s.rp_rb[k], (UINT64)rr * 1024ull, s.nxfer,
+                                                           base + (unsigned long long)rr * rowp, 1024ull);
+                                s.rp_f[k] = f; s.rp_ox[k] = (unsigned)ox; s.rp_oy[k] = (unsigned)oy;
+                                s.rp_cw = cw; s.rp_ch = ch;
+                                s.rp_ix = (k + 1u) & 1u;
+                                if (s.rp_have < 2u) ++s.rp_have;
+                            }
+                        }
+                    }
+                }
                 // ---- [C2] record the sample the map above reads: same bytes [R257] copies, our cadence ----
-                if (mgpu::mvecsel::on() && mvec_fresh && s.mvec_bytes2 != 0 && !s.zw_pending && !s.vp_pending && (f % 60ull) == 0ull &&
+                // [R141e 2026-11-23] SAMPLES EVERY CADENCE FRAME, NOT ONLY FRESH ONES. The 0.5.1 [R486]
+                // does `fresh=1/0` on every sample (nc-051:25237: "now taken every sample frame with
+                // fresh=1/0; the identity classifier only consumes fresh=1 ones"); this tree had
+                // `mvec_fresh &&` in the condition, so a frame that got the CARRIED field was never
+                // sampled and the C2 could never show the 0.5.1's fresh=0/frozen=1 state. The whole
+                // carry comparison was therefore unmeasurable. Log-only: the sample still changes nothing.
+                if (s.mvec_probe_every != 0u && s.mvec_bytes2 != 0 && !s.zw_pending && !s.vp_pending &&
+                    s.mvec_w >= 256u && s.mvec_h >= 256u &&
+                    (f % (unsigned long long)s.mvec_probe_every) == 0ull &&
                     (!s.r311c_thread || r309::r311c::idle()))
                 {
+                    // [R486n 2026-11-25] A WINDOW, NOT THE WHOLE FIELD, AND NOT GATED BY THE SIEVE.
+                    //
+                    // Two defects this replaces. (1) The sample used to copy the whole lane region -
+                    // 15,124,488 bytes at 2562x1441 - to read a decimated 1/8 of it: on a 300-frame
+                    // cadence that is ~21 MB/s of readback traffic to collect 461k texels, and it was the
+                    // suspected source of a 1 Hz hitch (see the [R811b] note on the same mistake).
+                    // A centred 256x256 window is 262,144 bytes: 57x less traffic, and vec_probe_eval
+                    // still decimates inside it (8,192 texels - ~1.1% standard error on a percentage).
+                    // (2) The condition started with `mvecsel::on()`, so the vector content gauge was off
+                    // whenever the SIEVE was off: measured 2026-11-25, MVecFunnel=0 produced zero [R486]
+                    // lines for a whole run, which reads exactly like "there was no content to measure".
+                    // A gauge must not be gated by the feature it measures. Its own key: MVecProbeEvery.
+                    const unsigned zwx = (s.mvec_w - 256u) / 2u;
+                    const unsigned zwy = (s.mvec_h - 256u) / 2u;
+                    // [R812 2026-11-26] THE WINDOW'S ROW IS 256 TEXELS, WHICH IS NOT 1024 BYTES FOR EVERY
+                    // FORMAT. This copied 1024 bytes a row and stepped the source by 4 bytes a column, which
+                    // is right for r16g16 (4 B) and wrong for r32g32 (8 B): on an 8-byte field the window then
+                    // held the first 128 texels of each row followed by the next row's bytes, and vec_probe_eval
+                    // decoded that mixture as if it were one row. Every [R486]/[R279e] number ever logged for an
+                    // f=16 candidate was read from those aliased rows - the magnitudes were real bytes, the
+                    // positions were not. Sized from the format now; the 4-byte path is byte-identical to before.
+                    const unsigned ztb = mv_texel_bytes(s.mvec_format);
+                    const unsigned zwb = (ztb != 0u && 256u * ztb <= 4096u) ? (256u * ztb) : 1024u;
                     if (s.zw_rb == nullptr && s.ndev_b != nullptr)
-                        (void)make_buf(s.ndev_b, s.mvec_bytes2, D3D12_HEAP_TYPE_READBACK, &s.zw_rb);
+                        (void)make_buf(s.ndev_b, 256ull * (unsigned long long)zwb, D3D12_HEAP_TYPE_READBACK, &s.zw_rb);
                     if (s.zw_rb != nullptr)
                     {
-                        const unsigned zslot = (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
-                        s.nl->CopyBufferRegion(s.zw_rb, 0, s.nxfer, slot_off + s.mvec_off, s.mvec_bytes2);
+                        // [R141e] the SAME slot the copy above reads (slot_off), not produced_a % RING:
+                        // the old zslot was the NEXT ring slot, so the content came from one slot and
+                        // route/slot/route_f from another. 0.5.1's z_sample_slot is the current slot.
+                        const unsigned zslot = slot;
+                        const unsigned long long rp = (unsigned long long)s.mvec_fp2.Footprint.RowPitch;
+                        const unsigned long long base = slot_off + s.mvec_off + (unsigned long long)zwy * rp +
+                                                        (unsigned long long)zwx * (unsigned long long)ztb;
+                        for (unsigned r = 0u; r < 256u; ++r)
+                            s.nl->CopyBufferRegion(s.zw_rb, (UINT64)r * (UINT64)zwb, s.nxfer,
+                                                   base + (unsigned long long)r * rp, (UINT64)zwb);
                         s.zw_pending = true;
+                        s.zw_wb = zwb;
+                        s.zw_win_x = zwx; s.zw_win_y = zwy;
                         s.zw_f = f;
+                        s.zw_fresh = mvec_fresh ? 1u : 0u;   // [R141e] 0 = this frame got the CARRIED field
                         s.zw_src = s.mvec_slot_src[zslot].load(std::memory_order_relaxed);
+                        // [R486r] the same snapshot: which route wrote these bytes, at which frame,
+                        // and the write sequence number so the map can say whether the lane moved after.
+                        s.zw_slot = zslot;
+                        s.zw_route = s.mvec_slot_route[zslot].load(std::memory_order_relaxed);
+                        s.zw_route_f = s.mvec_slot_route_f[zslot].load(std::memory_order_relaxed);
+                        s.zw_seq = s.mvec_route_seq.load(std::memory_order_relaxed);
                     }
                 }
 
@@ -26580,6 +27664,10 @@ void stream_poll()
                 const bool mvec_here =
                     (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
                      s.mvec_bytes2 != 0 && r331_mvec_bound(s, r338_slot, r338_f, use_cq, ii));   // R331; R338 source
+                // [R141f] read-only route counters: which unpack path this evaluate frame took
+                s.mvec_inline_calls.fetch_add(1ull, std::memory_order_relaxed);
+                if (use_cq) s.mvec_inline_use_cq.fetch_add(1ull, std::memory_order_relaxed);
+                if (mvec_here) s.mvec_inline_mvec.fetch_add(1ull, std::memory_order_relaxed);
                 if (s.seal_valid_on != 0u) s.r331_bind_mvec[ii] = mvec_here ? 1u : 0u;   // R331a
                 if (re_b < 8u && !mvec_here && s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0) ++s.re_nomvec[re_b];   // R344
                 if (mvec_here)
@@ -26650,7 +27738,17 @@ void stream_poll()
                 // extract never earns one (Far Cry 6), the zero field is what DLSS-NR gets - from the first evaluate,
                 // not after a judge stepped aside from strobing vectors. The copies and the probes carry on so the
                 // verdict can still arrive. The tap path (Skyrim) and contract titles are not on this branch.
-                const bool r311e_zero = s.r309_aside || (g_mvec_x_active.load(std::memory_order_relaxed) && s.x_verdicts == 0u);
+                //
+                // [N2-d 2026-11-25] EXCEPT DURING THE SWEEP. Measured 22:39 (TSR, MVecSource=1, MVecSweep=1):
+                // [R78] read bound=0 in all 30 samples while copies=8703, unpacked=8686 - the model never bound a
+                // field. Cause: this gate holds the model on the synthetic zero field until x_verdicts > 0, and the
+                // verdict path is disabled while the sweep runs (line ~26454, `!sw_on`). So the sweep fed settings
+                // that nobody - not the model, not the eye - could see, and a zero field means no reprojection at
+                // all: exactly the flicker the operator reported at slow camera motion. With the sweep on, bind
+                // what the sweep feeds; the zero field still guards the normal path until the judge has a verdict.
+                const bool r311e_zero = s.r309_aside ||
+                    (g_mvec_x_active.load(std::memory_order_relaxed) && s.x_verdicts == 0u &&
+                     !g_sweep_on.load(std::memory_order_relaxed));
                 if (s.mvec_mode == 3 && r311e_zero && !s.r309_zero_ready &&
                     s.tex_mvec != nullptr && s.mvec_cpu != nullptr && s.mvec_up != nullptr)
                 {
@@ -27253,7 +28351,7 @@ void stream_poll()
                         // motion while frame generation is active (fg_frac is
                         // 1.0 otherwise). With a thinned frame before this one
                         // mv_el is 2 and the product is one rendered step.
-                        const float mv_k = cv_here ? 1.0f : ((t119_temporal && !own_el) ? tdec.mv_k : mv_el) * fg_frac;   // R217 / R300a1: tdec.mv_k == mv_el unless TemporalMV=single
+                        const float mv_k = cv_here ? 1.0f : ((t119_temporal && !own_el) ? tdec.mv_k : mv_el) * fg_frac * s.vec_fresh_frac;   // R217 / R300a1: tdec.mv_k == mv_el unless TemporalMV=single; [OURS] FreshFrac
                         s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_k);
                         s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_k);
                         if (jout.apply)   // R300a7 (JitterSlot=1 only): the SLOT delta replaces R104's for this evaluate
@@ -27277,9 +28375,14 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); }
+                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); ++s.mvec_bound_fresh; }
                     }
-                    else if (!r309_zero && s.mvec_mode == 3 && fg_act && s.tex_mvec_keep != nullptr &&
+                    // [R141c 2026-11-23] The SECOND keep gate, same DF-8/DF-26 class as the refresh at
+                    // the NR pass: 0.5.1 is `(fg_act || fg::on() || xess tap)`, this tree had only
+                    // `fg_act`. On the FgOurs path fg_act is false, so the NR never bound the keep -
+                    // [R78] skipped climbed while [R341] generated from a keep the NR had not fed.
+                    else if (!r309_zero && s.mvec_mode == 3 && s.vec_keep_bind != 0u &&
+                             (s.vec_carry_any != 0u || fg_act || mgpu::fgx::on()) && s.tex_mvec_keep != nullptr &&
                              s.mvec_keep_f != 0ull &&
                              f - s.mvec_keep_f <= (unsigned long long)mgpu::fgmap::reuse_window())
                     {
@@ -27293,9 +28396,18 @@ void stream_poll()
                         // cannot drift apart. Bounded to the reuse window: a
                         // kept copy older than two rendered frames falls
                         // through to R61's unset below.
+                        //
+                        // [OURS 2026-11-24] With KeepCarry=1 the first sentence of the
+                        // paragraph above no longer applies: the branch also fires when
+                        // our own frame generation is OFF and the fgmap is not acting,
+                        // which is the point - the carry is then exactly "this frame has
+                        // no fresh field, hand it the last good one", and KeepFrac decides
+                        // how much of it to hand. That is a diagnostic mode, not the
+                        // shipped behaviour: default KeepCarry=0 keeps this branch on the
+                        // author's gate byte for byte.
                         s.nr_params->Set("DLSSNR.MVec", s.tex_mvec_keep);
                         mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);   // R105
-                        const float mv_k = mv_el * fg_frac;
+                        const float mv_k = mv_el * fg_frac * s.vec_keep_frac;   // [OURS] KeepFrac: signed, so a negative value tests the other side of the interval
                         s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_k);
                         s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_k);
                         mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);   // R104
@@ -27309,7 +28421,16 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); mgpu::fgmap::on_reuse(); }
+                        if (pi == 0 && sk == 0)
+                        {
+                            ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed);
+                            ++s.mvec_bound_keep;   // [R78] the keep half of the same counter
+                            const unsigned long long keep_age = f - s.mvec_keep_f;
+                            if (keep_age <= 1ull) ++s.mvec_keep_age1;
+                            else if (keep_age == 2ull) ++s.mvec_keep_age2;
+                            else ++s.mvec_keep_age3p;
+                            mgpu::fgmap::on_reuse();
+                        }
                     }
                     else if (!r309_zero && s.mvec_mode == 3)
                     {
@@ -27360,6 +28481,111 @@ void stream_poll()
                     if (s.depth_mode == 1 && s.tex_depth[ii] != nullptr &&
                         r331_depth_bound(s, slot, f, use_cq, ii))   // R331
                     {
+                        // [DF-11 / DepthCarry=1, ported from 0.5.1 2026-11-24] ONE CONVENTION PER STREAM.
+                        //
+                        // Measured 0.5.1 18:01 PBZ with the game's own frame generation on: the contract
+                        // reaches about half the presents and the two routes do NOT carry the same depth -
+                        // the contract's is linear (438-7067) and the tap's is a small-value convention
+                        // (0.0014-0.023). The delivered depth alternated between two scales frame by frame.
+                        // This does NOT gate anything: the consumer still receives whatever the producer
+                        // gives it. It makes the producer give the SAME thing: on a frame whose depth did
+                        // not come from the game's own declaration, the last declared depth is substituted
+                        // for the tap's. Bounded to the same reuse window frame generation uses; beyond it
+                        // the tap's depth is left alone exactly as before.
+                        // [S1a] which of the two conventions this frame's texture ended up carrying.
+                        bool dcarry_used = false;
+                        if (pi == 0u && s.depth_carry_on != 0u && s.tex_depth_keep != nullptr)
+                        {
+                            const unsigned dslot = (unsigned)((f - 1ull) % stream_state::RING);
+                            const bool from_contract = (s.depth_route_kind[dslot] == 2u);
+                            const bool keep_fresh =
+                                (s.depth_keep_f != 0ull && f >= s.depth_keep_f &&
+                                 (f - s.depth_keep_f) <= (unsigned long long)mgpu::fgmap::reuse_window());
+                            if (from_contract)
+                            {
+                                barrier(s.nl, s.tex_depth_keep,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST);
+                                s.nl->CopyResource(s.tex_depth_keep, s.tex_depth[ii]);
+                                barrier(s.nl, s.tex_depth_keep,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                s.depth_keep_f = f;
+                                ++s.depth_carry_kept;
+                            }
+                            else if (keep_fresh)
+                            {
+                                barrier(s.nl, s.tex_depth_keep,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                barrier(s.nl, s.tex_depth[ii],
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST);
+                                s.nl->CopyResource(s.tex_depth[ii], s.tex_depth_keep);
+                                barrier(s.nl, s.tex_depth[ii],
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                barrier(s.nl, s.tex_depth_keep,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                ++s.depth_carry_used;
+                                dcarry_used = true;
+                            }
+                            else
+                            {
+                                ++s.depth_carry_stale;   // nothing to carry yet, or too old: the tap's stays
+                            }
+                        }
+                        // ---- [S1a 2026-11-25] [R811b]: 256x256 OF THE TEXTURE THE CONSUMER IS ABOUT TO GET ----
+                        //
+                        // Issued on the SAME list, AFTER the carry above, so the window describes exactly the
+                        // bytes this pass will read. 256x256 into our own READBACK buffer (no state needed for
+                        // that heap); the depth texture gets the one pair of barriers a copy source requires and
+                        // is put back in the state it was found in. Once per 300th frame, from f>600, capped.
+                        // [S1b' 2026-11-25] the start gate is f>900, not f>600: with an odd 301 period the
+                        // first hit would be f=602, which is still the load segment (the 19:19 run's
+                        // [R101] creates flip - i.e. save-loaded - happens around f=700-900). A sample
+                        // taken there is a loading frame and would read as a 100%-zero window.
+                        if (pi == 0u && sk == 0u && !s.dpx_pending && s.dpx_n < 24u && s.dpx_every != 0u &&
+                            f > 900ull && (f % (unsigned long long)s.dpx_every) == 0ull &&
+                            s.depth_w >= 256u && s.depth_h >= 256u &&
+                            (unsigned)s.depth_format == (unsigned)DXGI_FORMAT_R32_FLOAT)
+                        {
+                            if (s.dpx_rb == nullptr && s.ndev_b != nullptr)
+                                (void)make_buf(s.ndev_b, 256ull * 256ull * 4ull, D3D12_HEAP_TYPE_READBACK, &s.dpx_rb);
+                            if (s.dpx_rb != nullptr)
+                            {
+                                const UINT cx = ((UINT)s.depth_w - 256u) / 2u;
+                                const UINT cy = ((UINT)s.depth_h - 256u) / 2u;
+                                D3D12_TEXTURE_COPY_LOCATION dpx_s{}, dpx_d{};
+                                dpx_s.pResource = s.tex_depth[ii];
+                                dpx_s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                                dpx_s.SubresourceIndex = 0;
+                                dpx_d.pResource = s.dpx_rb;
+                                dpx_d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                                dpx_d.PlacedFootprint.Offset = 0;
+                                dpx_d.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+                                dpx_d.PlacedFootprint.Footprint.Width = 256u;
+                                dpx_d.PlacedFootprint.Footprint.Height = 256u;
+                                dpx_d.PlacedFootprint.Footprint.Depth = 1u;
+                                dpx_d.PlacedFootprint.Footprint.RowPitch = 256u * 4u;
+                                D3D12_BOX dpx_box{};
+                                dpx_box.left = cx; dpx_box.top = cy; dpx_box.front = 0u;
+                                dpx_box.right = cx + 256u; dpx_box.bottom = cy + 256u; dpx_box.back = 1u;
+                                barrier(s.nl, s.tex_depth[ii],
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                s.nl->CopyTextureRegion(&dpx_d, 0, 0, 0, &dpx_s, &dpx_box);
+                                barrier(s.nl, s.tex_depth[ii],
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                s.dpx_pending = true;
+                                s.dpx_f = f;
+                                s.dpx_src = (s.depth_route_kind[(unsigned)((f - 1ull) % stream_state::RING)] == 2u)
+                                                ? 2u : (dcarry_used ? 3u : 1u);
+                                ++s.dpx_n;
+                            }
+                        }
                         s.nr_params->Set("DLSSNR.Depth", s.tex_depth[ii]);
                         // R212: the region, scaled to the depth's own size.
                         s.nr_params->Set("DLSSNR.DepthSubrectBaseX", p2r_in
@@ -27461,6 +28687,23 @@ void stream_poll()
                     if (pi == 1u && s.r332_p2_reset) { rst = 1u; s.r332_p2_reset = false;   // R332 (E12)
                         mgpu::diag::info("[MGPU][R332] Pass2Reset: live x1 -> x2, pass 2's first evaluate runs with "
                                          "DLSSNR.Reset=1 (its history predates the switch)."); }
+                    // [R141g] StopReset: one reset on the first evaluate after the still edge. Pass 0
+                    // only, so a multi-pass feature does not burn it on pass 1.
+                    if (pi == 0u && s.stop_reset_on != 0u &&
+                        s.stop_reset_next.exchange(0u, std::memory_order_acq_rel) != 0u)
+                    {
+                        rst = 1u;
+                        const unsigned long long nstop = s.stop_resets.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+                        if (nstop <= 5ull || (nstop % 100ull) == 0ull)
+                        {
+                            char sl[240];
+                            snprintf(sl, sizeof sl,
+                                     "[MGPU][R826] STOP RESET at f=%llu (#%llu): the lane went still, so this "
+                                     "evaluate discards the history once (StopReset=1).",
+                                     f, nstop);
+                            mgpu::diag::info(sl);
+                        }
+                    }
                     s.nr_params->Set("DLSSNR.Reset", rst);
                     // [OURS] NRS: a feature rebuilt by a live scale change has no history;
                     // the first evaluate on it must discard whatever the module still has.
@@ -27603,7 +28846,13 @@ void stream_poll()
                         // residual cut to 25% above a 0.02 relative range - put vertical stripes
                         // and a dark veil on the shadowed side of faces. The bind line below then
                         // reports depth=0.
-                        if (!s.nrs_res_depth) nrs_depth = nullptr;
+                        {   // [OURS 2026-11-24] LIVE: the panel's switch wins for this session, the arm
+                            // value otherwise. -1 means the panel has not touched it, so every shipped
+                            // path is byte-identical to before this patch.
+                            const int lv = g_nrs_res_depth_live.load(std::memory_order_relaxed);
+                            const bool guard_on = (lv >= 0) ? (lv != 0) : s.nrs_res_depth;
+                            if (!guard_on) nrs_depth = nullptr;
+                        }
                         // Depth is a GIFT, not a given: the proxy validates it before
                         // binding (SRV allowed, and the size must be the native one)
                         // and falls back to a harmless SRV with hasDepth=0 otherwise.
@@ -28228,7 +29477,8 @@ void stream_poll()
                     const bool keep_fresh = (s.tex_mvec_keep != nullptr && s.mvec_keep_f != 0ull && f >= s.mvec_keep_f);
                     mgpu::fgx::record(s.nl, s.nr_final,
                                                      mvec_here ? s.tex_mvec_r[ii] : (keep_fresh ? s.tex_mvec_keep : nullptr),
-                                                     depth_here ? s.tex_depth[ii] : nullptr,
+                                                     (depth_here && (s.fg_skip_tap == 0u || s.depth_route_kind[slot] == 2u))
+                                                         ? s.tex_depth[ii] : nullptr,
                                                      mv_el_frame, f);
                     if (r388_f0 != 0) mgpu::fginstr::fg_recorded(r388_f0);
                 }
@@ -28304,7 +29554,14 @@ void stream_poll()
                 if (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
                     s.mvec_bytes2 != 0 && r331_mvec_bound(s, s.r338_slot_ii[ii], s.r338_f_ii[ii], use_cq, ii))   // R331; R338a: the same pair as the forward gate
                 {
-                    if (fg_act && s.tex_mvec_keep != nullptr)
+                    // [PORT 2026-11-23] DF-8/DF-26: keep must ALSO be refreshed when OUR frame
+                    // generation owns the presents. 0.5.1's condition is `(fg_act || fg::on() ||
+                    // xess tap)`; this tree had only `fg_act`, which is the author's fgmap and is
+                    // false on the FgOurs path. Measured this run: [R341] generated 795/3000,
+                    // skipped no vectors/depth 1345, [R78] missing 1346 - the keep texture stayed
+                    // NULL, so every generated frame was handed no vectors. One line, the 0.5.1
+                    // condition without the XeSS arm this build does not carry.
+                    if ((s.vec_carry_any != 0u || fg_act || mgpu::fgx::on()) && s.tex_mvec_keep != nullptr)
                     {
                         // D2.0 NR2: keep this rendered frame's vectors for the
                         // generated frame(s) that follow. Same queue as the

@@ -910,7 +910,7 @@ namespace
                                 ngx_retry_t0 = GetTickCount64();
                             }
                         }
-                        else
+                        else if (mgpu::gpu1::ui_ini_read("NgxProbe", 0) == 1)
                         {
                             ngx_probe_pending = true;
                             ngx_probe_t0 = GetTickCount64();
@@ -921,6 +921,17 @@ namespace
                                              "The first NGX Init in this process is then made after "
                                              "the game's own startup, not during it. NgxProbeAtStart=1 "
                                              "restores the old place.");
+                        }
+                        else
+                        {
+                            // [R246b 2026-11-26] OFF BY DEFAULT. The probe calls nvngx Init_Ext, CreateFeature,
+                            // Evaluate and Release on the GAME's device with this add-on's private
+                            // nvngx_dlssnr.dll. Measured 00:19:22, with a stale previous instance present, that
+                            // sequence ended in the game's render thread crashing about two seconds later (audio
+                            // kept playing). It answers a diagnostic question, so it is now opt-in: NgxProbe=1.
+                            mgpu::diag::info("[MGPU][R246] NGX probe OFF (NgxProbe absent or 0, the default since 2026-11-26): "
+                                             "this add-on makes no nvngx Init in the game's process. The neural arm path "
+                                             "is unchanged; set NgxProbe=1 only when the probe's answer is wanted.");
                         }
 
                         // P1.3: the first milestone that touches the bus.
@@ -1260,6 +1271,7 @@ namespace
                     unsigned long prev_pid = 0;
                     const unsigned prev_n = (ready
                                              ? mgpu::gpu1::other_instances_of_this_exe(&prev_pid) : 0u);
+                    bool abandon = false;   // [R248b] set when a previous instance would not exit
                     if (ready && prev_n != 0u)
                     {
                         // R248: a previous instance of this exe is still alive.
@@ -1277,13 +1289,24 @@ namespace
                         if (pw < NGX_PREV_INSTANCE_WAIT_MAX_MS) { /* keep presenting; try again next iteration */ }
                         else
                         {
+                            // [R248b 2026-11-26] ABANDON; DO NOT GO AHEAD. Measured 00:19:22: a previous PBZ
+                            // instance (pid 17836) was still alive, this branch said "going ahead with the Init
+                            // anyway", the probe then ran Init_Ext/CreateFeature/Evaluate/Release on the GAME's
+                            // device with a private nvngx_dlssnr.dll - and the game's render thread crashed about
+                            // two seconds later while the audio kept playing. Two instances initialising NGX on
+                            // one machine is not a race worth winning: this probe answers a diagnostic question,
+                            // so it gives up and says so.
                             snprintf(line, sizeof line,
-                                     "[MGPU][R248] the previous instance (pid %lu) is STILL running after %llu ms - going "
-                                     "ahead with the Init anyway.", prev_pid, pw);
+                                     "[MGPU][R248] the previous instance (pid %lu) is STILL running after %llu ms - "
+                                     "PROBE ABANDONED: this instance makes NO NGX Init. Close the other instance and "
+                                     "relaunch if the probe's answer is wanted.", prev_pid, pw);
                             mgpu::diag::warn(line);
+                            ngx_probe_pending = false;
+                            ngx_prev_wait_logged = false;
+                            abandon = true;
                         }
                     }
-                    if (ready &&
+                    if (ready && !abandon &&
                         (prev_n == 0u || (GetTickCount64() - ngx_prev_wait_t0) >= NGX_PREV_INSTANCE_WAIT_MAX_MS))
                     {
                         ngx_probe_pending = false;

@@ -46,4 +46,21 @@ namespace mgpu::tex_census
     void init(void *game_device, unsigned screen_w, unsigned screen_h);
     // Game device destroyed (dllmain). Unregisters what init registered.
     void shutdown();
+
+    // ---- [SIEVE-L2 2026-11-26] THE SIEVE'S CONTENT SAMPLER ----
+    //
+    // Hands the module up to 16 candidates (the sieve's L1 keep set). It samples them ROUND-ROBIN: one
+    // 256x256 window, one sample in flight, at THE NEXT BARRIER OF THAT RESOURCE - whatever transition the
+    // engine declared. That is the general rule and it is title-independent: a barrier is a synchronisation
+    // point, the state after it is the engine's own declaration, and the copy restores exactly that state
+    // afterwards. (The earlier version waited for a write->SRV edge and never saw one on this title.)
+    // The numbers kept per handle are all dimensionless: zero share, mean |x|, positive share - the funnel's
+    // own content layer turns them into evidence. Read-only: nothing is delivered.
+    struct watch_item
+    {
+        unsigned long long h;
+        unsigned w, hh, fmt;
+    };
+    void watch_set(const watch_item *items, unsigned n);
+    bool grade(unsigned long long handle, unsigned &zero_pct, unsigned &mean_milli, unsigned &pos_pct);
 }

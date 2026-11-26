@@ -359,7 +359,8 @@ inline void note_class(std::uint64_t h, double zero_pct, double mean_abs, unsign
 // it (DF-14: the lane copies the handle the game declared). `declared` is this call's handle, so
 // CONTRACT means "the game declared it", not "we picked it last time".
 inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned render_w,
-                              unsigned render_h, bool producing, unsigned reuse_window)
+                              unsigned render_h, bool producing, unsigned reuse_window,
+                              float scale_x = 1.0f, float scale_y = 1.0f)
 {
     if (!on() || g_n == 0u) return 0ull;
     if (g_busy.exchange(true, std::memory_order_acq_rel)) { ++g_skipped; return g_last_pick; }
@@ -415,6 +416,10 @@ inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned 
     // [DF-16] The stale-row threshold is the consumer's own reuse window (2 x (MultiFrameCount+1)
     // presents), not a hard-coded 60 frames that means ~1 s at 55 fps and 2 s at 30 fps.
     in.reuse_window = reuse_window;
+    // [DF-17 2026-11-25] the scale the consumer will be told to apply, so the unit term is relative
+    // to it. 1.0/1.0 (the default) is the DLSS-contract case and scores byte-identically to before.
+    in.scale_x = scale_x;
+    in.scale_y = scale_y;
     in.cands = cands;
     in.n = n;
 
@@ -441,10 +446,13 @@ inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned 
             char l[620];
             std::snprintf(l, sizeof l,
                           "[MGPU][R486d] MV PICK f=%llu | layer=%s | reason=%s | pick=0x%llx class=%s | "
-                          "candidates=%u | declared=0x%llx | %s",
+                          "candidates=%u | declared=0x%llx | scale=%.0f,%.0f -> %s | %s",
                           (unsigned long long)f, r.layer, r.reason, (unsigned long long)r.handle,
                           (pick_unit == 1u) ? "PIX" : (pick_unit == 2u) ? "FRAC" : (pick_unit == 3u) ? "DEAD" : "UNKNOWN",
                           n, (unsigned long long)declared,
+                          scale_x, scale_y,
+                          mvecfunnel::uv_scaled(in) ? "UV x extent = pixels (FRAC is usable here)"
+                                                    : "unit-space, scale 1 (FRAC is no motion here)",
                           (r.handle == 0ull) ? "RANKED NONE for this call; the lane still copies the DECLARED handle"
                                              : "RANKED, NOT DELIVERED: the lane copies the DECLARED handle");
             mgpu::diag::info(l);

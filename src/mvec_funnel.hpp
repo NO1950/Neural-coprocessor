@@ -91,9 +91,23 @@ struct input
     // The caller passes fgmap::reuse_window(); 0 keeps the historical 60-frame fallback for a
     // caller that has no frame generator.
     unsigned reuse_window = 60u;
+    // [DF-17 2026-11-25] THE SCALE THAT WILL BE APPLIED, so the unit verdict is relative to it.
+    //
+    // A unit class is not a property of the bytes alone; it is a property of the bytes AND the scale
+    // the consumer is told to apply. This file judged the field in isolation, and on 2026-11-25 that
+    // produced a wrong answer on the first non-DLSS lane we ever fed it: with the game on FSR there is
+    // no vector contract, the lane carried a UV field (|x| 0.002-0.06), the bridge had already bound
+    // MVecScale=(2880,1620) so that UV x extent IS the pixel motion - and the funnel called it
+    // "fraction-unit, no motion for the model" and answered pick=0x0 at f=6629 ([R486d]).
+    // [R78] simultaneously printed scale=(2880.000,1620.000) and [R257e] effective |x| mean=77.63.
+    // Kept at 1.0 by default, which is the DLSS-contract case and byte-identical to before.
+    float scale_x = 1.0f, scale_y = 1.0f;
     const candidate *cands = nullptr;
     std::uint32_t n = 0u;
 };
+
+// True when the consumer will scale the field by the frame extent, i.e. a UV/NDC field becomes pixels.
+inline bool uv_scaled(const input &in) noexcept { return in.scale_x > 1.5f || in.scale_y > 1.5f; }
 
 struct state
 {
@@ -166,8 +180,12 @@ inline int score_of(const candidate &c, const input &in) noexcept
     // [DF-14] DIAGNOSTIC ONLY. Nothing delivers this ranking any more: the lane copies the handle
     // the game declared. The [DF-13] unit term below is kept because it makes the LOG distinguish
     // a reprojectable field from a no-motion one; it must never become a source selector again.
+    // [DF-17 2026-11-25] AND IT IS NOW RELATIVE TO THE BOUND SCALE. A FRAC verdict used to be a
+    // flat -150 ("as good as no motion"), which is right only while the consumer is told scale 1 -
+    // the DLSS-contract shape. With a non-unit scale bound, UV * extent IS the pixel field, so it
+    // scores as usable. Without this, the sieve would have refused a correct field on the FSR lane.
     if (c.unit_class == 1u) s += 400;         // pixel-unit: the field a denoiser can reproject with
-    else if (c.unit_class == 2u) s -= 150;    // fraction-unit: as good as no motion
+    else if (c.unit_class == 2u) s += uv_scaled(in) ? 390 : -150;   // UV + extent-bound scale = pixels
     else if (c.unit_class == 3u) s -= 250;    // measured dead (>=95% zero)
     if (c.acq_age <= 1u) s += 200;            // written this/next frame
     else if (c.acq_age <= 4u) s += 60;

@@ -421,6 +421,9 @@ int  mvec_source_in_force();   // R311: MVecSource as stored (0 until the hold o
 // defeated by the tap's own copies (SF-R1). Thread-local: barrier-route copies
 // on the engine's recording threads and evaluate-route copies are never tagged.
 void tap_copy_scope(bool on);
+// [R486r 2026-11-23] The route of the NEXT stream_mvec_copy on this thread, consumed once:
+// 0 none, 2 evaluate. Bookkeeping only - no D3D12 call, no Map, no GetDesc, no wait.
+void mvec_route_scope(int route);
 // R312 (DepthTransport). depth_transport(): the key, 1..4 (absent = 1). r312_set_target: dllmain, once,
 // the geometry it pushed into the tap's .fx; the arm then holds for depth until the tap matches it.
 int depth_transport();
@@ -713,6 +716,12 @@ void ui_set_mvec_mode(int mode);
 //   2 every pass resets every frame - no temporal history anywhere. If the
 //     artifact largely goes at 2, it IS the model's own misaligned history.
 void ui_set_pass_reset(int mode);
+
+// [OURS 2026-11-24] NRScaleResolveDepth as a live switch: the composite's silhouette guard.
+// true = the neural residual is cut where depth says the surface changes; false = it never is.
+// Read once per frame on the bridge thread, so a flip lands on the next frame without a restart.
+bool ui_get_res_depth();
+void ui_set_res_depth(bool on);
 
 // which: 0 dx, 1 dy, 2 scaleX, 3 scaleY. Sign and units are NVIDIA's
 // convention, cannot be read back, and are live for exactly that reason.
@@ -1015,7 +1024,11 @@ struct depth_lane_t
     unsigned width, height, format, row_pitch;
     unsigned slot;
 };
-bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx);
+// [S1d 2026-11-25] `why` (optional) names WHICH door refused: 1 not armed, 2 lock busy, 3 lane torn
+// down, 4 lane empty, 5 slot already filled this frame, 6 the callback refused. It exists because the
+// lump "stream not live, lane busy or slot already filled" could not be attributed, and 10% of a run's
+// depth attempts land there. Log-only; passing nullptr changes nothing.
+bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx, int *why = nullptr);
 
 // Bridge thread, once per present. Consumes whatever the fence says has
 // arrived, checks each seal, and prints the summary once the producer has

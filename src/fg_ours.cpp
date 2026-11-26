@@ -654,12 +654,18 @@ void thread_main()
             if (err > 8.0) ++g_land_late;
         };
 
-        LONGLONG gen_t = 0, real_t = 0;
+        LONGLONG gen_t = 0, real_t = 0, pair_t = 0;
         if (abs_ok)
         {
             if (g_abs_next.QuadPart == 0) g_abs_next = now;
             if (now.QuadPart > g_abs_next.QuadPart + src_tick) { g_abs_next = now; ++g_resync; }
-            real_t = g_abs_next.QuadPart;
+            // [DF-21 2026-11-25] THE ANCHOR IS THE PAIR'S FIRST PRESENT, NOT THE REAL FRAME.
+            // Measured: the generated frame was asked to land src/2 before a real frame it is produced
+            // TOGETHER with (NR + FG finish at the same instant), so it could never be on time - late>8ms
+            // read 26-47% while landing mean was 2.9 ms. That is a phase debt, not a rate shortage.
+            // Now the pair starts at the anchor and its frames are spaced by our own output interval, so
+            // the gap across a pair boundary equals the gap inside it.
+            pair_t = g_abs_next.QuadPart;
             ++g_abs_n;
         }
 
@@ -684,12 +690,16 @@ void thread_main()
         // for the generated ones and false for the real one, which is what the reader's
         // eff_mult is computed from.
         const unsigned ng = job.gen ? ((job.gen_n != 0u) ? job.gen_n : 1u) : 0u;
+        // [DF-21] OUR OWN CADENCE, DERIVED FROM THE JOB (ng+1 presents per source frame). No constant, and
+        // nothing knows which generator asked: 2x/3x/4x, ours or the game's. ng*src/(ng+1) < src, so a
+        // pair never overruns the next anchor.
+        const double out_tick = (ng != 0u) ? ((double)src_tick / (double)(ng + 1u)) : 0.0;
         for (unsigned gi = 0u; gi < ng && ok; ++gi)
         {
             if (abs_ok)
             {
-                const double back = (double)src_tick * (double)(ng - gi) / (double)(ng + 1u);
-                gen_t = real_t - (LONGLONG)back;
+                gen_t = pair_t + (LONGLONG)(out_tick * (double)gi);   // [DF-21] even spacing from the anchor
+
                 wait_abs(gen_t);
             }
             LARGE_INTEGER t1{}; QueryPerformanceCounter(&t1);
@@ -706,6 +716,7 @@ void thread_main()
         }
         if (ok)
         {
+            real_t = pair_t + (LONGLONG)(out_tick * (double)ng);   // [DF-21] the real closes the pair
             if (abs_ok) wait_abs(real_t);
             LARGE_INTEGER t2{}; QueryPerformanceCounter(&t2);
             const double e2 = abs_ok ? ((double)(t2.QuadPart - real_t) * tick_ms)

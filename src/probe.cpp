@@ -191,6 +191,12 @@ std::atomic<unsigned long long> g_bar_ns;          // what barrier costs us
 typedef void (*mvec_hook_fn)(void *cmd_list_native, unsigned long long resource);
 mvec_hook_fn g_mvec_hook = nullptr;
 std::atomic<unsigned long long> g_mvec_src;        // the identified velocity buffer
+// [R71b 2026-11-23] THE LIVE CONTRACT. R103 re-asserts it every frame; the census dump writes
+// g_mvec_src once a second and used to overwrite it, so the barrier route could copy a hot
+// census handle between the dump and the next R103. Measured 19:15: [R71] source 0x14224d29c0
+// (36,642 barriers) while [R139b] contract/lane was 0x17c54789d0. This latch makes the contract
+// the one writer's source; the census pick is still computed and logged, but cannot be published.
+std::atomic<unsigned long long> g_mvec_ovr{0};
 std::atomic<unsigned long long> g_mvec_copies;     // handed over
 std::atomic<unsigned long long> g_r315_fires{0};   // R315: barrier-route fires on the PUBLISHED source (MVecBarrierSource=1)
 std::atomic<bool> g_r315_transition{true};         // R315b: gpu1's answer - fire at the transition (false = the tail carries)
@@ -693,6 +699,9 @@ unsigned long long g_mvec_pick_said = 0;       // R277d: the last pick logged
 std::atomic<unsigned> g_mvec_elig_n{0};         // R278: eligible candidates at the last pick
 std::atomic<bool> g_tap12_active{false};       // R278e: the D3D12 tap has run this session
 std::atomic<bool> g_mvec_defer{false};        // R280: mvec_extract asks the dump not to publish a source yet
+// [SIEVE-PUB 2026-11-26] the sieve's one sticky source (see probe.hpp). Honoured only while it is still in
+// the eligible list and while nothing is deferring the publish; cleared by the dump the moment it is gone.
+std::atomic<unsigned long long> g_sieve_pub{0};
 std::atomic<unsigned long long> g_mvec_forced{0};   // R307: the sweep's target - always the pick while it is eligible
 // R278f: the sorted eligible list as of the last pick, and the current pick's
 // neighbours: the next candidate of the SAME size (switchable live - same slot
@@ -1735,6 +1744,8 @@ void on_destroy_resource(reshade::api::device *device,
     { g_mv_target.store(0ull, std::memory_order_relaxed); ++hit; }
     if (g_mvec_src.load(std::memory_order_relaxed) == h)
     { g_mvec_src.store(0ull, std::memory_order_relaxed); ++hit; }
+    if (g_mvec_ovr.load(std::memory_order_relaxed) == h)
+        g_mvec_ovr.store(0ull, std::memory_order_relaxed);   // [R71b] the contract's resource is gone
     if (g_semC_res.load(std::memory_order_relaxed) == h)
     { g_semC_res.store(0ull, std::memory_order_relaxed); ++hit; }
     if (g_turn_res.load(std::memory_order_relaxed) == h)
@@ -2395,6 +2406,80 @@ void dump()
             // publishes nothing (bounded by that module), so the arm does not settle
             // on a smaller buffer first. Once the stream produces, the pick is its own.
             if (g_mvec_defer.load(std::memory_order_relaxed) && !g_pick_locked.load(std::memory_order_relaxed)) pick = 0;
+            // [R71b] THE LIVE CONTRACT OUTRANKS THE CENSUS. The census still ranked and logged
+            // its pick above; it may not publish over a contract R103 handed us this frame. The
+            // one-time line makes the latch visible (a gauge that never says it acted is not a
+            // gauge). Pick 0 with a live contract is a bug, not a reason to fall back.
+            {
+                const unsigned long long ovr = g_mvec_ovr.load(std::memory_order_relaxed);
+                if (ovr != 0ull)
+                {
+                    static unsigned long long said_ovr = 0ull;
+                    if (said_ovr != ovr)
+                    {
+                        said_ovr = ovr;
+                        char ol[340];
+                        snprintf(ol, sizeof ol,
+                                 "[MGPU][R71b] CENSUS OVERRIDE LATCH: TRANSPORT SOURCE = live contract 0x%llx; "
+                                 "the census pick 0x%llx and its churn are NOT published while the contract is live. "
+                                 "One writer, one identity. To read the census pick's CONTENT, set MVecProbeIndex=1..7 "
+                                 "and compare [R75] #N res= with this 0x%llx (#0 is the RTV top, not necessarily this pick).",
+                                 ovr, pick, pick);
+                        mgpu::diag::info(ol);
+                    }
+                    pick = ovr;
+                }
+            }
+            // ---- [SIEVE-PUB 2026-11-26] THE STICKY SOURCE ----
+            //
+            // Everything above chooses a source from a table that changes under it: the engine creates and
+            // retires resources all run long, so "largest eligible" is a different handle every dump whenever
+            // the table's top row changes. Measured 03:54: SEVEN different TRANSPORT SOURCE handles in 90 s,
+            // one per sieve tick. Upstream never had this because its only publisher was the census and its
+            // latch (mvec_pick_lock) froze the choice once the stream produced; the sieve's own defer-release
+            // is a second publisher and it has no such latch. This restores the latch's EFFECT without
+            // touching its code: while a sticky handle is live it stays the pick, and the moment it is not
+            // in the eligible list the sieve is told to name another one.
+            {
+                const unsigned long long sp = g_sieve_pub.load(std::memory_order_relaxed);
+                const bool deferring = g_mvec_defer.load(std::memory_order_relaxed);
+                if (sp != 0ull && !deferring && g_mvec_ovr.load(std::memory_order_relaxed) == 0ull)
+                {
+                    bool live = false;
+                    for (unsigned a = 0; a < en; ++a) if (el[a].h == sp) { live = true; break; }
+                    if (live)
+                    {
+                        if (pick != sp)
+                        {
+                            static unsigned long long said_sticky = 0ull;
+                            if (said_sticky != sp)
+                            {
+                                said_sticky = sp;
+                                char sl[420];
+                                snprintf(sl, sizeof sl,
+                                         "[MGPU][R71c] STICKY SOURCE: TRANSPORT SOURCE = 0x%llx, held while it stays "
+                                         "eligible. The census pick was 0x%llx and is NOT published over it - one source "
+                                         "per session segment, so the ring, the slot layout and everything sized from "
+                                         "them stop moving every tick.", sp, pick);
+                                mgpu::diag::info(sl);
+                            }
+                        }
+                        pick = sp;
+                    }
+                    else
+                    {
+                        // Gone (destroyed, resized or no longer eligible): release, so the sieve names the next
+                        // one on its next tick. Said once per release so the churn is visible rather than silent.
+                        g_sieve_pub.store(0ull, std::memory_order_relaxed);
+                        char rl[300];
+                        snprintf(rl, sizeof rl,
+                                 "[MGPU][R71c] STICKY SOURCE RELEASED: 0x%llx is no longer eligible - the sieve will "
+                                 "name the next source on its next tick (%s).", sp,
+                                 deferring ? "the publish defer is on again" : "the census table no longer lists it");
+                        mgpu::diag::info(rl);
+                    }
+                }
+            }
             g_mvec_src.store(pick, std::memory_order_relaxed);
         }
         int w = snprintf(line, sizeof line,
@@ -3123,7 +3208,18 @@ int sf_path_mode()
 // costs one relaxed store.
 void set_mvec_override(unsigned long long handle)
 {
-    if (handle != 0) g_mvec_src.store(handle, std::memory_order_relaxed);
+    if (handle != 0)
+    {
+        g_mvec_ovr.store(handle, std::memory_order_relaxed);   // [R71b] the live contract wins over the census
+        g_mvec_src.store(handle, std::memory_order_relaxed);
+    }
+}
+
+// [R71b] Called when the contract table no longer carries a vector (R103's else branch) or the
+// resource is withdrawn. The census may publish again from the next dump.
+void clear_mvec_override()
+{
+    g_mvec_ovr.store(0ull, std::memory_order_relaxed);
 }
 
 mode mode_from_ini()
@@ -3583,6 +3679,9 @@ void mvec_offer(unsigned long long handle, unsigned w, unsigned h, unsigned fmt)
     add_candidate(g_mvec, handle, w, h, fmt);
 }
 void mvec_defer(bool on) { g_mvec_defer.store(on, std::memory_order_relaxed); }
+// [SIEVE-PUB 2026-11-26] see probe.hpp. The dump honours it only while the handle is still eligible.
+void mvec_publish_sticky(unsigned long long handle) { g_sieve_pub.store(handle, std::memory_order_relaxed); }
+unsigned long long mvec_publish_sticky_get() { return g_sieve_pub.load(std::memory_order_relaxed); }
 void mvec_force(unsigned long long handle) { g_mvec_forced.store(handle, std::memory_order_relaxed); }   // R307
 // R280g: the same as on_destroy_resource for the mvec lane, called by mvec_extract
 // when it destroys its own target (a resize): the census must not keep the handle.
@@ -3594,6 +3693,7 @@ void mvec_withdraw(unsigned long long handle)
     for (unsigned i = 0; i < n; ++i)
         if (g_mvec.t[i].handle == handle) g_mvec.t[i].handle = 0;
     if (g_mvec_src.load(std::memory_order_relaxed) == handle) g_mvec_src.store(0ull, std::memory_order_relaxed);
+    if (g_mvec_ovr.load(std::memory_order_relaxed) == handle) g_mvec_ovr.store(0ull, std::memory_order_relaxed);   // [R71b]
 }
 
 // R78. dllmain installs the forwarder. A function pointer, so this file never
@@ -4041,6 +4141,102 @@ void read(readout &out)
         out.mvec_top[i].binds  = c.a.load(std::memory_order_relaxed);
         out.mvec_top[i].clears = c.b.load(std::memory_order_relaxed);
     }
+}
+
+// ---- [SIEVE-L1 2026-11-25] the census as data (see probe.hpp) ----
+unsigned mvec_census_snapshot(mvec_candidate_info *out, unsigned max)
+{
+    if (out == nullptr || max == 0u) return 0u;
+    const unsigned n = g_mvec.n.load(std::memory_order_relaxed);
+    unsigned k = 0;
+    for (unsigned i = 0; i < n && k < max; ++i)
+    {
+        const cand &c = g_mvec.t[i];
+        if (c.handle == 0ull) continue;
+        out[k].handle = c.handle;
+        out[k].w = c.width;
+        out[k].h = c.height;
+        out[k].fmt = c.format;
+        out[k].srv_created = c.a.load(std::memory_order_relaxed);
+        out[k].barrier_hits = c.e.load(std::memory_order_relaxed);
+        ++k;
+    }
+    return k;
+}
+
+int scene_extent(unsigned &w, unsigned &h, unsigned ref_w, unsigned ref_h)
+{
+    // [SIEVE-L1b] The reference aspect comes from the GAME's swapchain, which init_swapchain recorded long
+    // before any stream arm; the caller's own s.width/height are 0 until the stream arms, and the whole point
+    // of this filter is to run on the frames where it has not.
+    if ((ref_w == 0u || ref_h == 0u) && g_scene_w != 0u && g_scene_h != 0u) { ref_w = g_scene_w; ref_h = g_scene_h; }
+    const unsigned n = g_depth.n.load(std::memory_order_relaxed);
+    unsigned long long best_act = 0ull, best_area = 0ull;
+    unsigned aw = 0u, ah = 0u, bw = 0u, bh = 0u;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        const cand &c = g_depth.t[i];
+        if (c.handle == 0ull) continue;
+        if (c.width < 640u || c.height < 360u) continue;
+        if (c.width == c.height) continue;          // a shadow atlas is square; the scene depth is not
+        // Same aspect family as the swapchain. A depth buffer is the render extent, so its aspect is the
+        // swapchain's; this removes cascades and odd auxiliary targets without naming any resolution.
+        if (ref_w != 0u && ref_h != 0u && c.height != 0u)
+        {
+            const double ca = (double)c.width / (double)c.height;
+            const double ra = (double)ref_w / (double)ref_h;
+            const double d = (ca > ra) ? (ca - ra) : (ra - ca);
+            if (d > ra * 0.10) continue;
+        }
+        const unsigned long long act = c.a.load(std::memory_order_relaxed) + c.b.load(std::memory_order_relaxed);
+        if (act != 0ull && act > best_act) { best_act = act; bw = c.width; bh = c.height; }
+        // [SIEVE-L1b] WHEN THE BIND PATH IS BLIND. This title's OMSetRenderTargets never reaches the hook
+        // ([R71] "RTV BINDS SEEN IN TOTAL: 0"), so act stays 0 for every entry; the largest in-family depth
+        // is then the scene depth. Size alone is weaker evidence than "most bound", so it is used only when
+        // no entry showed any activity - and the caller logs which rule fired.
+        const unsigned long long area = (unsigned long long)c.width * (unsigned long long)c.height;
+        if (area > best_area) { best_area = area; aw = c.width; ah = c.height; }
+    }
+    if (bw == 0u) { bw = aw; bh = ah; }
+    if (bw != 0u) { w = bw; h = bh; return 1; }
+
+    // ---- rule 2: no usable depth entry; the census's own mode ----
+    //
+    // Measured 2026-11-25 23:42 (TSR): "depth census=0 entries" - the depth census is empty because the bind
+    // path is blind in this title, and s.depth_w/h only exist after an arm, so there is no render extent to
+    // read before the arm. The vector census, however, holds the scene's G-buffer-class textures and most of
+    // them live at the render extent: pick the extent shared by the MOST candidates, constrained to be
+    // smaller than the swapchain (an upscaler's render target is below it; the backbuffer is not a vector
+    // field). This is weaker evidence than the depth tap and the log line says which rule produced it.
+    const unsigned m = g_mvec.n.load(std::memory_order_relaxed);
+    if (m == 0u) return 0;
+    unsigned mw = 0u, mh = 0u; unsigned best_count = 0u; unsigned long long best_ma = 0ull;
+    for (unsigned i = 0; i < m; ++i)
+    {
+        const cand &c = g_mvec.t[i];
+        if (c.handle == 0ull) continue;
+        if (c.width < 640u || c.height < 360u) continue;
+        if (c.width == c.height) continue;
+        const unsigned long long area = (unsigned long long)c.width * (unsigned long long)c.height;
+        if (ref_w != 0u && ref_h != 0u)
+        {
+            const unsigned long long swap_area = (unsigned long long)ref_w * (unsigned long long)ref_h;
+            if (area >= swap_area) continue;        // the backbuffer itself is not the render target
+        }
+        unsigned count = 0u;
+        for (unsigned j = 0; j < m; ++j)
+            if (g_mvec.t[j].handle != 0ull && g_mvec.t[j].width == c.width && g_mvec.t[j].height == c.height) ++count;
+        if (count > best_count || (count == best_count && area > best_ma))
+        { best_count = count; best_ma = area; mw = c.width; mh = c.height; }
+    }
+    if (mw == 0u) return 0;
+    w = mw; h = mh;
+    return 2;
+}
+
+unsigned depth_census_count()
+{
+    return g_depth.n.load(std::memory_order_relaxed);
 }
 
 } // namespace probe

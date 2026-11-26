@@ -112,6 +112,10 @@ int calib_mode();
 // so a title where the calibrator never resolved keeps the ranked pick with
 // no special case anywhere.
 void set_mvec_override(unsigned long long handle);
+// [R71b 2026-11-23] Drop the live contract, so the census may publish again from the next dump.
+// R103 calls this when its table no longer carries KEY_MVEC; withdraw/destroy clear it with the
+// resource. Until then the census ranks and logs but cannot overwrite the contract.
+void clear_mvec_override();
 
 // R104. JitterComp (0 off, 1 on) and InvertJitter (1 flips the sign).
 // Returns 0, 1 or -1 already combined, so no caller repeats the logic.
@@ -233,6 +237,18 @@ void mvec_pick_lock(bool on);   // R278f-r: the stream is producing; the dump ke
 void mvec_offer(unsigned long long handle, unsigned w, unsigned h, unsigned fmt);
 void mvec_defer(bool on);
 void mvec_force(unsigned long long handle);   // R307: the sweep's target is the pick whenever it is eligible (0 = rule as before)
+// [SIEVE-PUB 2026-11-26] THE STICKY SOURCE. The sieve names the one handle the lane keeps publishing and
+// the census honours it for as long as it is still eligible; 0 releases it.
+//
+// Why it exists: measured 03:54 on the run that froze - TRANSPORT SOURCE took SEVEN different handles in
+// 90 s (0x16cfb63e10, 0x18a4a00b90, 0x16ed2e9a00, 0x169db740c0, 0x195be7d000, 0x169db80000 ...), a new one
+// on every sieve tick, because the sieve released the publish defer and the census then re-picked
+// "largest eligible" from a table that changes as the engine creates and retires resources. Upstream's
+// own rule is the opposite: once the stream is producing the census may not move the source on its own
+// (mvec_pick_lock / g_pick_locked). A lane whose source moves every 10 s is one nothing downstream can be
+// sized for, and that is a behaviour this tree introduced with the sieve, not one it inherited.
+void mvec_publish_sticky(unsigned long long handle);
+unsigned long long mvec_publish_sticky_get();
 void mvec_withdraw(unsigned long long handle);   // R280g: an add-on-created candidate is gone (ReShade raises no destroy_resource for it)
 
 // Installed by dllmain. Called at most ONCE PER FRAME, on the game's render
@@ -292,6 +308,37 @@ struct readout
 };
 
 void read(readout &out);
+
+// ---- [SIEVE-L1 2026-11-25] THE CENSUS AS DATA, FOR THE VECTOR SIEVE ----
+//
+// On a title with no vector contract (TSR/TAA) the sieve's L3 candidate pool has never had a source:
+// mvec_sel built its rows from DECLARED handles only, so with no declaration the funnel was never called
+// at all (g_n == 0, early return). The census has carried the candidates all along - [R71] prints their
+// count and sizes - but had no accessor. These two are that accessor and the one derived fact the sieve
+// needs to filter them: the scene's RENDER extent, taken from the depth census (the most-bound non-square
+// depth resource), never from a title constant. On this rig that is 2880x1620 while the swapchain is
+// 3840x2160; the velocity field lives at the render extent, so 1920x1080 and 3840x2160 fall out of L1
+// without anyone having to remember they are wrong.
+struct mvec_candidate_info
+{
+    unsigned long long handle;
+    unsigned w, h, fmt;
+    unsigned long long srv_created;    // SRVs created for it (lifetime)
+    unsigned long long barrier_hits;   // appearances in a barrier (per-frame activity)
+};
+unsigned mvec_census_snapshot(mvec_candidate_info *out, unsigned max);
+// The scene's RENDER extent. Two rules, in this order, and the caller logs which one fired:
+//   1 = depth census: same aspect family as the swapchain (ref, or the game's swapchain when ref is 0),
+//       non-square, >= 640x360; most-bound wins, largest wins when the bind path is blind in the title.
+//   2 = census mode: NO usable depth entry (this title: the depth census is empty because OMSetRenderTargets
+//       never reaches the hook), so the extent shared by the most vector-format candidates wins, constrained
+//       to be smaller than the swapchain. Weaker evidence than the depth tap and labelled as such.
+//   0 = neither rule found anything.
+// [SIEVE-L1 2026-11-25]
+int scene_extent(unsigned &w, unsigned &h, unsigned ref_w, unsigned ref_h);
+// How many depth resources the census holds. Printed beside a failed scene_extent() so "NO" can be told
+// apart from "the depth census is empty", which are different problems. [SIEVE-L1 2026-11-25]
+unsigned depth_census_count();
 
 } // namespace probe
 } // namespace mgpu
