@@ -99,6 +99,22 @@ int g_uv = 0;
 // (g_last_fid cleared), because the history across a pause is not a valid pair.
 std::atomic<bool> g_live{true};
 std::atomic<bool> g_hud{true};   // [PORT C] the readout is on unless FgHud=0
+
+// [LIVEMULT 2026-11-28] THE MULTIPLIER IS A LIVE VALUE ON THIS ROUTE TOO.
+//
+// Measured 2026-11-28 03:00 (addon 1FB93BA7, FgOurs=1): FgMulti was read once at arm and pushed
+// into mgpu::fgmode; nothing read it again. The panel's 2x/3x/4x rows wrote mgpu.ini and the
+// picture kept the arm's multiplier - the whole run carried ONE "multi-frame: 4x" line while the
+// operator had picked 2x and 3x (off/on worked, because that path is a real live flag).
+//
+// Every set carries MAX_GEN in-between slots from the arm (the arm's own line prints them), so
+// every multiplier up to MAX_GEN + 1 is reachable with NO allocation, NO release, NO re-arm and
+// NO chain change: only the count the next pair asks for changes. This route therefore gains
+// nothing from a grow/shrink pair, and the memory it holds is the same at 2x and at 4x. Only the
+// author's route (fg_gpu1, on-demand growth) has textures to allocate when the multiplier rises
+// and to free when it falls; that is a property of how each route arms, not of the panel.
+std::atomic<bool> g_mult_reset{false};   // a live change: record() starts a fresh pair
+bool g_flive = false;                    // FGLive=1: FgMulti re-read from mgpu.ini every 120 hand-offs
 // [PORT DISPLAY-LAYER 1/3, 2026-11-11] THE LANDING LEDGER.
 //
 // The reference tree's display layer exists to control WHEN a composed frame
@@ -229,6 +245,10 @@ bool read_keys(int &framegen, unsigned long long &app_id)
     const char *uv = mgpu::config::find(buf.data(), got, "FgMvUv");      g_uv = (uv != nullptr) ? atoi(uv) : 0;   // [PORT v2]
     const char *dp = mgpu::config::find(buf.data(), got, "DisplayPace"); g_abs = !(dp != nullptr && atoi(dp) == 0);   // [PORT 2/3]
     const char *hd = mgpu::config::find(buf.data(), got, "FgHud");        g_hud = !(hd != nullptr && atoi(hd) == 0);      // [PORT C]
+    // [LIVEMULT 2026-11-28] FgMulti while running, the meaning mgpu.ini documents for FGLive (it
+    // names FGMulti, the author's spelling of the same key on the other route). Off: the panel's
+    // live rows still work, a hand edit of the file waits for the next launch.
+    const char *fl = mgpu::config::find(buf.data(), got, "FGLive");       g_flive = (fl != nullptr && atoi(fl) == 1);
     const char *ai = mgpu::config::find(buf.data(), got, "NgxAppId");    if (ai != nullptr) app_id = (unsigned long long)(unsigned)atoi(ai);
     // [PORT FG-PANEL, 2026-11-11] the panel records the REQUESTED backend and
     // multiplier. Only DLSS 2x is built here, so say so instead of silently
@@ -245,6 +265,65 @@ bool read_keys(int &framegen, unsigned long long &app_id)
         mgpu::diag::warn("[MGPU][R341] FG backend from the panel is not built in this build: this module is the "
                          "DLSS-G path only (FgBackend=1). XeSS-FG is the display layer's provider arm, not this one.");
     return true;
+}
+
+// [LIVEMULT 2026-11-28] ONE PLACE WHERE A MULTIPLIER REQUEST IS APPLIED (panel row, FGLive re-read).
+//
+// mult is frames shown per source frame (2 / 3 / 4). Clamped twice: by this array (MAX_GEN slots
+// per set, so MAX_GEN + 1 is the highest multiplier that has a texture) and by the provider's
+// MultiFrameCountMax. Nothing is allocated, freed, re-created or re-armed - the slots exist.
+//
+// A change asks record() for ONE fresh pair: the history across a multiplier change is not a
+// valid pair, the same rule the off/on switch follows. An unchanged request is a no-op that
+// leaves no line and no reset, so a panel that draws every frame cannot spam the log.
+//
+// where names the caller in the log line ("the panel" / "FGLive").
+static bool apply_mult(unsigned mult, const char *where)
+{
+    if (mult < 2u) mult = 2u;
+    if (mult > 4u) mult = 4u;
+    if (mult > MAX_GEN + 1u) mult = MAX_GEN + 1u;
+    unsigned want = mult - 1u;   // generated frames per source frame
+    if (g_mfc_max != 0u && want > g_mfc_max) want = g_mfc_max;
+    if (want < 1u) want = 1u;
+    const unsigned was = (unsigned)mgpu::fgmode::get_multi();
+    if (want == was) return false;
+    mgpu::fgmode::set(mgpu::fgmode::DLSSG, (int)want);
+    g_mult_reset.store(true, std::memory_order_relaxed);
+    char l[380];
+    snprintf(l, sizeof l,
+             "[MGPU][R341] live multiplier from %s: %ux -> %ux (%u -> %u generated frame(s) per source frame, "
+             "provider ceiling %u, %u slot(s) per set already allocated at the arm). The next pair starts fresh; "
+             "no re-arm, no chain change, nothing allocated or freed.",
+             where, was + 1u, want + 1u, was, want, g_mfc_max, MAX_GEN);
+    mgpu::diag::info(l);
+    return true;
+}
+
+// [LIVEMULT 2026-11-28] FGLive=1: FgMulti again from mgpu.ini, on the bridge thread, every 120
+// hand-offs - the cadence the author's r372_read_live uses, and what mgpu.ini documents for the
+// key. The panel writes the key BEFORE it calls ui_set_mult(), so the two paths agree; this one
+// is what makes a hand edit of the file take effect without a restart. A malformed line is not a
+// request (nothing happens, nothing is said).
+static void read_live_mult()
+{
+    if (!g_flive) return;
+    wchar_t dir[MAX_PATH];
+    if (!module_dir(dir, MAX_PATH)) return;
+    wchar_t path[MAX_PATH];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || f == nullptr) return;
+    std::vector<char> buf(mgpu::config::MAX_BYTES + 2u, '\0');
+    const size_t got = fread(buf.data(), 1, mgpu::config::MAX_BYTES + 1u, f);
+    fclose(f);
+    if (got > mgpu::config::MAX_BYTES) return;
+    buf[got] = '\0';
+    const char *v = mgpu::config::find(buf.data(), got, "FgMulti");
+    if (v == nullptr) return;
+    const int m = atoi(v);
+    if (m < 2 || m > 4) return;
+    (void)apply_mult((unsigned)m, "FGLive");
 }
 
 // ---- modules ----
@@ -918,6 +997,9 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
     }
     else
     {
+        // [LIVEMULT 2026-11-28] one frame boundary after a multiplier change: a fresh pair, so the
+        // generator is never handed a MultiFrameCount that disagrees with the pair it holds.
+        if (g_mult_reset.exchange(false, std::memory_order_relaxed)) g_last_fid = 0ull;
         const unsigned long long fid = ++g_fid;
         const bool reset = (g_last_fid == 0ull) || (fid != g_last_fid + 1ull);
         g_last_fid = fid;
@@ -936,9 +1018,13 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         if (said_mfc != mfc)
         {
             said_mfc = mfc;
-            char l[260];
+            char l[300];
+            // [LIVEMULT 2026-11-28] this used to read "panel asks %d" while printing the value in
+            // GENERATED frames - a 2x request printed "panel asks 1". The number is now named for
+            // what it counts, and this line is the in-process proof that a live change reached the
+            // evaluate path: one line per change, printed from the frame that uses it.
             snprintf(l, sizeof l, "[MGPU][R341] multi-frame: %ux (%u generated frame(s) per source frame, "
-                     "provider ceiling %u, panel asks %d)", mfc + 1u, mfc, g_mfc_max, mgpu::fgmode::get_multi());
+                     "provider ceiling %u, request %u generated)", mfc + 1u, mfc, g_mfc_max, mfc);
             mgpu::diag::info(l);
         }
         st.gen_n = 0u;
@@ -1024,6 +1110,9 @@ bool handoff(float r, float g, float b)
     }
     g_cv.notify_one();
     const unsigned long long n = g_handoffs.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    // [LIVEMULT 2026-11-28] FGLive=1: the multiplier again from mgpu.ini, on this thread, at the
+    // author's r372 cadence (every 120). Nothing is read when the key is off.
+    if (g_flive && (n % 120ull) == 119ull) read_live_mult();
     // [PORT v2 gauge, 2026-11-23] 300, NOT 1200. The 0.5.1 cadence prints one line per
     // ~24 s of source frames, and a PBZ test run is 60-90 s, so a run carries one line and
     // it lands in the start-up window. 300 gives one every ~6 s. The cadence of a counter
@@ -1107,6 +1196,25 @@ void ui_set_enabled(bool on)
 }
 bool ui_enabled() { return g_live.load(std::memory_order_relaxed); }
 bool ui_up() { return g_up; }
+
+// [LIVEMULT 2026-11-28] the panel's 2x/3x/4x rows, live. apply_mult() says why this route needs
+// no growth and frees nothing: the slots were made at the arm.
+void ui_set_mult(unsigned n)
+{
+    if (!g_on.load(std::memory_order_relaxed))
+    {   // no feature in this session: saying "the next pair" would be a lie, and there is no pair
+        char l[280];
+        snprintf(l, sizeof l, "[MGPU][R341] live multiplier %ux requested, but no frame generation is armed in this session. "
+                 "mgpu.ini now holds the request for the NEXT launch; nothing changed in this run.", n);
+        mgpu::diag::info(l);
+        return;
+    }
+    (void)apply_mult(n, "the panel");
+}
+
+// What the next pair will ask for, in frames shown per source frame (2 / 3 / 4). This is the
+// live value the panel marks selected; the ini key is only the request recorded for the next arm.
+int ui_mult() { return (int)mgpu::fgmode::get_multi() + 1; }
 
 // [PORT C] the readout toggle, for the panel and the ini key.
 void ui_set_hud(bool on) { g_hud.store(on, std::memory_order_relaxed); mgpu::fghud::force_refresh(); }

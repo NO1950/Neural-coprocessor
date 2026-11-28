@@ -1660,11 +1660,23 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
                 for (int j = 0; j < 7; ++j) (void)mgpu::gpu1::ui_ini_write_word(k[j], v[j]);
             };
             ImGui::SeparatorText("Frame generation");
-            bool fg_dlss = (pm_fg_want == 4);
+            // [HOT 2026-11-28] when the module is armed this checkbox is the LIVE switch, not just the
+            // ini key: off keeps presenting the real frames at 1x (no re-arm, no chain change), on
+            // restarts the pair history. Not armed: it only writes FrameGen for the next launch.
+            bool fg_dlss = mgpu::fgx::on() ? mgpu::fgx::ui_enabled() : (pm_fg_want == 4);
             if (ImGui::Checkbox("DLSS Frame Generation 2x", &fg_dlss))
             {
-                if (fg_dlss) r411_fg_keys();
+                // [HOT 2026-11-28] do NOT call r411_fg_keys() here any more: it rewrote FGMulti/FGPace/
+                // FGMvUnit/FGSkipCarry on every enable, which silently reset a 3x/4x or a hand-picked
+                // pace back to 2x/1. Those are producer/consumer assumptions the user chose; the
+                // checkbox must only mean on/off.
                 if (mgpu::gpu1::ui_ini_write("FrameGen", fg_dlss ? 4 : 0)) pm_fg_want = fg_dlss ? 4 : 0;
+                if (mgpu::fgx::on()) mgpu::fgx::ui_set_enabled(fg_dlss);
+            }
+            if (mgpu::fgx::on())
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("live: toggling takes effect now (no restart)");
             }
             {
                 ImGui::Indent();
@@ -4703,11 +4715,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
             mgpu::diag::info("[MGPU][R141c] KEEP BIND + CENSUS LATCH: NR keep is `(fg_act || fgx::on())`; "
                              "[R71b] makes the live contract the only published TRANSPORT SOURCE ([R71] must equal "
                              "[R139b]); [R78] now reports bound-fresh/bound-keep/keep-age 1/2/3+.");
-            // [R141d 2026-11-23] The two gauges of this build, both read-only:
-            //  [R486r] now carries keep_f/keep_age next to the stream slot's route_f, so the stream age
-            //          and the keep age can be compared on one line;
+            // [R141d 2026-11-23] The gauge of this build, read-only:
             //  [R71b] names the census pick and says which MVecProbeIndex reads its content with [R75].
-            mgpu::diag::info("[MGPU][R141d] GAUGES: [R486r] keep_f/keep_age = stream vs keep age; [R71b] names the "
+            mgpu::diag::info("[MGPU][R141d] GAUGES: [R71b] names the "
                              "census pick - read its content with [R75] and MVecProbeIndex=1..7 (#0 is the RTV top).");
             // [R141e 2026-11-23] Log-only parity with the 0.5.1 [R486] so the carry question is measurable:
             // the 0.5.1 samples every 30th frame with fresh=1/0 and prints frozen/run/fresh; this tree
@@ -4715,8 +4725,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
             // copy's slot was the current slot while the reported slot was produced_a % RING (next).
             // Nothing in the delivery path changes.
             mgpu::diag::info("[MGPU][R141e] [R486] C2 PARITY: samples EVERY 30th frame (not only mvec_fresh), "
-                             "prints frozen=/run=/fresh= exactly like the 0.5.1 [R486], and reports the slot it "
-                             "actually copied (the old zslot was the NEXT ring slot). Log-only.");
+                             "prints frozen=/run=/fresh= exactly like the 0.5.1 [R486]. Log-only.");
+
             // [R141f 2026-11-23] The unpack route split, next to [R78] every 300 frames: the copy-queue
             // site (r331_mvec_in_slot on the r338 latched pair), whether that pair differs from (slot,f),
             // and the inline evaluate site (use_cq / r331_mvec_bound). Read-only counters.

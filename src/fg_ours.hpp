@@ -91,8 +91,16 @@ bool wanted();
 // [PORT FG-PANEL, 2026-11-11] the HOT SWITCH. Off skips generation only: the
 // real frame is still copied and presented by the same pacing thread, the
 // feature is kept, and on resumes with a fresh pair. Anything read at arm time
-// (FrameGen / FgBackend / FgMulti) still needs a restart.
+// (FrameGen / FgBackend) still needs a restart.
 void ui_set_enabled(bool on);
+
+// [LIVEMULT 2026-11-28] the multiplier (2 / 3 / 4), LIVE - the same rows the off/on switch
+// lives on. The arm makes MAX_GEN in-between slots per set whatever FgMulti said, so a change
+// only changes the count the next pair asks for: no allocation, no release, no re-arm, no chain
+// change. One fresh pair follows the change. ui_mult() is what is in use now (frames per source
+// frame), not the ini key. FGLive=1 re-reads the key while running (every 120 hand-offs).
+void ui_set_mult(unsigned n);
+int ui_mult();
 
 // [PORT C] the during-play readout (layered GDI window, outside the render path).
 void ui_set_hud(bool on);

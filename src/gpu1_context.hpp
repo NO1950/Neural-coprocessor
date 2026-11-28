@@ -421,9 +421,6 @@ int  mvec_source_in_force();   // R311: MVecSource as stored (0 until the hold o
 // defeated by the tap's own copies (SF-R1). Thread-local: barrier-route copies
 // on the engine's recording threads and evaluate-route copies are never tagged.
 void tap_copy_scope(bool on);
-// [R486r 2026-11-23] The route of the NEXT stream_mvec_copy on this thread, consumed once:
-// 0 none, 2 evaluate. Bookkeeping only - no D3D12 call, no Map, no GetDesc, no wait.
-void mvec_route_scope(int route);
 // R312 (DepthTransport). depth_transport(): the key, 1..4 (absent = 1). r312_set_target: dllmain, once,
 // the geometry it pushed into the tap's .fx; the arm then holds for depth until the tap matches it.
 int depth_transport();

@@ -59,11 +59,7 @@
 #include "../ext/ngx/nvsdk_ngx.h"
 #include "../ext/ngx/nvsdk_ngx_defs_dlssg.h"   // D2.0 NR step one: frame generation's public parameter names
 #include "depth_src.hpp"   // R376: the game's own depth at the DLSS evaluate. Off unless DepthSource=1
-
-// [R486r 2026-11-23] label the evaluate copy for gpu1's per-slot route bookkeeping. Defined in
-// gpu1_context.cpp; forward-declared so this file keeps its narrow include set (it does not
-// otherwise depend on the D3D12 context).
-namespace mgpu { namespace gpu1 { void mvec_route_scope(int route); } }
+#include <vector>
 
 namespace mgpu
 {
@@ -856,11 +852,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
                     b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
                     cl->ResourceBarrier(1, &b);
 
-                    // [R486r] label this copy as the evaluate route for the per-slot bookkeeping.
-                    // Consumed by stream_mvec_copy; cleared here in case the hook returns early.
-                    mgpu::gpu1::mvec_route_scope(2);
                     g_mvec_hook_fn((void *)cl, et.mvec);
-                    mgpu::gpu1::mvec_route_scope(0);
 
                     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
                     b.Transition.StateAfter  = SR;

@@ -237,18 +237,6 @@ void mvec_pick_lock(bool on);   // R278f-r: the stream is producing; the dump ke
 void mvec_offer(unsigned long long handle, unsigned w, unsigned h, unsigned fmt);
 void mvec_defer(bool on);
 void mvec_force(unsigned long long handle);   // R307: the sweep's target is the pick whenever it is eligible (0 = rule as before)
-// [SIEVE-PUB 2026-11-26] THE STICKY SOURCE. The sieve names the one handle the lane keeps publishing and
-// the census honours it for as long as it is still eligible; 0 releases it.
-//
-// Why it exists: measured 03:54 on the run that froze - TRANSPORT SOURCE took SEVEN different handles in
-// 90 s (0x16cfb63e10, 0x18a4a00b90, 0x16ed2e9a00, 0x169db740c0, 0x195be7d000, 0x169db80000 ...), a new one
-// on every sieve tick, because the sieve released the publish defer and the census then re-picked
-// "largest eligible" from a table that changes as the engine creates and retires resources. Upstream's
-// own rule is the opposite: once the stream is producing the census may not move the source on its own
-// (mvec_pick_lock / g_pick_locked). A lane whose source moves every 10 s is one nothing downstream can be
-// sized for, and that is a behaviour this tree introduced with the sieve, not one it inherited.
-void mvec_publish_sticky(unsigned long long handle);
-unsigned long long mvec_publish_sticky_get();
 void mvec_withdraw(unsigned long long handle);   // R280g: an add-on-created candidate is gone (ReShade raises no destroy_resource for it)
 
 // Installed by dllmain. Called at most ONCE PER FRAME, on the game's render

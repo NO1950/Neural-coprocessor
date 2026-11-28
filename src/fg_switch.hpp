@@ -61,6 +61,16 @@ inline void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mv, ID3D12Reso
 inline void game_present_mark()                                           { if (!ours()) fg::game_present_mark(); }
 inline int  ui_get(int what)                                              { return ours() ? 0 : fg::ui_get(what); }
 inline int  ui_set(int what, int value)                                   { return ours() ? value : fg::ui_set(what, value); }
+inline void ui_set_hud(bool on)                                           { if (ours()) fgours::ui_set_hud(on); else fg::ui_set_hud(on); }
+inline bool ui_hud()                                                      { return ours() ? fgours::ui_hud() : fg::ui_hud(); }
+inline void ui_set_enabled(bool on)                                       { if (ours()) fgours::ui_set_enabled(on); else fg::ui_set_enabled(on); }
+inline bool ui_enabled()                                                  { return ours() ? fgours::ui_enabled() : fg::ui_enabled(); }
+// [LIVEMULT 2026-11-28] the panel's 2x/3x/4x rows on BOTH routes. Before this, our route had no
+// live multiplier at all, so with FgOurs=1 the row wrote the ini and the picture kept the arm's
+// value (measured: the 03:00 run never left 4x). The two implementations differ only in how they
+// get the textures: ours has them from the arm, the author's grows them on demand.
+inline void ui_set_mult(unsigned n)                                       { if (ours()) fgours::ui_set_mult(n); else fg::ui_set_mult(n); }
+inline int  ui_mult()                                                     { return ours() ? fgours::ui_mult() : fg::ui_mult(); }
 inline int  ui_display_check(int *disp, int *would)                       { return ours() ? 0 : fg::ui_display_check(disp, would); }
 }   // namespace fgx
 }   // namespace mgpu

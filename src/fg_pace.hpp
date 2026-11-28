@@ -265,6 +265,93 @@ inline unsigned fill_fit(double cap_ms, double step_ms, unsigned n)
     return (fit <= 0.0) ? 0u : ((fit >= (double)n) ? n : (unsigned)fit);
 }
 
+// ---- [R416] P1: the pair's count is decided BEFORE it starts, from its own duration and the panel ----
+//
+// A pair holds n images: n-1 in-between frames at content 1/n .. (n-1)/n of its own interval, then the real frame at
+// n/n. The landed rule shows image j at t0 + (j-1)*T/n: consecutive images are T/n apart while the display scans one
+// frame per R. With frame generation the chain is a queue: a present the panel cannot scan waits (up to the chain's
+// buffers, PresentBuffers), and once they are full the pacing thread blocks - it then falls behind and the one-deep
+// ring DROPS THE WHOLE NEXT PAIR, which is a 100% jump in the content. Deciding the count here, before the pair
+// starts, turns that into ONE image missing (a 50% jump) in a place we chose, and it happens only while the chain
+// has no room for the frames - which is what `slots` measures: it grows by T/R for every pair (the scans the panel
+// performed while that pair was produced) and one present spends one.
+//
+// MEASURED at 165 Hz with a 40 fps source (T mean 25.0 ms sd 1.8-2.1, R 6.06, addon 6D617610): 4R is 24.24 ms, so
+// ~35% of pairs are individually shorter than the four frames they hold. They do NOT all need to shed a frame: the
+// chain itself carries two free buffers of slack (~2 slots), so a single short pair is absorbed and only a RUN of
+// them fills the queue. Shedding per pair on the T/n >= R test alone would drop one frame from a third of all pairs
+// (8.75% of frames); `slots` sheds only when the chain would otherwise block. The per-pair count is still tallied
+// (plan_literal) so the log says how many pairs the budget saved.
+struct plan
+{
+    unsigned n = 0u;                              // images the pair holds (in-between + the real)
+    unsigned m = 0u;                              // images it shows (m == n: nothing left out)
+    unsigned char sel[4] = { 1u, 2u, 3u, 4u };    // content positions shown, ascending, 1..n (n = the real frame)
+};
+
+// The largest count this budget can show. `slots` is fractional; its floor is a debt the next pairs' surplus pays.
+// One slot of a pair may be half-spent (0.5 = the count rounds up): the panel scans the frame and the first present
+// of the pair is never the one that has to wait.
+inline unsigned plan_count(unsigned n, double slots)
+{
+    if (n == 0u) return 0u;
+    const double take = slots + 0.5;
+    if (!(take > 1.0)) return 1u;                 // never fewer than the real frame
+    return (take >= (double)n) ? n : (unsigned)take;
+}
+
+// Which of the pair's n images are shown: content position k*n/m (rounded) for k = 1..m, so the real frame (n) is
+// always among them and, in a run of equal-count pairs, the gaps inside a pair and across its boundary are the same
+// size. MEASURED 2026-11-28 06:39: the first rule here kept the real and spread the others over 1..n-1, which for
+// m=2 of n=4 gave {1,4}: content 1/4 and 1, so the gaps alternated 75% and 25% of a pair (229 such pairs in the
+// 57 fps start-up, ~9 a second). {2,4} gives 50% every time. The operator's report ("往前串还是明显") is what
+// sent us looking: the count was right, the choice was not.
+inline void plan_pick(unsigned n, unsigned m, unsigned char *sel)
+{
+    if (n == 0u || m == 0u) return;
+    if (m >= n) { for (unsigned j = 0; j < n; ++j) sel[j] = (unsigned char)(j + 1u); return; }
+    for (unsigned k = 1u; k <= m; ++k)
+    {
+        unsigned j = (unsigned)((double)k * (double)n / (double)m + 0.5);
+        if (j < 1u) j = 1u;
+        if (j > n) j = n;
+        sel[k - 1u] = (unsigned char)j;
+    }
+    sel[m - 1u] = (unsigned char)n;                                                // the real frame, always
+    for (unsigned k = 1u; k < m; ++k) if (sel[k] <= sel[k - 1u]) sel[k] = (unsigned char)(sel[k - 1u] + 1u);
+}
+
+// The per-pair count the hand-over first proposed: greedy on the content grid, every kept gap at least R apart.
+// Counted only (see [R416]); the schedule uses plan_count, which knows about the chain's own slack.
+inline unsigned plan_literal(unsigned n, double T, double R)
+{
+    if (n == 0u || !(T > 0.0) || !(R > 0.0)) return n;
+    const double snap = T / (double)n;
+    unsigned m = 0u; double last = 0.0;
+    for (unsigned j = 1u; j <= n; ++j)
+    {
+        const double c = (double)(j - 1u) * snap;
+        if (m == 0u || c >= last + R) { ++m; last = c; }
+    }
+    return m;
+}
+
+// Show the plan's images at their own content times: image j of n sits at t0 + (j-1)*T/n. `wait` takes an absolute
+// time, `present(k)` shows the k-th kept image (its index is sel[k]); a false stops the pair.
+template <class Wait, class Present>
+bool pair_planned(double t0, double T, unsigned n, unsigned m, const unsigned char *sel, Wait wait, Present present)
+{
+    if (n == 0u || m == 0u) return true;
+    const double snap = T / (double)n;
+    for (unsigned k = 0u; k < m; ++k)
+    {
+        const unsigned j = (sel[k] != 0u) ? sel[k] : 1u;
+        if (snap > 0.0) wait(t0 + snap * (double)(j - 1u));
+        if (!present(k)) return false;
+    }
+    return true;
+}
+
 // ---- R395 (FGDisplayCheck=1): frame generation only while the display can show its frames ----
 // Marcelo 2026-11-15 04:14: when the display cannot show 2x, frame generation goes OFF (real frames only) - "I would
 // rather it read as broken than people see the stutter" (the 60 Hz case, L7a). The limiter (R390) was the other

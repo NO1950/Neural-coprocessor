@@ -56,7 +56,7 @@
 #include "gpu1_context.hpp"     // ui_ini_read / ui_ini_write / ui_nrs_* / ui_read
 #include "residual.hpp"         // R364: residual::carries for the live Residual / Native row
 #include "fg_map.hpp"           // R330: frame-generation mode/keep are live only through fgmap
-#include "fg_ours.hpp"          // [R141r] the frame-rate overlay's live switch (ui_hud / ui_set_hud)
+#include "fg_switch.hpp"        // [HUD 2026-11-28] the overlay switch must reach whichever FG module is armed
 #include "diag.hpp"
 
 namespace mgpu::psimple
@@ -777,10 +777,10 @@ namespace mgpu::psimple
         // same ini write every other row does, so FgHud survives a restart.
         void row_fg_hud()
         {
-            bool on = mgpu::fgours::ui_hud();
+            bool on = mgpu::fgx::ui_hud();
             if (ImGui::Checkbox("##fghud", &on))
             {
-                mgpu::fgours::ui_set_hud(on);
+                mgpu::fgx::ui_set_hud(on);
                 (void)mgpu::gpu1::ui_ini_write("FgHud", on ? 1 : 0);
             }
             ImGui::SameLine();
@@ -798,32 +798,61 @@ namespace mgpu::psimple
         // WHAT EACH ROW CAN DO IN THIS BUILD, said on the row, because a selector that
         // does not say what it selects is how a panel starts lying:
         //   fg.dlss  off / 2x / 3x / 4x  -> FrameGen=4 FgBackend=1 FgMulti=2/3/4.
-        //            REAL: fg_ours.cpp:236 reads FgMulti and sets fgmode's multiplier.
+        //            REAL and LIVE: the row switches the multiplier at the next pair on BOTH
+        //            routes (fgx::ui_set_mult), and the on/off radio is live too.
         //   fg.fsr   off / 2x            -> FrameGen=3 FgBackend=2 FgMulti=2. RECORDED,
         //            NOT BUILT: fg_ours.cpp:245 warns and keeps running DLSS-G.
         //   fg.xess  off / 2x / 3x / 4x  -> FrameGen=6 FgBackend=3 FgMulti=2/3/4. Same.
-        // All three need a restart: FrameGen / FgBackend / FgMulti are read at arm.
+        // FrameGen / FgBackend ARE still read at arm, because they select the ROUTE and the
+        // backend, not the rate: picking FSR or XeSS here changes the note, not the run.
         void fg_write(int fg, int be, int mul)
         {
             (void)mgpu::gpu1::ui_ini_write("FrameGen", fg);
             (void)mgpu::gpu1::ui_ini_write("FgBackend", be);
-            (void)mgpu::gpu1::ui_ini_write("FgMulti", mul);
+            // [STATE FIX 2026-11-28] the ini writer matches keys case-INsensitively and keeps one
+            // line. Writing both FgMulti and FGMulti therefore collapses to whichever was written
+            // last, and the panel's reader of the other one sees a stale 2. Write the key of the
+            // route that is actually armed, and read the same one back.
+            (void)mgpu::gpu1::ui_ini_write(mgpu::fgx::ours() ? "FgMulti" : "FGMulti", mul);
+            // [GROW 2026-11-28] multiplier is read live only with FGLive=1. Selecting a row is the
+            // operator asking for a live change; without this the new FGMulti waits for a restart.
+            (void)mgpu::gpu1::ui_ini_write("FGLive", 1);
         }
 
         void fg_off_radio(const char *id)
         {
             const int c_fg = mgpu::gpu1::ui_ini_read("FrameGen", 0);
             if (ImGui::RadioButton(L("ui.off", "off", id).c_str(), c_fg == 0))
+            {
                 fg_write(0, 0, 2);
+                // [HOT 2026-11-28] off is live, not just the ini key. The feature stays armed; the
+                // next pair onward presents real frames at 1x with no re-arm and no chain change.
+                mgpu::fgx::ui_set_enabled(false);
+            }
         }
 
         void fg_pick(int fg, int be, int mul, const char *label, const char *id)
         {
             const int c_fg  = mgpu::gpu1::ui_ini_read("FrameGen", 0);
             const int c_be  = mgpu::gpu1::ui_ini_read("FgBackend", (c_fg == 4) ? 1 : 0);
-            const int c_mul = mgpu::gpu1::ui_ini_read("FgMulti", 2);
+            // [LIVEMULT 2026-11-28] the marked row is the multiplier IN USE while the feature is
+            // armed, not the ini key: with a live switch the two can disagree for a moment (or
+            // for good, if a request was refused), and a panel that marks the file would then
+            // show 4x while the picture runs 2x.
+            const int c_mul = (fg == 4 && mgpu::fgx::ui_enabled())
+                                  ? mgpu::fgx::ui_mult()
+                                  : mgpu::gpu1::ui_ini_read(mgpu::fgx::ours() ? "FgMulti" : "FGMulti", 2);
             if (ImGui::RadioButton(L("ui.fgopt", label, id).c_str(), c_fg == fg && c_be == be && c_mul == mul))
+            {
                 fg_write(fg, be, mul);
+                if (fg == 4)
+                {
+                    // [HOT 2026-11-28] the DLSS row is a live arm/select, not an ini-only switch:
+                    // on, then the multiplier (record() grows the missing textures on demand).
+                    mgpu::fgx::ui_set_enabled(true);
+                    mgpu::fgx::ui_set_mult((unsigned)mul);
+                }
+            }
         }
 
         void fg_row_note(int fg, int be, const char *tag)
@@ -836,7 +865,8 @@ namespace mgpu::psimple
                 ImGui::TextDisabled("%s: %s", tag, T("ui.fg_notbuilt",
                     "RECORDED, NOT BUILT in this build - DLSS-G keeps running, see [R341]").c_str());
             else
-                ImGui::TextDisabled("%s: %s", tag, T("ui.fg_restart", "restart to apply").c_str());
+                ImGui::TextDisabled("%s: %s", tag, T("ui.fg_live",
+                    "live: off / 2x / 3x / 4x at the next pair, no restart").c_str());
         }
 
         void row_fg_dlss()
@@ -992,13 +1022,30 @@ namespace mgpu::psimple
         void row_pass2_res() { ps_res(1u); }
         void row_fg_gpu1()
         {
-            const bool on = (mgpu::gpu1::ui_ini_read("FrameGen", 0) == 4);
-            if (ImGui::RadioButton(L("ui.off", "off", "fg1_0").c_str(), !on) && on)
-                (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);
+            // [HOT 2026-11-28] LIVE on/off, the same switch fg_ours exposes through ui_set_enabled.
+            // Armed: toggling calls the module directly (real frames keep presenting at 1x, no re-arm,
+            // no chain change). Not armed: the tick only records FrameGen for the NEXT launch and the
+            // note says so - a live switch cannot create a feature that was never armed.
+            const bool armed = mgpu::fgx::on();
+            bool on = armed ? mgpu::fgx::ui_enabled()
+                            : (mgpu::gpu1::ui_ini_read("FrameGen", 0) == 4);
+            if (ImGui::Checkbox(L("ui.fg1_live", "on", "fg1_live").c_str(), &on))
+            {
+                if (on)
+                {
+                    (void)mgpu::gpu1::ui_ini_write("FrameGen", 4);
+                    mgpu::fgx::ui_set_enabled(true);
+                }
+                else
+                {
+                    mgpu::fgx::ui_set_enabled(false);
+                    (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);
+                }
+            }
             ImGui::SameLine();
-            if (ImGui::RadioButton(L("ui.on", "on", "fg1_1").c_str(), on) && !on)
-                (void)mgpu::gpu1::ui_ini_write("FrameGen", 4);
-            ImGui::SameLine();
+            ImGui::TextDisabled("%s", armed
+                ? T("ui.fg1_live_hint", "live; no restart, no re-arm").c_str()
+                : T("ui.fg1_arm_hint", "not armed - takes effect next launch").c_str());
         }
         void row_pass_best()
         {

@@ -699,9 +699,6 @@ unsigned long long g_mvec_pick_said = 0;       // R277d: the last pick logged
 std::atomic<unsigned> g_mvec_elig_n{0};         // R278: eligible candidates at the last pick
 std::atomic<bool> g_tap12_active{false};       // R278e: the D3D12 tap has run this session
 std::atomic<bool> g_mvec_defer{false};        // R280: mvec_extract asks the dump not to publish a source yet
-// [SIEVE-PUB 2026-11-26] the sieve's one sticky source (see probe.hpp). Honoured only while it is still in
-// the eligible list and while nothing is deferring the publish; cleared by the dump the moment it is gone.
-std::atomic<unsigned long long> g_sieve_pub{0};
 std::atomic<unsigned long long> g_mvec_forced{0};   // R307: the sweep's target - always the pick while it is eligible
 // R278f: the sorted eligible list as of the last pick, and the current pick's
 // neighbours: the next candidate of the SAME size (switchable live - same slot
@@ -2430,56 +2427,6 @@ void dump()
                     pick = ovr;
                 }
             }
-            // ---- [SIEVE-PUB 2026-11-26] THE STICKY SOURCE ----
-            //
-            // Everything above chooses a source from a table that changes under it: the engine creates and
-            // retires resources all run long, so "largest eligible" is a different handle every dump whenever
-            // the table's top row changes. Measured 03:54: SEVEN different TRANSPORT SOURCE handles in 90 s,
-            // one per sieve tick. Upstream never had this because its only publisher was the census and its
-            // latch (mvec_pick_lock) froze the choice once the stream produced; the sieve's own defer-release
-            // is a second publisher and it has no such latch. This restores the latch's EFFECT without
-            // touching its code: while a sticky handle is live it stays the pick, and the moment it is not
-            // in the eligible list the sieve is told to name another one.
-            {
-                const unsigned long long sp = g_sieve_pub.load(std::memory_order_relaxed);
-                const bool deferring = g_mvec_defer.load(std::memory_order_relaxed);
-                if (sp != 0ull && !deferring && g_mvec_ovr.load(std::memory_order_relaxed) == 0ull)
-                {
-                    bool live = false;
-                    for (unsigned a = 0; a < en; ++a) if (el[a].h == sp) { live = true; break; }
-                    if (live)
-                    {
-                        if (pick != sp)
-                        {
-                            static unsigned long long said_sticky = 0ull;
-                            if (said_sticky != sp)
-                            {
-                                said_sticky = sp;
-                                char sl[420];
-                                snprintf(sl, sizeof sl,
-                                         "[MGPU][R71c] STICKY SOURCE: TRANSPORT SOURCE = 0x%llx, held while it stays "
-                                         "eligible. The census pick was 0x%llx and is NOT published over it - one source "
-                                         "per session segment, so the ring, the slot layout and everything sized from "
-                                         "them stop moving every tick.", sp, pick);
-                                mgpu::diag::info(sl);
-                            }
-                        }
-                        pick = sp;
-                    }
-                    else
-                    {
-                        // Gone (destroyed, resized or no longer eligible): release, so the sieve names the next
-                        // one on its next tick. Said once per release so the churn is visible rather than silent.
-                        g_sieve_pub.store(0ull, std::memory_order_relaxed);
-                        char rl[300];
-                        snprintf(rl, sizeof rl,
-                                 "[MGPU][R71c] STICKY SOURCE RELEASED: 0x%llx is no longer eligible - the sieve will "
-                                 "name the next source on its next tick (%s).", sp,
-                                 deferring ? "the publish defer is on again" : "the census table no longer lists it");
-                        mgpu::diag::info(rl);
-                    }
-                }
-            }
             g_mvec_src.store(pick, std::memory_order_relaxed);
         }
         int w = snprintf(line, sizeof line,
@@ -3679,9 +3626,6 @@ void mvec_offer(unsigned long long handle, unsigned w, unsigned h, unsigned fmt)
     add_candidate(g_mvec, handle, w, h, fmt);
 }
 void mvec_defer(bool on) { g_mvec_defer.store(on, std::memory_order_relaxed); }
-// [SIEVE-PUB 2026-11-26] see probe.hpp. The dump honours it only while the handle is still eligible.
-void mvec_publish_sticky(unsigned long long handle) { g_sieve_pub.store(handle, std::memory_order_relaxed); }
-unsigned long long mvec_publish_sticky_get() { return g_sieve_pub.load(std::memory_order_relaxed); }
 void mvec_force(unsigned long long handle) { g_mvec_forced.store(handle, std::memory_order_relaxed); }   // R307
 // R280g: the same as on_destroy_resource for the mvec lane, called by mvec_extract
 // when it destroys its own target (a resize): the census must not keep the handle.

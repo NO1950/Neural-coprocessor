@@ -2,8 +2,10 @@
 // fg_gpu1.hpp. Design: Dave (davidm71), DGP1/DLSSG1.
 
 #include "fg_gpu1.hpp"
+#include "fg_hud.hpp"   // [HUD 2026-11-28] the same layered GDI readout fg_ours has
 
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -30,7 +32,42 @@ namespace mgpu::fg
 {
 namespace
 {
-const unsigned SETS = 3u;
+// [R413 2026-11-28] FOUR SETS (was 3), a ONE-DEEP job ring (the author's newest-wins), and the ledger.
+//
+// MEASURED, 2026-11-28 04:14 (addon 5E0EDE81, PresentTear=0, 4x at a 42.7 fps source): dropped
+// (thread busy) 3.9-7.4% of pairs at 4x, 1.8% at 3x, 0.4% at 2x - and the picture "jumped forward"
+// about once a second while the display cadence stayed on a clean 97.5%-one-refresh grid. A dropped
+// PAIR is 24.5 ms of content that never reaches the eye: the cadence looks right, the motion skips.
+//
+// THE RING WAS THREE DEEP FOR ONE ROUND AND IS ONE AGAIN. Three deep cut the skips (3.9-7.4% -> 1.3-2%)
+// but the queue then stayed FULL at 4x ("job ring peak 3 of 3"), i.e. every frame was presented two pairs
+// late: latency = depth x pair interval, and no drop rule changes that. At 165 Hz with a 158/s demand
+// there is no headroom to drain it. So the depth is back to 1 (byte-for-byte the author's newest-wins),
+// and the ring stays only as the one place that owns the set hand-back, so raising it again is a constant.
+const unsigned SETS = 4u;
+// [R417 2026-11-28 07:0x] TWO JOBS WAIT, NOT ONE - and that is the whole point of "drop one frame, never the queue".
+//
+// MEASURED with JOBQ=1 (S55/S56, 4x, in-game lock 37-40 fps): "dropped (thread busy)" 0.4-1.3% of pairs. A dropped
+// pair is FOUR images thrown away at once, i.e. ~25 ms of content that never reaches the eye - the operator's
+// "缁愪胶鍔у鈧崜宥勮娑撯偓娑? and the thing he asked to remove: "鐏忚京鐣绘稉顫啊娑旂喎褰ф稉顫鐢嶇礄娑撳秷顩︽稉顫閺佹挳妲﹂敍?. The ring is one deep, so a
+// pair that arrives while the pacer is still presenting the one before it REPLACES it, and the replaced pair is
+// gone for good. Nothing else in the chain loses four frames at once.
+//
+// Two deep, and the replacement now only happens when the pacer is TWO pairs behind: a single late pair waits and is
+// then shown (late by up to one pair interval, which the operator accepted: "瀵ゆ儼绻滅亸鍗炴躬娑撯偓鐎佃绨敮褏娈戦弮鍫曟？娑?), and the
+// pacer catches up on the following pairs because a pair lasts 3T/4 while the next one arrives every T. A pair whose
+// images are already past are still shown - the late-skip is anchored to the pair's OWN first present ([R414]), so a
+// late-started pair is not "late" to itself and loses nothing.
+//
+// The cost is bounded and visible: [R413] prints "job ring peak N of 2". A peak that stays at 2 while [R416]'s start
+// delay climbs past one pair interval means the pacer is slower than the source for good (over budget), and the
+// depth is only converting drops into latency - that is the case S50 saw at 4x on a 42.7 fps source (ring always
+// full, +36 ms). At 37-40 fps the pacer has room and the depth is for hitches only.
+constexpr unsigned JOBQ = 2u;           // [R417] jobs waiting for the pacing thread (1 = newest-wins, 2 = one pair waits)
+// [R460 2026-11-28 22:1x] THE THIRD JOB BOUGHT NOTHING - MEASURED. With JOBQ=3 + SETS=6 (S77) the ring stayed full at
+// "peak 3 of 3", "dropped (thread busy)" was 98 / 2400 pairs (the same 1.75% as with 2 deep) and the pair's first
+// present moved from +32 to +52 ms against its hand-over. A queue that is full at depth 3 is full at depth 2; the
+// depth only converts drops into latency, exactly as the note above says. Back to 2 / 4 sets.
 const unsigned AH_NONE = 0xFFFFFFFFu;   // R399: set_t::ah_n - no in-between frame follows this neural frame
 
 // ---- NGX entry points (the add-on's ABI) ----
@@ -46,7 +83,7 @@ struct set_t
 {
     ID3D12Resource *real = nullptr;   // copy of nr_final, rests NON_PIXEL_SHADER_RESOURCE
     ID3D12Resource *gen = nullptr;    // the in-between frame, rests UNORDERED_ACCESS
-    ID3D12Resource *genx[2] = {};     // R373: in-between frames 2..3 (FGMulti 3 / 4); null unless armed for them
+    ID3D12Resource *genx[2] = {};      // R373: in-between frames 2..3 (FGMulti 3 / 4); null unless armed for them
     unsigned gen_n = 0u;              // R373: in-between frames this set holds (0 = none)
     float el = 1.0f;                  // R372: game frames since the previous evaluated frame (R87's count, from record)
     bool fill = false;                // R391: this pair was recorded under FGFill
@@ -71,6 +108,12 @@ struct set_t
 };
 
 std::atomic<bool> g_on{false};
+// [HUD 2026-11-28] during-play readout (fg_hud.hpp), same switch as fg_ours: FgHud=0 turns it off.
+std::atomic<bool> g_hud{true};
+// [HOT 2026-11-28] live generation switch, the author's module's counterpart of fg_ours::ui_set_enabled.
+// Off: record() still copies the real frame (so the pacing thread presents it) but calls no Evaluate
+// and drops the pair history; on again starts from a reset. The feature stays created either way.
+std::atomic<bool> g_hot{true};
 bool g_armed = false;
 arm_info g_i{};
 float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
@@ -184,9 +227,17 @@ double g_half_sum = 0.0; unsigned g_half_n = 0u;
 struct job_t { set_t *set = nullptr; bool gen = false; float r = 0, g = 0, b = 0; LARGE_INTEGER t0{}; double half_ms = 8.0;
                // R372 / R373: read only when alt is true (alt false = the 0.5.1 schedule below, untouched)
                bool alt = false; int pace = 1; unsigned gen_n = 0u; double ema_ms = 0.0, c_real = 0.0, span = 0.0;
+    double pace_step = 0.0;   // [R413] the spacing this pair's frames were placed at (0 = the rule above does not use one)
                // R390 / R391: read only when lim is true. show = in-between frames to present, sel[k] = which of the
                // pair's `have` frames is the k-th one, step_ms = spacing of the frames shown, refresh_ms = display period.
                bool lim = false; unsigned show = 0u, have = 0u; unsigned char sel[3] = { 0, 0, 0 }; double step_ms = 0.0, refresh_ms = 0.0;
+               // [R416] P1: set in handoff(), the pair's images are shown at their own content times by
+               // pair_planned(). p1_T is this pair's own duration, p1_sel[k] is content position 1..p1_n of
+               // the k-th shown image (p1_n = the real frame), p1_lit is the per-pair rule's count (compare only).
+               bool p1 = false; double p1_T = 0.0; unsigned p1_n = 0u, p1_m = 0u, p1_lit = 0u;
+               unsigned char p1_sel[4] = { 1, 2, 3, 4 };
+               double p1_delay = 0.0;   // [R418] the pair is scheduled at t0 + this: the time its first in-between frame needs
+               double p1_step = 0.0;    // [R421] the spacing its images are placed at (the pair's T/n, but never under one scan)
                bool fill = false;      // R391: the pair was recorded under FGFill
                // R396 (FrameGen=5): fwd_n != 0 = this job pushes set->real forward fwd_n times; nothing above is read
                unsigned fwd_n = 0u; mgpu::fgfwd::pair fwd{};
@@ -195,11 +246,68 @@ struct job_t { set_t *set = nullptr; bool gen = false; float r = 0, g = 0, b = 0
 std::mutex g_mx;
 std::condition_variable g_cv;
 std::thread *g_thread = nullptr;
-bool g_has_job = false, g_stop = false;
-job_t g_job;
+// [R413] the job ring replaces the single g_job/g_has_job slot: oldest first, drop the oldest only when
+// full, and the set of a dropped job is handed back so record() does not skip it forever.
+bool g_stop = false;
+job_t g_q[JOBQ];
+unsigned g_qn = 0u, g_qpeak = 0u;
 std::atomic<bool> g_thread_failed{false};
 LARGE_INTEGER g_last_handoff{};
 double g_ema_ms = 0.0;
+// [R413] THE LANDING LEDGER (the author's route). fg_ours kept one ([R342]); without it the only
+// question a run can answer is "how fast", never "did the frames land where the schedule said".
+// Every paced present records actual - (t0 + j*step): the schedule's own error, in ms.
+unsigned long long g_land_n = 0ull, g_land_over2 = 0ull, g_land_over4 = 0ull;
+double g_land_sum = 0.0, g_land_worst = 0.0;
+// [R414] frames skipped because their slot had already gone by (the last line of defence: better one
+// missing sample than the whole pair). Counted, so a run says whether 4x quietly became 3x.
+unsigned long long g_pace_skipped = 0ull;
+// [R416 2026-11-28] P1: the pair's count decided in handoff() from this pair's own duration T and the
+// display's period R (fg_pace.hpp plan_*). g_p1_slots is the chain's headroom in display slots: it grows
+// by T/R per pair and one presented image spends one. P1_CAP is how many frames the chain takes without
+// making the pacing thread wait: PresentBuffers=3, one buffer is being scanned => two free.
+const double P1_CAP = 2.0;
+// [R418 2026-11-28 07:2x] THE PIPELINE DELAY. This is the term the "just show the four images inside the interval"
+// plan leaves out: the in-between frames do not exist when the pair is handed over - they are being made on the
+// neural card. MEASURED (S55, JOBQ=1, 4x: `[R416]` "first present against its hand-over") the first image costs
+// ~7 ms; asking for it at t0 makes the presenter wait INSIDE the pair's window, so the pair's busy span becomes
+// 7 + 3T/4 > T, the pacer falls behind by a little every pair, and the ring pays with whole pairs (0.4-1.3%).
+// Scheduling the pair at t0 + 8 moves that wait OUTSIDE the window: the pair then occupies 3T/4 = 75% of the
+// interval, the pacer is idle 25%, nothing accumulates - cost: 8 ms of latency, a third of one source interval.
+double g_p1_delay_ms = 8.0;                    // bridge thread
+std::atomic<unsigned long long> g_p1_resid_us{0ull};   // pacing thread writes, bridge thread reads: first present - (t0 + delay)
+double g_p1_slots = 0.0;                       // bridge thread
+unsigned long long g_p1_pairs = 0ull, g_p1_full = 0ull, g_p1_cut = 0ull, g_p1_floor = 0ull;   // bridge thread
+unsigned long long g_p1_by_m[5] = { 0, 0, 0, 0, 0 };   // bridge thread: pairs by the count they showed
+unsigned long long g_p1_lit_cut = 0ull;        // bridge thread: pairs the per-pair rule (plan_literal) would have cut
+unsigned long long g_p1_skipped = 0ull;        // pacing thread: images whose own time had gone by
+unsigned long long g_p1_skip_at[4] = { 0, 0, 0, 0 };   // pacing thread: by their place in the pair
+// [R457 2026-11-28] WHY AN IMAGE WAS LEFT OUT, split by cause - the S59 counter mixed two different rules and the
+// question "how much of late-skipped is the room guard, how much is really too late" could not be answered.
+unsigned long long g_p1_skip_room = 0ull;      // pacing thread: the room guard (S59's deadline rule) fired
+unsigned long long g_p1_skip_late = 0ull;      // pacing thread: the half-a-scan tolerance fired
+unsigned long long g_p1_skip_gap = 0ull;       // pacing thread: FGPace2 - the minimum-scan gap pushed it past the tolerance
+unsigned long long g_gap_clamped = 0ull;       // pacing thread: FGPace2 - presents whose time the minimum gap moved later
+double g_gap_shift_sum = 0.0, g_gap_shift_max = 0.0;   // pacing thread: how far the minimum gap moved them, ms
+double g_pace2_last_ms = 0.0;                  // pacing thread: the last present on the FGPace2 path, ANY pair (0 = none yet)
+// [R464 2026-11-28 23:2x] A/B/C for the scan-clock path, each with its own counter so the log can tell them apart.
+unsigned long long g_hold_grid = 0ull;         // B: the min-scan floor pushed this present (the previous present was too close)
+unsigned long long g_hold_wait = 0ull;         // B: the image was not ready when its slot came, so the slot moved to "now"
+unsigned long long g_flushed = 0ull;           // A: jobs thrown away AT THE MENU -> GAMEPLAY TRANSITION, once per arm
+std::atomic<int> g_pace2{0};                   // [R457] FGPace2=1: the minimum-gap pacer; absent/0 = S59's schedule
+constexpr double kGridLeadSlots = 1.0;         // [R459/R460] FGPace3: one slot of pre-delay (6.25 ms), not two
+double g_grid_ms = 0.0;                        // pacing thread: the slot clock (0 = arm it at the next pair's start)
+bool g_grid_valid = false;                     // pacing thread: the clock has a phase for THIS run of clock-owned pairs
+unsigned long long g_grid_slips = 0ull;        // pacing thread: how often the producer was later than the clock
+double g_grid_slip_sum = 0.0, g_grid_slip_max = 0.0;   // pacing thread: how far the clock had to slip, ms
+std::atomic<int> g_pace3{0};                   // [R459] FGPace3=1: the slot clock; absent/0 = S59's schedule
+unsigned long long g_p1_land = 0ull, g_p1_land_over2 = 0ull, g_p1_land_over4 = 0ull;   // pacing thread
+double g_p1_land_sum = 0.0, g_p1_land_worst = 0.0;      // pacing thread
+double g_p1_start_sum = 0.0, g_p1_start_worst = 0.0;    // pacing thread: how late the pair's first present was against its hand-over
+unsigned long long g_p1_start_n = 0ull;
+double g_p1_T[1200];                           // bridge thread: this window's pair durations (min/p50/p90/max)
+unsigned g_p1_Tn = 0u;
+unsigned g_p1_floor_said = 0u;
 ID3D12Fence *g_pfence = nullptr;        // the present fence, AddRef'd
 HANDLE g_timer = nullptr;
 
@@ -248,6 +356,7 @@ bool read_keys(int &framegen, unsigned long long &app_id)
     g_far  = fkey("FGFar", 10000.0f, 1.0f, 1.0e7f);
     const char *inv = mgpu::config::find(buf.data(), got, "FGInvertMV"); g_invert = inv != nullptr && atoi(inv) == 1;
     const char *pc = mgpu::config::find(buf.data(), got, "FGPace");      g_pace = !(pc != nullptr && atoi(pc) == 0);
+    const char *hd = mgpu::config::find(buf.data(), got, "FgHud");       g_hud.store(!(hd != nullptr && atoi(hd) == 0), std::memory_order_relaxed);
     {   // R371 / R372 / R373: absent = the 0.5.1 values (FGPace 1, FGMulti 2, no live re-read, no instruments)
         int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
         g_pace_mode.store(pm, std::memory_order_relaxed);
@@ -256,6 +365,14 @@ bool read_keys(int &framegen, unsigned long long &app_id)
         g_mult_req = (unsigned)mu;
         const char *lv = mgpu::config::find(buf.data(), got, "FGLive");  g_live = lv != nullptr && atoi(lv) == 1;
         const char *in = mgpu::config::find(buf.data(), got, "FGInstr"); g_instr = in != nullptr && atoi(in) == 1;
+        {   // [R457] FGPace2=1: the minimum-gap pacer. Absent or 0 = S59's schedule, byte for byte.
+            const char *p2 = mgpu::config::find(buf.data(), got, "FGPace2");
+            g_pace2.store((p2 != nullptr && atoi(p2) == 1) ? 1 : 0, std::memory_order_relaxed);
+        }
+        {   // [R459] FGPace3=1: the slot clock. Absent or 0 = S59's schedule.
+            const char *p3 = mgpu::config::find(buf.data(), got, "FGPace3");
+            g_pace3.store((p3 != nullptr && atoi(p3) == 1) ? 1 : 0, std::memory_order_relaxed);
+        }
         const char *mu1 = mgpu::config::find(buf.data(), got, "FGMvUnit");   // R378
         g_mv_unit.store((mu1 != nullptr && atoi(mu1) == 1) ? 1 : 0, std::memory_order_relaxed);
         const char *sc = mgpu::config::find(buf.data(), got, "FGSkipCarry");   // R384
@@ -674,19 +791,284 @@ void wait_until(const LARGE_INTEGER &t0, double ms)
     Sleep((DWORD)wait_ms);
 }
 
+// [R416 2026-11-28] P1, pacing thread: this pair's images at their own content times (fg_pace.hpp pair_planned).
+// Image j of p1_n sits at t0 + (j-1)*T/n - the landed rule's own mapping - and only the images plan_pick() kept
+// exist here: the rest were left out in handoff(), before the pair started, and are counted there.
+//
+// THE LATE-SKIP KEEPS [R414]'s ANCHOR: this pair's own first present, not the hand-over. The pacer starts a pair
+// whenever the previous one ends, so it always runs a constant offset behind the hand-over; anchoring on the
+// hand-over would call every image of a late-started pair late and throw the whole pair away. Against the pair's
+// own start only a stall INSIDE the pair costs an image, and it costs one, never the pair.
+void job_flush(const char *why);   // [R464 A] defined next to job_push, declared here for the clock path
+
+bool r416_planned_job(const job_t &job, UINT64 &fv)
+{
+    LARGE_INTEGER fq{};
+    QueryPerformanceFrequency(&fq);
+    const double k = (fq.QuadPart != 0) ? 1000.0 / (double)fq.QuadPart : 0.0;
+    if (k <= 0.0) return true;
+    const double t0 = (double)job.t0.QuadPart * k;
+    const double snap = (job.p1_step > 0.0) ? job.p1_step : ((job.p1_n != 0u) ? job.p1_T / (double)job.p1_n : 0.0);   // [R421] never under one scan
+    // HALF A SCAN of lateness, and it is BACK to half after S56 measured a full scan as a regression: allowing a
+    // scan of lateness let the pair end a scan later, and the ring threw away whole pairs for it - "dropped (thread
+    // busy)" went 0.86% (S55) -> 2.2% (S56). Trading 50% jumps for 100% jumps is the wrong direction; [R417] makes
+    // the whole-pair drop impossible instead, and this stays at half a scan.
+    // [R422 2026-11-28 18:4x] HOLD INSTEAD OF SKIP. The composition path (DcompOverlay=1) looked "no leap" only
+    // because every Present waits for DWM's tick: an image that misses its slot is shown LATE (the previous picture
+    // stays one more tick) instead of being thrown away. That is what this tolerance does on the independent-flip /
+    // VRR path: an image is left out only when it is more than a whole scan late, so a 3-6 ms miss is a HOLD (the
+    // pair slides by one slot) and the content never jumps. Measurements behind it: with half a scan (S53) the skip
+    // fired on 1.66% of images, 73 of 89 of them the pair's REAL frame - each one a 50% content jump at a regular
+    // cadence, which is exactly the leap the operator reports. The 8 ms window delay and the two-deep ring (below)
+    // are what pay for the slide.
+    const double tol = (job.refresh_ms > 1.0) ? job.refresh_ms * 0.5 : 3.0;   // S59: half a scan
+    // [R418 / R419 / R420] WHAT SURVIVED FROM THREE ATTEMPTS AT THE SAME IDEA:
+    //   R418  the pair's window opens 8 ms after its hand-over (its first in-between frame needs that long), and the
+    //         queue is two deep - measured: whole-pair drops 0.88% -> 0.07%, and the wait left after the delay 0.03-
+    //         0.47 ms. Kept.
+    //   R419  a "does every image still to come fit" guard: too tight, cut 0.67 images per pair, 160 -> 118 frames/s
+    //         (S58: "閻偅鐎存潻鍥劀, 130/140, 娑撯偓閸椻€茬閸?). Relaxed to 1 ms of slack.
+    //   R420  even relaxed it still cut 3.9 images a second (S59), more than S53's 2.7 - the operator still saw the leap.
+    //         Removed. Only the reactive rule below drops an image now.
+    const double start = t0 + ((job.p1_delay > 0.0) ? job.p1_delay : 0.0);        // [R418] the pair's window opens after its first image exists
+    // S59's guard, restored: an image is also left out when showing it would push the images still to come past the
+    // pair's own window, with 1 ms of slack (S58 used a full scan of slack per image and cut 0.67 images per pair).
+    const double min_gap = (job.refresh_ms > 1.0) ? job.refresh_ms * 0.98 : 5.9;
+    const double deadline = start + job.p1_T - 1.0;
+    double anchor = 0.0;                                                     // this pair's first present, once it is out
+    auto now = [&]() -> double { LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return (double)q.QuadPart * k; };
+    auto wait_at = [&](double t_ms) { LARGE_INTEGER z{}; z.QuadPart = 0; wait_until(z, t_ms); };
+    auto show = [&](unsigned kk) -> bool
+    {
+        const unsigned j = job.p1_sel[kk < 3u ? kk : 3u];
+        const double want = snap * (double)((j != 0u) ? j - 1u : 0u);   // this image's place in the pair
+        const double t_now = now();
+        if (kk == 0u) anchor = t_now;                                   // [R414] the pair's own start
+        const double since = (anchor > 0.0) ? (t_now - anchor) : want;
+        const double late = since - want;                               // how far into the pair we are against where it sits
+        const bool real = (j >= job.p1_n);
+        const unsigned gi = real ? 0u : (j - 1u);
+        ID3D12Resource *res = real ? job.set->real : (gi == 0u ? job.set->gen : (gi - 1u < 2u ? job.set->genx[gi - 1u] : nullptr));
+        if (res == nullptr) return true;   // not armed for this index: nothing to show, never a failure
+        mgpu::gpu1::present_override(res, real ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const bool ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+        mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
+        if (ok) (real ? g_pres_real : g_pres_gen).fetch_add(1ull, std::memory_order_relaxed);
+        if (ok)
+        {   // [R413] the landed ledger, same definition it had for the step rules (measured after the present, so it
+            // carries the chain's own wait): the two builds stay comparable. [R416] adds the before-present figure.
+            const double after = (anchor > 0.0) ? (now() - anchor - want) : late;
+            ++g_land_n; g_land_sum += after; if (after > g_land_worst) g_land_worst = after;
+            if (after > 2.0) ++g_land_over2;
+            if (after > 4.0) ++g_land_over4;
+            ++g_p1_land; g_p1_land_sum += late; if (late > g_p1_land_worst) g_p1_land_worst = late;
+            if (late > 2.0) ++g_p1_land_over2;
+            if (late > 4.0) ++g_p1_land_over4;
+            if (kk == 0u)
+            {
+                g_p1_start_sum += (t_now - t0); if (t_now - t0 > g_p1_start_worst) g_p1_start_worst = t_now - t0; ++g_p1_start_n;
+                // [R418] what was left of the wait AFTER the delay was applied: positive means the delay is still short
+                g_p1_resid_us.store((unsigned long long)((t_now - start > 0.0) ? (t_now - start) * 1000.0 : 0.0), std::memory_order_relaxed);
+            }
+        }
+        const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
+        return ok;
+    };
+    auto present = [&](unsigned kk) -> bool
+    {
+        const unsigned j = job.p1_sel[kk < 3u ? kk : 3u];
+        const double want = snap * (double)((j != 0u) ? j - 1u : 0u);   // this image's place in the pair
+        const double t_now = now();
+        if (kk == 0u) anchor = t_now;                                   // [R414] the pair's own start
+        const double since = (anchor > 0.0) ? (t_now - anchor) : want;
+        const double late = since - want;                               // how far into the pair we are against where it sits
+        // [S59] An image is left out when its own place in the pair has gone by more than half a scan, OR when
+        // showing it would leave no room for the images still to come before the pair's window closes (1 ms slack).
+        // The last image of a pair is always shown.
+        const double left = (double)((job.p1_m > kk + 1u) ? (job.p1_m - kk - 1u) : 0u);
+        const bool room = ((t_now - t0) + left * min_gap) <= (deadline - t0);
+        if (kk != 0u && kk + 1u < job.p1_m && (!room || late > tol))
+        {
+            ++g_p1_skipped; ++g_p1_skip_at[kk < 3u ? kk : 3u];
+            // [R457] WHICH RULE fired. Room is tested first because it is the earlier of the two in time: if the
+            // image could not be shown without pushing the ones still to come past the window, that is the guard's
+            // doing whatever the tolerance says as well.
+            if (!room) ++g_p1_skip_room; else ++g_p1_skip_late;
+            ++g_pace_skipped;   // [R413] the same denominator it always had: an image of this pair never reached the panel
+            return true;
+        }
+        return show(kk);
+    };
+    // [R457 2026-11-28] FGPace2=1: THE MINIMUM-GAP PACER. One rule, applied to every image of the pair and carried
+    // ACROSS pairs: two presents are never closer than one scan (0.98 R). The image is shown at max(its own time,
+    // the previous present + that gap); if that pushes it past half a scan of its own time it is left out, one at a
+    // time, and the last image of the pair is always shown. The S59 room guard is not used on this path - the gap IS
+    // the room rule, and the deadline test only survives as the "too late" tolerance.
+    //
+    // Why: the display is only ever scanned once per vblank, so two presents inside one scan cannot both appear; the
+    // S59 schedule never asked that question explicitly, it waited on the pair's own grid and let the chain's
+    // back-pressure decide. Measured with FGPace2 absent (S70-A1): 2.33% of images left out, 3.5 a second, each one a
+    // 50% content step - which is the "still jumps a little" the operator reports. This path is the attempt to pay
+    // for lateness with a HOLD (a present moved later by up to half a scan) instead of a SKIP wherever possible.
+    // [R459 2026-11-28 21:5x] FGPace3=1: THE SLOT CLOCK. One continuous presentation clock for the whole arm, instead of
+    // a fresh schedule anchored on every pair's own hand-over.
+    //
+    // WHY: the hand-over jitters (pair duration p10 23.3 / p50 25.0 / p90 26.6 ms, and the first image is ready ~2.2 ms
+    // after the 8 ms delay the schedule assumes). A per-pair anchor inherits that jitter, two images can end up closer
+    // than one scan, and the S59 rules then have to choose between a HOLD and a SKIP - the 2.3% of images that become
+    // the "forward jump". This path owns a clock instead: every image gets the next slot, slots are `snap` apart, and a
+    // late producer SLIPS the clock (one continuous shift) rather than causing a drop. The two-deep job ring is the
+    // elastic buffer; `kGridLeadSlots` of pre-delay is the latency the operator pays for it.
+    //
+    // The clock never runs earlier than the current pair's own start (a ring drop must not leave it behind for ever),
+    // and it advances once per planned image - including the ones plan_count left out - so m < n keeps it time-locked.
+    // [R461 2026-11-28 22:3x] THE CLOCK OWNS EVERY GAMEPLAY PAIR - SHORT ONES TOO. [R460]'s gate asked for
+    // T >= n x R (24.24 ms) and that threw 24% of the gameplay pairs back to the S59 schedule, where they dropped
+    // 4.6% of their images: the short pair is exactly the one that needs a continuous clock, because the S59 anchor
+    // (t0 + 8 ms, fixed) collides with the next pair's first image when T shrinks (a 22.7 ms pair puts its 4th image
+    // at +25.1 and the next pair's first at +30.7, 5.6 ms apart, under one scan). The clock puts every slot 6.25 ms
+    // after the last one whatever T does, so a short pair borrows from the next and the debt is carried in the phase.
+    // What MUST stay out of the clock is the start-up: at 54-66 fps (pairs 15-18 ms) four images do not fit four scans
+    // at all and the un-drainable backlog then follows the arm for ever (S76/S77: ring full, +52 ms). The gate is now
+    // the source's own interval: 20 ms (50 fps) and slower is gameplay, faster is start-up.
+    // [R464 A] The gate is the SMOOTHED source interval, not this pair's own: g_ema_ms >= 22 ms means the game has
+    // settled at 45 fps or slower, which is the only regime where n images a pair can be shown whole. The menu and the
+    // loading screens (54-66 fps, EMA 15-18 ms) stay on the S59 schedule, and the first clock pair after them flushes
+    // the ring (see job_flush above) so their debt is not inherited.
+    const bool can_clock = (g_pace3.load(std::memory_order_relaxed) != 0) && job.p1_n != 0u && job.refresh_ms > 1.0 &&
+                           (g_ema_ms >= 22.0);
+    if (can_clock)
+    {
+        if (!g_grid_valid)
+        {   // [R464 A] the transition: drop what the menu left in the spring, then start clean
+            g_grid_valid = true;
+            job_flush("the scan clock takes over");
+        }
+        // [R463 2026-11-28 23:0x] THE PRESENTATION GRID IS THE SCAN GRID, PER IMAGE, ACROSS PAIRS.
+        //
+        // Image k of the pair is aimed at the pair's own start plus k scans - NOT at T/n, which is the pair's content
+        // step and may be shorter than a scan (22.7 ms pair: 5.68 ms against a 6.06 ms scan; presenting that fast asks
+        // the panel for 176 Hz, it cannot, and S79/S80 paid 650-860 catch-up slips of 20-26 ms each for it).
+        // The floor of a scan after the previous present is the only other rule: two images never share a scan. When a
+        // short pair pushes the next image past its own aim, the present happens one scan late and the NEXT LONG PAIR
+        // pulls the grid back to its own aim (the aim is per pair, so there is no accumulated drift). Nothing is
+        // dropped on this path: an image that is late waits, and the job ring is the spring that holds the burst.
+        //
+        // This is the operator's own description: "batch of four, lay them on the vblank grid, do not care what
+        // interval the batch claims; 160 images a second against 165 scans always fits."
+        for (unsigned kk = 0u; kk < job.p1_m; ++kk)
+        {
+            const double target = start + job.refresh_ms * (double)kk;
+            double t = target;
+            if (g_pace2_last_ms > 0.0 && t < g_pace2_last_ms + job.refresh_ms)
+            {
+                const double shift = (g_pace2_last_ms + job.refresh_ms) - t;
+                t = g_pace2_last_ms + job.refresh_ms;
+                ++g_hold_grid;                     // [R464 B] the floor, not the producer: two images do not share a scan
+                g_gap_shift_sum += shift; if (shift > g_gap_shift_max) g_gap_shift_max = shift;
+            }
+            // [R464 B] READINESS: the slot is a target, not a deadline. If the image only exists now, the present is
+            // "now" and the slot moves with it - never a drop, and counted apart from the floor so the log can say
+            // whether the arm is limited by the panel (holds) or by the producer (waits).
+            const double t_now0 = now();
+            if (t_now0 > t) { ++g_hold_wait; t = t_now0; }
+            wait_at(t);
+            if (!show(kk)) return false;
+            g_pace2_last_ms = now();
+        }
+        return true;
+    }
+    g_grid_valid = false;
+    if (g_pace2.load(std::memory_order_relaxed) != 0)
+    {
+        double prev = g_pace2_last_ms;                 // the previous present, ANY pair
+        for (unsigned kk = 0u; kk < job.p1_m; ++kk)
+        {
+            const unsigned j = job.p1_sel[kk < 3u ? kk : 3u];
+            const double want = snap * (double)((j != 0u) ? j - 1u : 0u);
+            const double target = start + want;
+            double t = target;
+            if (prev > 0.0 && t < prev + min_gap)
+            {
+                const double shift = (prev + min_gap) - t;
+                t = prev + min_gap;
+                ++g_gap_clamped; g_gap_shift_sum += shift; if (shift > g_gap_shift_max) g_gap_shift_max = shift;
+            }
+            const bool last = (kk + 1u >= job.p1_m);
+            // [R458 2026-11-28 21:2x] THE FIRST IMAGE OF A PAIR IS NEVER LEFT OUT, exactly as on the S59 path. It is
+            // the one whose target the pair's own start names; dropping it makes the pair begin a quarter late and
+            // turns the boundary into a 50% step. Measured with FGPace2=1 and this guard absent (S74, 1200 pairs):
+            // 812 images left out, 622 of them place 1 - the clamp at the pair boundary was rejecting the first image
+            // of the NEXT pair, not an image that was late inside one.
+            if (kk != 0u && !last && (t - target) > tol)
+            {
+                ++g_p1_skipped; ++g_p1_skip_at[kk < 3u ? kk : 3u];
+                ++g_p1_skip_gap; ++g_pace_skipped;
+                continue;                              // the left-out image takes no slot: prev stays where it was
+            }
+            wait_at(t);
+            // [R458] ... AND "PREVIOUS PRESENT" MEANS THE TIME THE FRAME WAS HANDED TO THE CHAIN, NOT THE TIME
+            // Present() RETURNED. The first implementation took it after show() (which calls present_frame), so the
+            // flip queue's own block - up to a whole scan while three buffers are in flight - was counted as this
+            // pacer's lateness and fed back into the next clamp. The clamp then fired on 2949 of ~3100 presents with
+            // a mean of +3.57 ms, each one pushed the next, and the run settled at ~2.6 images a pair instead of 3.9.
+            // The queue's wait is the CHAIN's, not the schedule's: what must not land twice in one scan is the
+            // submission, so that is what the next gap is measured from.
+            const double t_submit = now();
+            if (!show(kk)) return false;
+            prev = t_submit;
+            g_pace2_last_ms = prev;
+        }
+        return true;
+    }
+    return mgpu::fgpace::pair_planned(start, job.p1_T, job.p1_n, job.p1_m, job.p1_sel, wait_at, present);
+}
+
 // R372 / R373 (0.5.1 discovery): present one pair by a rule other than the 0.5.1 one. Called by the pacing
 // thread only when job.alt is true. Every frame goes through present_frame exactly like the 0.5.1 block;
 // only WHEN each one is shown differs. The rules themselves are fg_pace.hpp (no Windows in them).
 bool r372_present_job(const job_t &job, UINT64 &fv)
 {
+    if (job.p1) return r416_planned_job(job, fv);   // [R416] the pair's count was decided in handoff()
     LARGE_INTEGER fq{};
     QueryPerformanceFrequency(&fq);
     const double k = (fq.QuadPart != 0) ? 1000.0 / (double)fq.QuadPart : 0.0;
     const unsigned n = job.lim ? job.show : job.gen_n;   // in-between frames of this pair to present (R390 / R391: may be 0)
     auto now = [&]() -> double { LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return (double)q.QuadPart * k; };
     auto wait_abs = [&](double t_ms) { LARGE_INTEGER z{}; z.QuadPart = 0; wait_until(z, t_ms); };   // absolute ms on the QPC clock
+    LARGE_INTEGER pair_anchor{};   // [R414] when this pair's first frame actually went out
     auto present = [&](unsigned j) -> bool
     {
+        // [R414 2026-11-28] A FRAME THAT CANNOT MAKE ITS SLOT IS SKIPPED - AND IT IS NOT ASKED WHICH FRAME IT IS.
+        //
+        // At the present stage a pair's frames are just N samples of one motion (t = 1/4, 2/4, 3/4, 1):
+        // the "real" one is only special to the GENERATOR, and the generator consumed it in record(). So
+        // skipping it costs exactly what skipping any other costs - a TWO-SLOT gap in the content
+        // (0.25 -> 0.75 or 0.75 -> 1.25 of a pair), i.e. 2/N of the motion: 50% at 4x, 67% at 3x, 100%
+        // at 2x. Dropping the whole pair, which is what the queue does today, costs 100% at every
+        // multiplier - that is the "sudden leap forward" that was measured at 3.9-7.4% of pairs at 4x.
+        //
+        // THE ANCHOR IS THIS PAIR'S OWN FIRST PRESENT, not the hand-over. The pacer starts a pair
+        // whenever the previous one ends, so it always runs a constant phase offset behind the hand-over
+        // (measured +11..+36 ms) - anchoring on the hand-over would call every frame late and skip the
+        // whole pair. Against the pair's own start a present that takes one step keeps the next on time;
+        // only a present that takes LONGER than a step makes the next frame miss its slot. Skipping it
+        // then ends the pair sooner, so the next pair starts closer to when it should, and the queue stops
+        // backing up - the pair-level drops go away instead of being traded against latency.
+        LARGE_INTEGER q_now{}; QueryPerformanceCounter(&q_now);
+        if (job.pace <= 1 && job.pace_step > 0.0 && !job.lim)
+        {
+            if (j == 0u) pair_anchor = q_now;
+            else if (pair_anchor.QuadPart != 0)
+            {
+                const double since = (double)(q_now.QuadPart - pair_anchor.QuadPart) * k;
+                if (since > job.pace_step * ((double)j + 0.5))
+                {
+                    ++g_pace_skipped;
+                    return true;   // its place is already gone: show the next one instead of this one late
+                }
+            }
+        }
         const bool real = (j >= n);
         const unsigned gi = (job.lim && !real) ? (unsigned)job.sel[j < 3u ? j : 2u] : j;   // R390 / R391: the frame chosen for this place
         ID3D12Resource *res = real ? job.set->real : (gi == 0u ? job.set->gen : (gi - 1u < 2u ? job.set->genx[gi - 1u] : nullptr));
@@ -695,6 +1077,16 @@ bool r372_present_job(const job_t &job, UINT64 &fv)
         const bool ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
         mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
         if (ok) (real ? g_pres_real : g_pres_gen).fetch_add(1ull, std::memory_order_relaxed);
+        // [R413] the landing ledger: actual - (t0 + j*step), the schedule's own error in ms. Only for the
+        // rules that place frames by a step (0/1); the scene-clock and delay rules have their own targets.
+        if (ok && job.pace <= 1 && job.pace_step > 0.0)
+        {
+            LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+            const double late = (double)(q.QuadPart - job.t0.QuadPart) * k - job.pace_step * (double)j;
+            ++g_land_n; g_land_sum += late; if (late > g_land_worst) g_land_worst = late;
+            if (late > 2.0) ++g_land_over2;
+            if (late > 4.0) ++g_land_over4;
+        }
         const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
         return ok;
     };
@@ -720,7 +1112,10 @@ bool r372_present_job(const job_t &job, UINT64 &fv)
         return mgpu::fgpace::pair_clock(g_clk, P, t0, job.span, c, n + 1u, now, wait_abs, present);
     }
     if (job.pace == 3) return mgpu::fgpace::pair_absolute(g_abs, ema, n, now, wait_abs, present);
-    return mgpu::fgpace::pair_relative(t0, (job.pace == 0) ? 0.0 : ema / (double)(n + 1u), n, wait_abs, present);
+    // the 0.5.1 step: the smoothed hand-over interval split evenly over the pair's frames (job.pace_step
+    // carries the same number for the ledger when nothing overrides it)
+    const double step13 = (job.pace_step > 0.0) ? job.pace_step : ema / (double)(n + 1u);
+    return mgpu::fgpace::pair_relative(t0, (job.pace == 0) ? 0.0 : step13, n, wait_abs, present);
 }
 
 // R372 (FGLive=1 only): FGPace and FGMulti again from mgpu.ini, on the bridge thread, so one session can compare
@@ -743,7 +1138,8 @@ void r372_read_live()
     int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
     const char *fm = mgpu::config::find(buf.data(), got, "FGMulti");
     int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 2 || mu > 4) mu = 2;
-    if ((unsigned)mu > g_mult_armed) mu = (int)g_mult_armed;
+    // [GROW 2026-11-28] no clamp to g_mult_armed here: a live increase is allowed; record()
+    // allocates the missing in-between textures on demand before the next pair.
     {   // R378: FGMvUnit live, so one session compares the two units
         const char *mu1 = mgpu::config::find(buf.data(), got, "FGMvUnit");
         const int nu = (mu1 != nullptr && atoi(mu1) == 1) ? 1 : 0;
@@ -796,7 +1192,7 @@ bool r396_forward_job(const job_t &job, UINT64 &fv)
         {
             wait_until(job.t0, job.step_ms * (double)i);
             bool newer = false;
-            { std::lock_guard<std::mutex> lk(g_mx); newer = g_has_job || g_stop; }
+            { std::lock_guard<std::mutex> lk(g_mx); newer = g_qn != 0u || g_stop; }
             if (newer) { g_fwd_stopped.fetch_add(1ull, std::memory_order_relaxed); break; }
         }
         ID3D12Resource *const res = mgpu::fgfwd::out(i);
@@ -836,7 +1232,7 @@ bool r399_ahead_job(const job_t &job, UINT64 &fv)
     const double ema = (job.ema_ms > 0.0) ? job.ema_ms : 16.0;
     const double step = ema / (double)(plan + 1u);
     const double give_up = ema * 0.85;   // after this the next neural frame is due: nothing is shown in front of it
-    auto newer = [&]() -> bool { std::lock_guard<std::mutex> lk(g_mx); return g_has_job || g_stop; };
+    auto newer = [&]() -> bool { std::lock_guard<std::mutex> lk(g_mx); return g_qn != 0u || g_stop; };
     LARGE_INTEGER fq{};
     QueryPerformanceFrequency(&fq);
     auto since = [&]() -> double   // ms since this job's hand-over
@@ -870,6 +1266,60 @@ bool r399_ahead_job(const job_t &job, UINT64 &fv)
     return true;
 }
 
+// [R413] one place that puts a job on the ring and one place that takes it off, so the set a job holds
+// is given back exactly once: presented, dropped for a full ring, or cleared at stop().
+void thread_main();   // defined below; job_push starts it
+void job_flush(const char *why);   // [R464 A] defined next to job_push
+void job_push(const job_t &job)
+{
+    std::unique_lock<std::mutex> lk(g_mx);
+    if (g_thread == nullptr) { g_stop = false; g_thread = new std::thread(thread_main); }
+    if (g_qn == JOBQ)
+    {   // full: the OLDEST goes. R396: a waiting forward job gives its set back through its own flag
+        if (g_q[0].fwd_n != 0u) g_q[0].set->fwd.store(false, std::memory_order_release);
+        else g_q[0].set->busy.store(false, std::memory_order_release);
+        g_dropped.fetch_add(1ull);
+        for (unsigned qi = 1u; qi < g_qn; ++qi) g_q[qi - 1u] = g_q[qi];
+        --g_qn;
+    }
+    g_q[g_qn++] = job;
+    if (g_qn > g_qpeak) g_qpeak = g_qn;
+}
+
+// [R464 A 2026-11-28 23:2x] THE TRANSITION FLUSH - "A" of A/B/C.
+//
+// Why it exists: the menu and the loading screens run at 54-66 fps. At 4x that is 216-264 images a second against a
+// 165 Hz panel, i.e. a pair there can never be shown whole, and the S59 path spends that time dropping images while
+// the job ring fills. When the game itself starts (40 fps), the clock takes over - but the ring still holds the
+// menu's queued pairs, so the first seconds of gameplay are spent paying the menu's debt. Measured (S81): the ring
+// stayed full, the arm ran at 3.31 images a pair (132/s) although the gameplay pairs were fine.
+//
+// So: when the scan clock takes over, the queued jobs are returned to the pool instead of presented. Cost: one
+// discarded pair at the transition (they are menu frames; nothing the operator can see as a jump). Benefit: the
+// gameplay section starts with an empty spring, which is the only state the clock can hold.
+void job_flush(const char *why)
+{
+    std::unique_lock<std::mutex> lk(g_mx);
+    unsigned n = 0u;
+    while (g_qn != 0u)
+    {
+        job_t &j = g_q[0];
+        if (j.fwd_n != 0u) j.set->fwd.store(false, std::memory_order_release);
+        else j.set->busy.store(false, std::memory_order_release);
+        for (unsigned qi = 1u; qi < g_qn; ++qi) g_q[qi - 1u] = g_q[qi];
+        --g_qn;
+        ++n;
+    }
+    if (n != 0u)
+    {
+        g_flushed += (unsigned long long)n;
+        char l[240];
+        snprintf(l, sizeof l, "[MGPU][R464] ring flushed at the mode change (%s): %u queued job(s) returned to the "
+                 "pool, so the menu's debt does not follow the game.", why, n);
+        mgpu::diag::info(l);
+    }
+}
+
 void thread_main()
 {
     for (;;)
@@ -877,9 +1327,11 @@ void thread_main()
         job_t job;
         {
             std::unique_lock<std::mutex> lk(g_mx);
-            g_cv.wait(lk, [] { return g_has_job || g_stop; });
+            g_cv.wait(lk, [] { return g_qn != 0u || g_stop; });
             if (g_stop) return;
-            job = g_job; g_has_job = false;
+            job = g_q[0];                                   // [R413] oldest first
+            for (unsigned qi = 1u; qi < g_qn; ++qi) g_q[qi - 1u] = g_q[qi];
+            --g_qn;
         }
         bool ok = true;
         UINT64 fv = 0ull;
@@ -936,6 +1388,17 @@ void thread_main()
         if (ok && job.ahead != 0u) ok = r399_ahead_job(job, fv);   // R399 (FGAhead): never with the key absent
         job.set->fence = fv;   // the set is reusable once the present fence passes this (record() checks)
         job.set->busy.store(false, std::memory_order_release);
+        // [HUD 2026-11-28] the during-play readout fg_ours already had: source hand-overs vs frames
+        // presented, plus the current hand-over interval. Drawn by the layered GDI window in
+        // fg_hud.hpp, which lives outside the render path; it cannot touch the chain or the sets.
+        {
+            wchar_t hx[96];
+            _snwprintf_s(hx, 96, _TRUNCATE, L"| %.2f ms", g_ema_ms);
+            mgpu::fghud::tick(g_hud.load(std::memory_order_relaxed),
+                              g_handoffs.load(std::memory_order_relaxed),
+                              g_pres_gen.load(std::memory_order_relaxed) + g_pres_real.load(std::memory_order_relaxed),
+                              hx);
+        }
         if (!ok)
         {
             mgpu::diag::error("[MGPU][R341] the pacing thread could not present a frame - FrameGen=4 stops for this arm; "
@@ -981,6 +1444,21 @@ bool arm(const arm_info &i)
     g_made = g_nomv = g_busy_skips = g_errors = g_evals = 0ull;
     g_pres_gen.store(0); g_pres_real.store(0); g_handoffs.store(0); g_dropped.store(0);
     g_half_sum = 0.0; g_half_n = 0u; g_ema_ms = 0.0; g_last_handoff.QuadPart = 0;
+    { std::lock_guard<std::mutex> lk(g_mx); g_qpeak = 0u; }   // [R413] the ring's high-water mark, per arm
+    g_land_n = g_land_over2 = g_land_over4 = 0ull; g_land_sum = 0.0; g_land_worst = 0.0;   // [R413]
+    g_pace_skipped = 0ull;   // [R414]
+    g_p1_slots = P1_CAP; g_p1_pairs = g_p1_full = g_p1_cut = g_p1_floor = g_p1_lit_cut = 0ull;   // [R416]: the chain is empty at the arm, its buffers are free
+    for (unsigned i = 0u; i < 5u; ++i) g_p1_by_m[i] = 0ull;
+    g_p1_skipped = 0ull;
+    for (unsigned i = 0u; i < 4u; ++i) g_p1_skip_at[i] = 0ull;
+    g_p1_skip_room = g_p1_skip_late = g_p1_skip_gap = 0ull;   // [R457]
+    g_gap_clamped = 0ull; g_gap_shift_sum = 0.0; g_gap_shift_max = 0.0;   // [R457]
+    g_hold_grid = g_hold_wait = g_flushed = 0ull;   // [R464]
+    g_pace2_last_ms = 0.0;   // [R457] a new arm starts with no previous present on the minimum-gap path
+    g_grid_ms = 0.0; g_grid_valid = false; g_grid_slips = 0ull; g_grid_slip_sum = 0.0; g_grid_slip_max = 0.0;   // [R459]
+    g_p1_land = g_p1_land_over2 = g_p1_land_over4 = 0ull; g_p1_land_sum = 0.0; g_p1_land_worst = 0.0;
+    g_p1_start_sum = 0.0; g_p1_start_worst = 0.0; g_p1_start_n = 0ull;
+    g_p1_Tn = 0u; g_p1_floor_said = 0u;
     g_mult_armed = g_mult_req; g_mult.store(g_mult_req, std::memory_order_relaxed);   // R373
     // R391: FGFill=1 in the file at the arm makes the textures for up to three in-between frames per pair (a step
     // of four game frames), whatever FGMulti says; the multiplier in use stays FGMulti. Key absent: nothing changes.
@@ -1056,7 +1534,7 @@ bool arm(const arm_info &i)
     char l[400];
     snprintf(l, sizeof l, "[MGPU][R341] FrameGen=%d armed: %u sets of %ux%u fmt=%u on the neural card (%.0f MB), FGFov=%.0f FGNear=%.3f FGFar=%.0f FGInvertMV=%d FGPace=%d. "
              "The %s is created on the first NR frame.", g_gen, SETS, i.w, i.h, (unsigned)i.fmt,
-             (double)(2ull * SETS * (unsigned long long)i.w * i.h * (i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0),
+             (double)((unsigned long long)g_mult_armed * SETS * (unsigned long long)i.w * i.h * (i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0),
              (double)g_fov, (double)g_near, (double)g_far, g_invert ? 1 : 0, g_pace ? 1 : 0,
              g_gen == 3 ? "FSR frame-generation context" : (g_gen == 5 ? "forward warp pass" : "DLSS-G feature"));   // R380 / R396: the last argument; "DLSS-G feature" with FrameGen=4, as before
     mgpu::diag::info(l);
@@ -1150,11 +1628,155 @@ static void r399_seat(ID3D12GraphicsCommandList *cl, set_t &st, ID3D12Resource *
     st.seated = true; st.ah_plan = n; ++g_ah_seats;
 }
 
+// [GROW 2026-11-28] ON-DEMAND MULTIPLIER GROWTH.
+//
+// Arm stays at the requested FGMulti (2x costs ~190 MB). When the panel/live key asks for 3x/4x,
+// this allocates the missing in-between textures (one per extra generated frame, per set) at the
+// next pair boundary, then lets record() use them. It never re-creates the feature or the chain.
+//
+// The sets must be outside the pacing thread's hands: a set is safe to extend only when it is not
+// busy and its last present fence has passed. If any set is still in flight, growth returns false
+// and record() skips that frame; the next one retries. That is the visible pause the operator asked
+// for (a cue that the multiplier changed), bounded by one or two pair intervals.
+//
+// Allocation failure falls back to the current armed count and says so; it never leaves the module
+// asking for textures that do not exist.
+static bool grow_mult(unsigned want)
+{
+    if (g_gen != 4) return true;   // only DLSS-G holds per-set genx textures
+    if (want <= g_mult_armed) return true;
+    const unsigned requested = want;
+    if (want > 4u) want = 4u;
+    if (g_mfc_max != 0u && want > g_mfc_max + 1u) want = g_mfc_max + 1u;   // provider ceiling (max generated frames)
+    if (want > 4u) want = 4u;
+    if (want != requested) g_mult.store(want, std::memory_order_relaxed);   // the provider capped the request
+    if (want <= g_mult_armed) return true;
+    if (g_i.ndev == nullptr || g_i.w == 0u || g_i.h == 0u) return false;
+    if (g_pfence == nullptr) g_pfence = mgpu::gpu1::present_fence_addref();
+    for (unsigned k = 0; k < SETS; ++k)
+    {
+        if (g_set[k].busy.load(std::memory_order_acquire)) return false;
+        if (g_pfence != nullptr && g_set[k].fence != 0ull &&
+            g_pfence->GetCompletedValue() < g_set[k].fence) return false;
+    }
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = g_i.w; d.Height = g_i.h; d.DepthOrArraySize = 1; d.MipLevels = 1;
+    d.Format = g_i.fmt; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    const unsigned first = g_mult_armed - 2u;   // first missing genx index (genx[0] is generated frame 2)
+    const unsigned last  = want - 2u;           // exclusive
+    ID3D12Resource *add[SETS][2] = {};
+    HRESULT h = S_OK;
+    for (unsigned k = 0; k < SETS && SUCCEEDED(h); ++k)
+        for (unsigned x = first; x < last && SUCCEEDED(h); ++x)
+            h = g_i.ndev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                  IID_PPV_ARGS(&add[k][x - first]));
+    if (FAILED(h))
+    {
+        for (unsigned k = 0; k < SETS; ++k)
+            for (unsigned x = 0; x < 4u; ++x)
+                if (add[k][x] != nullptr) { add[k][x]->Release(); add[k][x] = nullptr; }
+        char e[280];
+        snprintf(e, sizeof e,
+                 "[MGPU][R341] growth to %ux FAILED (0x%08X): staying at %ux. Nothing was re-armed; the "
+                 "panel's request is ignored this session until it is lowered.",
+                 want, (unsigned)h, g_mult_armed);
+        mgpu::diag::error(e);
+        g_mult.store(g_mult_armed, std::memory_order_relaxed);
+        return false;
+    }
+    for (unsigned k = 0; k < SETS; ++k)
+        for (unsigned x = first; x < last; ++x)
+        {
+            // x is the ABSOLUTE genx index (genx[0] is generated frame 2, genx[1] frame 3).
+            // The old code wrote genx[x - first], so a 3x -> 4x growth overwrote genx[0] and
+            // left genx[1] null: FGMulti=4 evaluated only two in-between frames and presented a
+            // stale texture, which is exactly the X4 "background overlap, X4 not effective" bug.
+            g_set[k].genx[x] = add[k][x - first];
+            add[k][x - first] = nullptr;
+        }
+    const unsigned was = g_mult_armed;
+    g_mult_armed = want;
+    const double mb = (double)((unsigned long long)(want - was) * SETS * (unsigned long long)g_i.w * g_i.h *
+                               (g_i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0);
+    char l[320];
+    snprintf(l, sizeof l,
+             "[MGPU][R341] growth: %ux -> %ux, allocated %u in-between texture(s) per set (+%.0f MB). "
+             "The feature and the chain were NOT re-created; the next pair uses them. A short pause here is "
+             "the cue that the multiplier changed.",
+             was, want, want - was, mb);
+    mgpu::diag::info(l);
+    return true;
+}
+
+// [SHRINK 2026-11-28] DOWNGRADE RELEASE. Raising the multiplier allocates on demand; lowering it
+// used to keep the peak forever. This frees the now-unused genx textures once every set is outside
+// the pacing thread's hands (not busy, present fence passed). If a set is still in flight this
+// frame does nothing and tries again on the next record(); generation itself already uses the
+// lower count, so the wait costs no frames.
+static void shrink_mult(unsigned want)
+{
+    if (g_gen != 4) return;
+    if (want < 2u) want = 2u;
+    if (want >= g_mult_armed) return;
+    if (g_i.ndev == nullptr) return;
+    if (g_pfence == nullptr) g_pfence = mgpu::gpu1::present_fence_addref();
+    if (g_pfence == nullptr) return;
+    for (unsigned k = 0; k < SETS; ++k)
+    {
+        if (g_set[k].busy.load(std::memory_order_acquire)) return;
+        if (g_set[k].fence != 0ull && g_pfence->GetCompletedValue() < g_set[k].fence) return;
+    }
+    // genx[] holds generated frames 2..armed-1. Keeping `want` frames keeps genx[0..want-3];
+    // release the tail from want-2 to armed-3.
+    unsigned released = 0u;
+    for (unsigned k = 0; k < SETS; ++k)
+        for (unsigned x = want - 2u; x + 1u < g_mult_armed - 1u; ++x)
+            if (g_set[k].genx[x] != nullptr)
+            {
+                g_set[k].genx[x]->Release();
+                g_set[k].genx[x] = nullptr;
+                ++released;
+            }
+    const unsigned was = g_mult_armed;
+    g_mult_armed = want;
+    const double mb = (double)((unsigned long long)released * (unsigned long long)g_i.w * g_i.h *
+                               (g_i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0);
+    char l[280];
+    snprintf(l, sizeof l,
+             "[MGPU][R341] shrink: %ux -> %ux, released %u in-between texture(s) (-%.0f MB). No feature or "
+             "chain re-creation; raising again grows them on demand.",
+             was, want, released, mb);
+    mgpu::diag::info(l);
+}
+
 void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resource *mvec, ID3D12Resource *depth,
             float mv_el, unsigned long long f)
 {
     if (!on() || cl == nullptr || nr_final == nullptr) return;
     if (g_thread_failed.load(std::memory_order_acquire)) { g_on.store(false); return; }
+    // [GROW 2026-11-28] a live FGMulti increase first allocates the missing textures. If a set is
+    // still in flight this frame is skipped; the next one retries. Same counter as a busy set, so
+    // the existing "dropped" reading stays comparable.
+    {
+        const unsigned want_mult = g_mult.load(std::memory_order_relaxed);
+        if (want_mult < g_mult_armed) shrink_mult(want_mult);
+        else if (want_mult > g_mult_armed && !grow_mult(want_mult))
+        {
+            ++g_busy_skips;
+            return;
+        }
+        // grow_mult() may have capped the request to the provider ceiling; never let the
+        // evaluation below ask for a genx[] entry that was not allocated.
+        if (g_mult.load(std::memory_order_relaxed) > g_mult_armed)
+            g_mult.store(g_mult_armed, std::memory_order_relaxed);
+    }
     // R395 (FGDisplayCheck=1): counted here, before the busy-set skip, so every evaluated neural frame is seen.
     unsigned r395_m = 0u;   // 0 = no say, 1 = this frame is shown alone (no generator call), 2.. = in-between count ceiling + 1
     if (g_dcheck.load(std::memory_order_relaxed) != 0) r395_m = r395_step();
@@ -1259,6 +1881,13 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
     else if (mvec == nullptr || depth == nullptr)
     {
         ++g_nomv;   // no vectors (or depth) this frame: the real frame alone; the next pair resets
+        g_last_fid = 0ull;
+    }
+    else if (!g_hot.load(std::memory_order_relaxed))
+    {
+        // [HOT 2026-11-28] live OFF: the real frame is already copied above, so the pacing thread
+        // presents it normally; no Evaluate, no generated frame. The pair history is dropped, so
+        // switching back on starts a fresh pair. Same contract as fg_ours' ui_set_enabled.
         g_last_fid = 0ull;
     }
     else
@@ -1457,7 +2086,91 @@ bool handoff(float r, float g, float b)
         const int pm = g_pace_mode.load(std::memory_order_relaxed);
         job.gen_n = st.has_gen ? (st.gen_n != 0u ? st.gen_n : 1u) : 0u;
         job.pace = pm; job.ema_ms = g_ema_ms;
+        // [R415] THE STEP IS THIS PAIR'S OWN DURATION, not the smoothed one.
+        //
+        // The pair is (previous neural frame, this one); its duration is exactly the hand-over interval
+        // r372_dt. A 23 ms pair and a 27 ms pair must NOT be spread over the same 24.4 ms: spread the
+        // shorter one over the smoothed step and its last frame is late by construction, so the late-skip
+        // throws a frame away for no reason. Measured before this change (addon BBD5699D, 4x): 196 frames
+        // skipped over 26219, i.e. 2.7% of pairs, ~1.1 visible 50%-jumps per second - the "still jumps a
+        // little" the operator reported while the pair-level drops were already down to 0.94%.
+        //
+        // The step is only used by the FGPace 0/1 rules; 2 and 3 place frames by scene time or by a delay.
+        const double pair_ms = (r372_dt > 3.0 && r372_dt < 60.0) ? r372_dt
+                                                                : ((g_ema_ms > 0.0) ? g_ema_ms : 16.0);
+        double step15 = pair_ms / (double)(job.gen_n + 1u);
+        // [R415] A STEP SHORTER THAN THE DISPLAY'S PERIOD. It was CLAMPED here in S54 (addon DEA95BFD): the four
+        // frames were then spread over 4 x R = 24.24 ms whatever the pair lasted, a short pair spilled into the
+        // next one, and the 1-deep ring threw away whole pairs - measured 8.2% of pairs dropped, up from 0.54%,
+        // operator: "clearly worse". REMOVED 2026-11-28 06:2x; the step is this pair's own again and what a short
+        // pair cannot show is decided by [R416] below, before it starts (one image, never the whole pair).
+        //
+        // [R416] P1: HOW MANY IMAGES THIS PAIR SHOWS, decided HERE from its own duration. The chain is a queue:
+        // it takes T/R frames while this pair is produced, one per image shown spends one, and only the frames the
+        // chain has no room for are left out - so a single short pair is absorbed by the chain's own buffers and a
+        // RUN of them loses one image each instead of dropping a whole pair at the 1-deep ring.
+        job.pace_step = (pm <= 1 && job.gen_n != 0u) ? step15 : 0.0;
         job.alt = job.gen && (pm >= 2 || job.gen_n > 1u || (pm == 0 && g_pace));
+        if (pm <= 1 && job.gen_n >= 2u && g_refresh_ms > 1.0 && pair_ms > 3.0 && !st.fill)
+        {
+            const unsigned p1n = job.gen_n + 1u;                      // images the pair holds: in-between + real
+            // What the panel can take DURING this pair: the scans it performs (T/R) plus what the chain carried
+            // over. The carry is capped, not the pair's own allowance - capping first would count the pair's own
+            // 4.13 slots as 2 and show two images at 4x (the simulator in 70_tools\verify\p1_sim.cpp shows it).
+            const double allow = g_p1_slots + pair_ms / g_refresh_ms;
+            unsigned p1m = mgpu::fgpace::plan_count(p1n, allow);
+            // [R463 2026-11-28 23:0x] ON THE SCAN-CLOCK PATH THE COUNT IS THE SOURCE'S OWN BUDGET, NOT A PER-PAIR TEST.
+            // [R464 C] "C" of A/B/C: the images a pair can hold are the scans it spans - g_ema_ms / R - so a 25 ms pair
+            // holds 4, a 22 ms pair 3, a 16 ms menu pair 2. Using the EMA (0.85/0.15) instead of this pair's own T is
+            // what keeps the count from flapping on the source's jitter, and it is also the descent the menu needs: at
+            // 54-66 fps the arm now shows 2-3 images a pair instead of dropping 1-2 at random. Recovery is the same
+            // rule in reverse with the same smoothing, so gameplay returns to 4 by itself.
+            if (g_pace3.load(std::memory_order_relaxed) != 0)
+            {
+                const double per_pair = (g_ema_ms > 1.0) ? g_ema_ms : pair_ms;
+                unsigned budget = (unsigned)(per_pair / g_refresh_ms + 0.02);
+                if (budget < 1u) budget = 1u;
+                if (budget > p1n) budget = p1n;
+                p1m = budget;
+            }
+            // [R416] NEVER MORE THAN ONE IMAGE LEFT OUT WHILE ONE FEWER STILL FITS. Measured 2026-11-28 06:39: at a
+            // 57 fps start-up (T 17.4 ms) the belt sat on its floor and the plan went to 2 of 4 images; with the old
+            // pick that was a 75% jump alternating with 25% (~9 a second) - the one place the operator's "worse than
+            // S53" is visible in the numbers. n-1 images need n-1 scans, so the floor only applies while they fit.
+            if (p1m + 1u < p1n && pair_ms >= (double)(p1n - 1u) * g_refresh_ms) p1m = p1n - 1u;
+            g_p1_slots = allow - (double)p1m;                         // one present per image shown
+            if (g_p1_slots > P1_CAP) g_p1_slots = P1_CAP;             // a stall is not a store of slots
+            if (g_p1_slots < -1.0) g_p1_slots = -1.0;                 // a source faster than the display runs no debt
+            job.p1 = true; job.p1_T = pair_ms; job.p1_n = p1n; job.p1_m = p1m;
+            job.p1_delay = g_p1_delay_ms;                             // [R418] the first image's own cost, kept out of the window
+            // [R421 2026-11-28 07:5x] A SHORT PAIR IS NOT SPREAD THINNER THAN THE PANEL CAN SCAN. MEASURED on the
+            // operator's own mark (07:30:10.126, S53): the game handed over a 20.00 ms pair, the schedule placed its
+            // four images 5 ms apart (T/4), the chain could only scan one per 6.06 ms, one present waited a scan and
+            // the late-skip threw it away - a 15.27 ms hole in the display for one image. The pair's own T/4 is only
+            // the target; the floor is one scan, and a pair that then runs past its interval is absorbed by the
+            // 8 ms window delay and the two-deep ring (both measured: pair drops 0.88% -> 0.07%).
+            job.p1_step = pair_ms / (double)p1n;
+            // [R422] the per-pair floor is gone with the hold rule: a short pair is shown LATE, not stretched.
+            // Measured with the floor (S61): 1.2-1.6% whole-pair drops, because 3 x 5.94 + 8 ms > the 25 ms arrival.
+            mgpu::fgpace::plan_pick(p1n, p1m, job.p1_sel);
+            job.p1_lit = mgpu::fgpace::plan_literal(p1n, pair_ms, g_refresh_ms);
+            job.refresh_ms = g_refresh_ms;                            // the late-skip's own unit ([R416])
+            ++g_p1_pairs;
+            if (p1m >= p1n) ++g_p1_full;
+            else
+            {
+                ++g_p1_cut;
+                if (p1m < p1n - 1u) { ++g_p1_floor; if (g_p1_floor_said < 3u) { ++g_p1_floor_said;
+                    char fl[300];
+                    snprintf(fl, sizeof fl, "[MGPU][R416] this pair lasts %.2f ms (R %.2f): it fits only %u of its %u images - %.2f ms "
+                             "of content will be missing here, not a whole pair. Said three times, then counted.", pair_ms, g_refresh_ms,
+                             p1m, p1n, pair_ms * (double)(p1n - p1m) / (double)p1n);
+                    mgpu::diag::warn(fl); } }
+                ++g_p1_by_m[p1m < 4u ? p1m : 4u];
+            }
+            if (job.p1_lit < p1n) ++g_p1_lit_cut;
+            if (g_p1_Tn < 1200u) g_p1_T[g_p1_Tn++] = pair_ms;         // the window's own distribution, printed in [R416]
+        }
         if (pm == 2) g_scene.next((double)now.QuadPart * ((fq.QuadPart != 0) ? 1000.0 / (double)fq.QuadPart : 0.0), r372_dt, (double)st.el, job.c_real, job.span);
         // R395: the display's period again every 600 hand-overs (here: no lock is held)
         if (g_dcheck.load(std::memory_order_relaxed) != 0 && (g_handoffs.load(std::memory_order_relaxed) % 600ull) == 598ull)
@@ -1506,17 +2219,7 @@ bool handoff(float r, float g, float b)
     }
     g_half_sum += job.half_ms; ++g_half_n;
     st.busy.store(true, std::memory_order_release);
-    {
-        std::unique_lock<std::mutex> lk(g_mx);
-        if (g_thread == nullptr) { g_stop = false; g_thread = new std::thread(thread_main); }
-        if (g_has_job)
-        {   // the newest wins. R396: a waiting forward job gives its set back through its own flag
-            if (g_job.fwd_n != 0u) g_job.set->fwd.store(false, std::memory_order_release);
-            else g_job.set->busy.store(false, std::memory_order_release);
-            g_dropped.fetch_add(1ull);
-        }
-        g_job = job; g_has_job = true;
-    }
+    job_push(job);   // [R413] onto the ring; only a full ring drops, and then the oldest
     g_cv.notify_one();
     const unsigned long long n = g_handoffs.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     if (n % 1200ull == 0ull)
@@ -1527,6 +2230,71 @@ bool handoff(float r, float g, float b)
                  g_gen, n, g_made, g_pres_gen.load(), g_pres_real.load(), g_dropped.load(), g_busy_skips, g_nomv, g_errors,
                  g_half_n ? g_half_sum / g_half_n : 0.0, g_ema_ms);
         mgpu::diag::info(l);
+        if (g_land_n != 0ull)
+        {   // [R413] the landing ledger: what the schedule promised against when the frames actually went out
+            char ll[420];
+            unsigned qpeak = 0u;
+            { std::lock_guard<std::mutex> lk(g_mx); qpeak = g_qpeak; }   // [R413]
+            snprintf(ll, sizeof ll, "[MGPU][R413] pacing ledger after %llu handoffs: %llu presents | late mean %+.2f | worst %.2f ms | "
+                     "over 2 ms %llu (%.1f%%) | over 4 ms %llu (%.1f%%) | step now %.2f ms of a %.2f ms pair (FGPace=%d) | "
+                     "job ring peak %u of %u (%u sets) | late-skipped %llu (%llu of the pair's frames would have gone out per pair).",
+                     n, g_land_n, (g_land_sum / (double)g_land_n), g_land_worst, g_land_over2,
+                     100.0 * (double)g_land_over2 / (double)g_land_n, g_land_over4,
+                     100.0 * (double)g_land_over4 / (double)g_land_n, job.pace_step, g_ema_ms,
+                     g_pace_mode.load(std::memory_order_relaxed), qpeak, JOBQ, SETS,
+                     g_pace_skipped, g_land_n + g_pace_skipped);
+            mgpu::diag::info(ll);
+        }
+        if (g_p1_pairs != 0ull)
+        {   // [R416] P1: what this pair's own duration decided, and what the schedule then achieved.
+            // The counts above are cumulative like [R341]/[R413]; the duration distribution is THIS window's.
+            char lp[760];
+            double tn[1200];
+            for (unsigned i = 0u; i < g_p1_Tn; ++i) tn[i] = g_p1_T[i];
+            std::sort(tn, tn + g_p1_Tn);
+            auto pct = [&](double p) -> double { return (g_p1_Tn == 0u) ? 0.0 : tn[(unsigned)(p * (double)(g_p1_Tn - 1u) + 0.5)]; };
+            unsigned below = 0u;
+            for (unsigned i = 0u; i < g_p1_Tn; ++i) if (tn[i] < 4.0 * g_refresh_ms) ++below;
+            snprintf(lp, sizeof lp, "[MGPU][R416] P1 pair plan after %llu handoffs: %llu pairs | shown whole %llu, images left "
+                     "out before the start %llu (%llu at 3 images, %llu at 2, %llu fewer) | the per-pair rule alone (every gap "
+                     ">= R) would have cut %llu | chain headroom now %+.2f of %.1f slots | pair duration this window p10 %.2f "
+                     "p50 %.2f p90 %.2f min %.2f max %.2f ms, %u of %u shorter than 4 x R (%.2f ms) | an image's own lateness "
+                     "measured within the pair, before the present: mean %+.2f worst %.2f ms, over 2 ms %llu, over 4 ms %llu | images left out "
+                     "after the start %llu (place 2 %llu, 3 %llu, 4 %llu) | the pair's first present against its hand-over: "
+                     "mean %+.2f worst %.2f ms | the pipeline delay it was scheduled at %.2f ms, what was left of the first "
+                     "image's wait after it %.3f ms.",
+                     n, g_p1_pairs, g_p1_full, g_p1_cut, g_p1_by_m[3], g_p1_by_m[2], g_p1_floor, g_p1_lit_cut, g_p1_slots, P1_CAP,
+                     pct(0.10), pct(0.50), pct(0.90), pct(0.0), pct(1.0), below, g_p1_Tn, 4.0 * g_refresh_ms,
+                     (g_p1_land != 0ull) ? g_p1_land_sum / (double)g_p1_land : 0.0, g_p1_land_worst,
+                     g_p1_land_over2, g_p1_land_over4, g_p1_skipped, g_p1_skip_at[1], g_p1_skip_at[2], g_p1_skip_at[3],
+                     (g_p1_start_n != 0ull) ? g_p1_start_sum / (double)g_p1_start_n : 0.0, g_p1_start_worst,
+                     g_p1_delay_ms, (double)g_p1_resid_us.load(std::memory_order_relaxed) / 1000.0);
+            mgpu::diag::info(lp);
+            g_p1_Tn = 0u;
+        }
+        {   // [R457] WHY an image was left out - the S59 counter mixed two rules, and the min-gap path adds a third.
+            char lw2[420];
+            snprintf(lw2, sizeof lw2,
+                     "[MGPU][R457] WHY AN IMAGE WAS LEFT OUT (cumulative): skipped %llu = room guard %llu + half-scan "
+                     "tolerance %llu + minimum gap %llu | FGPace2=%d, the gap moved a present later %llu time(s), "
+                     "mean %+.2f ms, max %.2f ms. The last image of a pair is never left out on either path.",
+                     g_p1_skipped, g_p1_skip_room, g_p1_skip_late, g_p1_skip_gap,
+                     g_pace2.load(std::memory_order_relaxed), g_gap_clamped,
+                     (g_gap_clamped != 0ull) ? g_gap_shift_sum / (double)g_gap_clamped : 0.0, g_gap_shift_max);
+            mgpu::diag::info(lw2);
+        }
+        if (g_pace3.load(std::memory_order_relaxed) != 0)
+        {   // [R463/R464] THE SCAN CLOCK, A/B/C accounted apart: floor holds (the panel), readiness waits (the
+            // producer), and the one-off flush at the menu -> gameplay transition.
+            char lc[380];
+            snprintf(lc, sizeof lc,
+                     "[MGPU][R463] SCAN CLOCK (FGPace3=1): floor holds %llu (mean %+.2f ms, max %.2f) - an image pushed "
+                     "one scan later so that no two share a scan; readiness waits %llu - the slot moved to the moment the "
+                     "image existed; ring flushed at the transition %llu job(s). Nothing is dropped on this path.",
+                     g_hold_grid, (g_hold_grid != 0ull) ? g_gap_shift_sum / (double)g_hold_grid : 0.0, g_gap_shift_max,
+                     g_hold_wait, g_flushed);
+            mgpu::diag::info(lc);
+        }
         if (g_ah_seats != 0ull) r399_line("after", n);   // R399
         if (g_phase.load(std::memory_order_relaxed) != 0 || g_ph_pairs != 0ull)
         {   // R401
@@ -1565,7 +2333,15 @@ void stop()
         if (g_thread->joinable()) g_thread->join();
         delete g_thread; g_thread = nullptr;
     }
-    { std::lock_guard<std::mutex> lk(g_mx); g_has_job = false; }
+    {   // [R413] stop: whatever is still queued gives its set back (the sets are freed right after release())
+        std::lock_guard<std::mutex> lk(g_mx);
+        for (unsigned qi = 0u; qi < g_qn; ++qi)
+        {
+            if (g_q[qi].fwd_n != 0u) g_q[qi].set->fwd.store(false, std::memory_order_release);
+            else g_q[qi].set->busy.store(false, std::memory_order_release);
+        }
+        g_qn = 0u;
+    }
 }
 
 void release()
@@ -1731,16 +2507,7 @@ void forward_take(ID3D12Resource *mvec, ID3D12Resource *depth, ID3D12Resource *g
     job.fwd.unpack = unpack;
     job.fwd.unpack_value = unpack_value;
     a.fwd.store(true, std::memory_order_release);
-    {
-        std::unique_lock<std::mutex> lk(g_mx);
-        if (g_has_job)
-        {
-            if (g_job.fwd_n != 0u) g_job.set->fwd.store(false, std::memory_order_release);
-            else g_job.set->busy.store(false, std::memory_order_release);
-            g_dropped.fetch_add(1ull);
-        }
-        g_job = job; g_has_job = true;
-    }
+    job_push(job);   // [R413]
     g_cv.notify_one();
     ++g_fwd_posted; g_made += n;
 }
@@ -1885,6 +2652,64 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
     ++g_ah_pairs; g_ah_made += made; g_made += made;
 }
 
+// [HUD 2026-11-28] the frame-rate overlay's live switch, the same pair fg_ours exposes. The panel
+// writes FgHud as well, so the choice survives a restart; this is only the live path.
+void ui_set_hud(bool on)
+{
+    g_hud.store(on, std::memory_order_relaxed);
+    mgpu::fghud::force_refresh();
+}
+bool ui_hud()
+{
+    return g_hud.load(std::memory_order_relaxed);
+}
+
+// [HOT 2026-11-28] live generation switch. Turning it off does not release the feature or re-arm:
+// record() keeps copying the real frame and the pacing thread keeps presenting, so the picture
+// continues at 1 frame per source with no stall. Turning it on again resets the pair history.
+void ui_set_enabled(bool on)
+{
+    const bool was = g_hot.exchange(on, std::memory_order_acq_rel);
+    if (was == on) return;
+    char l[260];
+    if (on && !g_on.load(std::memory_order_relaxed))
+        snprintf(l, sizeof l,
+                 "[MGPU][R341] hot switch: frame generation ON requested, but the feature is not armed in this "
+                 "session (FrameGen was not 4 at arm). It takes effect on the NEXT launch; nothing was re-armed.");
+    else
+        snprintf(l, sizeof l, "[MGPU][R341] hot switch: frame generation %s (live; no re-arm, no chain change).",
+                 on ? "ON" : "OFF");
+    mgpu::diag::info(l);
+}
+bool ui_enabled()
+{
+    return g_hot.load(std::memory_order_relaxed) && g_on.load(std::memory_order_relaxed);
+}
+
+// [GROW 2026-11-28] live multiplier request, the panel's 2x/3x/4x rows. It only sets the request;
+// record() grows the missing textures on demand before the next pair. Values are clamped to the
+// provider ceiling and to this module's four-frame bound; if growth fails, record() falls back.
+void ui_set_mult(unsigned n)
+{
+    if (n < 2u) n = 2u;
+    if (n > 4u) n = 4u;
+    if (g_mfc_max != 0u && n > g_mfc_max + 1u) n = g_mfc_max + 1u;
+    const unsigned was = g_mult.exchange(n, std::memory_order_relaxed);
+    if (was == n) return;
+    char l[240];
+    snprintf(l, sizeof l,
+             "[MGPU][R341] live multiplier: FGMulti %ux -> %ux. The next pair asks record() to grow "
+             "the missing textures if needed; no feature or chain re-creation.",
+             was, n);
+    mgpu::diag::info(l);
+}
+
+// [LIVEMULT 2026-11-28] the multiplier in use, for the panel's selected row.
+int ui_mult()
+{
+    return (int)g_mult.load(std::memory_order_relaxed);
+}
+
 // R392: the panel's live switches (any thread; atomics only). what: 0 FGMvUnit, 1 FGSkipCarry, 2 FGLimit, 3 FGFill,
 // 4 FGDisplayCheck.
 int ui_get(int what)
@@ -1977,3 +2802,5 @@ int ui_display_check(int *disp, int *would)
     return (g_dcheck.load(std::memory_order_relaxed) != 0) ? g_dgate_ui.load(std::memory_order_relaxed) : 0;
 }
 }
+
+
