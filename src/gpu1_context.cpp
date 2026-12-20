@@ -21263,6 +21263,19 @@ void present_screen_state(int &st_out, const char *&l1, const char *&l2)
     }
 }
 
+// 2026-12-20: the screen-size baseline for fsr2_core's multi-view gate. The previous baseline was
+// "largest FSR2 display area this route has seen"; when RE4DLSS owns the main FSR2 chain and only a
+// scope's second view reaches our anchor, that baseline is still 0 and the first view becomes
+// "main". s.width/s.height are the copy source's own extent (the game's output); expose them as
+// atomics so fsr2_core can use the same screen-size rule as RE4DLSS without taking the stream lock.
+static std::atomic<unsigned> g_display_extent_w{0};
+static std::atomic<unsigned> g_display_extent_h{0};
+void display_extent(unsigned &w, unsigned &h)
+{
+    w = g_display_extent_w.load(std::memory_order_relaxed);
+    h = g_display_extent_h.load(std::memory_order_relaxed);
+}
+
 void ui_read(ui_state &out)
 {
     stream_state &s = str();
@@ -24022,6 +24035,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
 
         const D3D12_RESOURCE_DESC rd = src->GetDesc();
         s.width = (UINT)rd.Width; s.height = rd.Height; s.format = rd.Format;
+        g_display_extent_w.store((unsigned)rd.Width, std::memory_order_relaxed);
+        g_display_extent_h.store((unsigned)rd.Height, std::memory_order_relaxed);
         UINT rows = 0; UINT64 rowb = 0;
         gdev->GetCopyableFootprints(&rd, 0, 1, 0, &s.fp, &rows, &rowb, &s.payload_bytes);
 

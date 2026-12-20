@@ -811,6 +811,15 @@ void gather_chain(reshade::api::command_list *cl, uint32_t cs)
 
 // The contract the bridge's calibrator reads, from cbFSR2 + the chain the reference gathers.
 // Multi-view rejection and the reset edge are the reference's (upscaler.cpp:1469-1496, 1279-1281).
+// 2026-12-20: the reference's screen-size half of SecondaryView (outW*2 <= screenW || outH*2 <=
+// screenH) is now carried too, and the stream's screen area is the initial "largest view" baseline.
+// The old baseline only compared against "largest FSR2 display area this route has seen". When
+// another B route (RE4DLSS) owns the main FSR2 chain, our anchor first sees the biosensor scope's
+// second view (682x682 -> 1024x1024) with g_main_area still 0; it became the baseline and was
+// published/replaced. RE4DLSS always sees the main view, so its "largest output" rule is anchored
+// by a screen-sized main; for us the stream's own screen extent (g_backW/g_backH equivalent) is
+// the equivalent baseline until a main view is seen. Only a screen-sized (or larger) output is a
+// candidate main view; every smaller view keeps the game's FSR2.
 bool publish_contract(reshade::api::command_list *cl, cb_view &f)
 {
     list_state *ls = state_of(cl);
@@ -818,18 +827,34 @@ bool publish_contract(reshade::api::command_list *cl, cb_view &f)
     const stage_state &st = ls->st;
     bool secondary = false;
     bool reset = false;
+    unsigned screen_w = 0, screen_h = 0;
+    mgpu::gpu1::display_extent(screen_w, screen_h);
     {
         std::lock_guard<std::mutex> lock(g_frame_mutex);
         const uint64_t area = static_cast<uint64_t>(f.dw) * f.dh;
+        // RE4DLSS SecondaryView: a view whose output is at most half the screen in either axis is a
+        // second view (the game's own FSR2 keeps it), independent of whether a larger main view has
+        // been seen on this route yet.
+        const bool half_screen =
+            (screen_w != 0u && screen_h != 0u) &&
+            (static_cast<uint64_t>(f.dw) * 2u <= screen_w ||
+             static_cast<uint64_t>(f.dh) * 2u <= screen_h);
+        const uint64_t screen_area = static_cast<uint64_t>(screen_w) * screen_h;
+        const bool below_screen = (screen_area != 0ull && area < screen_area);
         if (g_main_area == 0)
         {
-            g_main_w = f.dw; g_main_h = f.dh; g_main_area = area;
+            if (!half_screen && !below_screen)
+            {
+                g_main_w = f.dw; g_main_h = f.dh; g_main_area = area;
+            }
+            secondary = half_screen || below_screen;
         }
         else
         {
             const uint64_t largest = (area > g_main_area) ? area : g_main_area;
-            secondary = area < largest || (g_main_w != 0 && (static_cast<uint64_t>(f.dw) * 2u <= g_main_w ||
-                                                             static_cast<uint64_t>(f.dh) * 2u <= g_main_h));
+            secondary = half_screen || below_screen || area < largest ||
+                        (g_main_w != 0 && (static_cast<uint64_t>(f.dw) * 2u <= g_main_w ||
+                                           static_cast<uint64_t>(f.dh) * 2u <= g_main_h));
             if (!secondary)
             {
                 if (f.dw > g_main_w) g_main_w = f.dw;
@@ -842,9 +867,10 @@ bool publish_contract(reshade::api::command_list *cl, cb_view &f)
     {
         if (!g_said_secondary.exchange(true))
         {
-            char l[320];
-            snprintf(l, sizeof l, "[MGPU][R381i] a second FSR2 view (%ux%u -> %ux%u, main %ux%u): the game's FSR 2 keeps it; "
-                     "not published (the reference's SecondaryView rule).", f.rw, f.rh, f.dw, f.dh, g_main_w, g_main_h);
+            char l[400];
+            snprintf(l, sizeof l, "[MGPU][R381i] a second FSR2 view (%ux%u -> %ux%u, screen %ux%u, main %ux%u): "
+                     "the game's FSR 2 keeps it; not published (the reference's SecondaryView rule: half-screen, below the screen, or below the main view).",
+                     f.rw, f.rh, f.dw, f.dh, screen_w, screen_h, g_main_w, g_main_h);
             mgpu::diag::info(l);
         }
         return false;
@@ -2159,8 +2185,6 @@ void shutdown()
 }
 }   // namespace fsr2core
 }   // namespace mgpu
-
-
 
 
 

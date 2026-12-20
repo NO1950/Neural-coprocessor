@@ -651,6 +651,13 @@ struct ui_state
 };
 void ui_read(ui_state &out);
 
+// The game's output (backbuffer) extent that the stream is copying. Lock-free: written once when the
+// stream arms and read by fsr2_core's multi-view gate on the game's render thread. Zero until armed.
+// This is the screen-size baseline RE4DLSS's SecondaryView uses; without it the first FSR2 chain a
+// route sees (e.g. a scope's small second view while another B route owns the main view) has no
+// larger main view to be compared against and would be mistaken for the main upscaler.
+void display_extent(unsigned &w, unsigned &h);
+
 // [OURS] NRS (2026-10-12). The panel and the hotkeys drive the neural scale through these.
 // ui_nrs_stage only RECORDS a value under the stream lock - the consumer thread applies it
 // on the next evaluate, which is also where the rebuild happens. That is the same rule the
