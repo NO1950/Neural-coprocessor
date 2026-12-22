@@ -211,6 +211,15 @@ void uninstall();
 // path, and DEFECT E is the standing lesson about waits on that thread.
 bool read(table &out);
 
+// Monotonic count of completed publications to the game's scene table.
+// read() is a snapshot, not a live query: a consumer that acts on a per-frame
+// pulse (the contract Reset flag, R825) must first prove that a new table was
+// published since its last look. A title that stops refreshing the table
+// (for example while it evaluates a different scene feature) must not make a
+// stale Reset=1 look like a reset on every frame.
+// Incremented after g_tbl is fully published. Lock-free: one load.
+unsigned long long table_writes();
+
 // [CAM 2026-11-29] THE GAME'S CAMERA STATEMENT, published for the frame-generation feed.
 //
 // WHY IT IS A SEPARATE STRUCT. The scene table above is published from the game's SUPER-SAMPLING

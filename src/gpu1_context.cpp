@@ -30043,6 +30043,37 @@ void stream_poll()
                     }
                     s.gate_break = no_dlss;
                 }
+                // R825 freshness (2026-12-22). The calibrator table is a cache of
+                // the last captured NGX evaluate, not a per-frame mailbox. A title
+                // with more than one scene feature (e.g. SR + Ray Reconstruction)
+                // can move to a different feature handle after the capture filter
+                // latched the newest one. Captures then stop, while the last
+                // table's Reset=1 stays put. R825 below used to read that stale
+                // bit on every evaluate and reset DLSSNR forever. A contract reset
+                // is an edge: consume it once per completed table publication.
+                // A repeated Reset=1 is therefore honoured on every newly captured
+                // frame, while a table that stops being refreshed falls silent.
+                bool contract_reset_now = false;
+                if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
+                {
+                    static std::atomic<unsigned long long> s_reset_seen_write{0};
+                    const unsigned long long wnow = mgpu::calibrator::table_writes();
+                    if (wnow != s_reset_seen_write.load(std::memory_order_relaxed))
+                    {
+                        mgpu::calibrator::table rt{};
+                        if (mgpu::calibrator::read(rt))
+                        {
+                            // The writer may have published again between the first
+                            // load and read(). Do not consume the newer table under
+                            // the older ticket; retry on the next consumed frame.
+                            if (mgpu::calibrator::table_writes() == wnow)
+                            {
+                                s_reset_seen_write.store(wnow, std::memory_order_relaxed);
+                                contract_reset_now = (rt.have & mgpu::calibrator::KEY_RESET) != 0u && rt.reset != 0u;
+                            }
+                        }
+                    }
+                }
                 if (s.best_mode && !s.best_checked && s.nr_evals >= 1ull)
                 {   // R414: once, after the first evaluate - the file may hold the other count's pass-1 resolution
                     s.best_checked = true;
@@ -30581,26 +30612,24 @@ void stream_poll()
                     if (p2f_here && s.p2f_fresh[fidx]) rst = 1u;           // R215
                     if (tdec.reset) rst = 1u;   // R300a1: TemporalResetK, off unless set
                     if (gate_rst) rst = 1u;     // R323: no history across frames the game's DLSS did not evaluate
-                    if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
+                    if (contract_reset_now)
                     {   // R382 (N01950's [R825], on the contract path only): the provider's own "history invalid" for
                         // this frame - a cut, a teleport, a new scene - reaches the neural pass. Not on the stock route.
-                        mgpu::calibrator::table rt{};
-                        if (mgpu::calibrator::read(rt) && (rt.have & mgpu::calibrator::KEY_RESET) != 0u && rt.reset != 0u)
+                        // contract_reset_now is computed once per consumed frame above: only a newly published
+                        // table can arm it, and every pass of this frame follows the same answer.
+                        rst = 1u;
+                        if (pi == 0u)
                         {
-                            rst = 1u;
-                            if (pi == 0u)
+                            static std::atomic<int> said_cr{0};
+                            const int ncr = said_cr.fetch_add(1, std::memory_order_relaxed);
+                            if (ncr < 5 || (ncr % 1000) == 0)   // R385: N01950's cap was every 100th - about a line a second while a title holds its reset flag
                             {
-                                static std::atomic<int> said_cr{0};
-                                const int ncr = said_cr.fetch_add(1, std::memory_order_relaxed);
-                                if (ncr < 5 || (ncr % 1000) == 0)   // R385: N01950's cap was every 100th - about a line a second while a title holds its reset flag
-                                {
-                                    char crl[320];
-                                    snprintf(crl, sizeof crl,
-                                             "[MGPU][R825] NR reset from the CONTRACT's reset flag at f=%llu (#%d): the "
-                                             "game told the upscaler this frame's history is invalid (cut/teleport/new scene).",
-                                             f, ncr + 1);
-                                    mgpu::diag::info(crl);
-                                }
+                                char crl[320];
+                                snprintf(crl, sizeof crl,
+                                         "[MGPU][R825] NR reset from the CONTRACT's reset flag at f=%llu (#%d): the "
+                                         "game told the upscaler this frame's history is invalid (cut/teleport/new scene).",
+                                         f, ncr + 1);
+                                mgpu::diag::info(crl);
                             }
                         }
                     }

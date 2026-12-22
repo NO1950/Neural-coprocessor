@@ -190,6 +190,11 @@ std::atomic<unsigned long long> g_gpa_calls{0};    // GetProcAddress seen
 std::atomic<unsigned long long> g_resolved{0};     // times NGX eval handed out
 std::atomic<unsigned long long> g_evals{0};        // evaluates intercepted
 std::atomic<unsigned long long> g_captures{0};     // evaluates we read
+// R825 freshness (2026-12-22): completed publications to g_tbl. Incremented
+// only after the table and g_seq are published, so a changed value guarantees
+// read(table) can return a snapshot newer than the caller's last look.
+// Separate from g_captures because capture() increments that before store_table.
+std::atomic<unsigned long long> g_table_writes{0};
 // [N1-b 2026-11-25] ... of which this many came from the game's FRAME GENERATOR (id 11). Its block is not a
 // scene declaration: on a title that upscales with FSR it is the only NGX evaluate, and counting it as a scene
 // capture made the FSR route stand down for the whole run (measured 22:00: published 524, then 0 for 40 s,
@@ -870,6 +875,7 @@ static void store_table(table t)
     g_tbl = t;
     std::atomic_thread_fence(std::memory_order_release);
     g_seq.fetch_add(1u, std::memory_order_release);
+    g_table_writes.fetch_add(1ull, std::memory_order_release);
 }
 
 void capture(const NVSDK_NGX_Parameter *p, bool from_fg = false)
@@ -2644,6 +2650,11 @@ unsigned long long eval_copies()   // R280o
 unsigned long long scene_captures()   // R281
 {
     return g_captures.load(std::memory_order_relaxed);
+}
+
+unsigned long long table_writes()
+{
+    return g_table_writes.load(std::memory_order_acquire);
 }
 
 unsigned long long fg_captures()      // [N1-b] the subset of scene_captures() that came from the frame generator
