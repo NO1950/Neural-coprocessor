@@ -1,13 +1,16 @@
 // MGPU Bridge - T1.19 contributed keys. See t119_keys.hpp.
+#include <windows.h>          // T1.1: YieldProcessor (the cap's spin), as every other TU here
 #include "t119_keys.hpp"
 #include "diag.hpp"
 #include "mgpu_ini_parser.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 namespace mgpu::t119
 {
@@ -155,4 +158,38 @@ bool panel_persist()        { return g_pp.load(std::memory_order_relaxed); }
 bool frame_cap_present()    { return g_fcp.load(std::memory_order_relaxed); }
 int  frame_cap()            { return g_fc.load(std::memory_order_relaxed); }
 void set_frame_cap(int v)   { g_fc.store((v >= 20 && v <= 500) ? v : 0, std::memory_order_relaxed); }
+static std::atomic<bool> g_cap_paced{false};
+void note_cap_paced()       { g_cap_paced.store(true, std::memory_order_relaxed); }
+bool cap_paced_any()        { return g_cap_paced.load(std::memory_order_relaxed); }
+
+// T1.1 (moved here from dllmain 2026-12-08, when the DX11 path needed the same clock).
+//
+// A deadline pacer: keep a `next` instant, advance it by one period per present, sleep until
+// shortly before it and spin the remainder. The spin is ~0.5 ms at most, and it is what makes
+// the cap land on the intended period instead of on the timer's granularity - sleep_until
+// alone lands up to a scheduler quantum late on every frame.
+//
+// Re-seeding: after a stall (a load, an alt-tab) `next` can be far in the past, and then the
+// pacer would try to "catch up" by running several presents back to back. The `now > next +
+// period*4` branch throws the deadline away instead, which is the same rule a token bucket
+// uses to stop a burst.
+void cap_pace()
+{
+    const int cap = frame_cap();
+    if (cap < 20 || cap > 500) return;
+    using clock = std::chrono::steady_clock;
+    static clock::time_point next{};
+    static int last_cap = 0;
+    const auto now = clock::now();
+    const auto period = std::chrono::duration<double>(1.0 / (double)cap);
+    if (last_cap != cap || next.time_since_epoch().count() == 0 || now > next + period * 4)
+    {
+        next = now;
+        last_cap = cap;
+    }
+    next += std::chrono::duration_cast<clock::duration>(period);
+    const auto coarse = next - std::chrono::microseconds(500);
+    if (coarse > clock::now()) std::this_thread::sleep_until(coarse);
+    while (clock::now() < next) YieldProcessor();
+}
 }

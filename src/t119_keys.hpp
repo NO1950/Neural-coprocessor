@@ -49,4 +49,18 @@ namespace mgpu::t119
     bool frame_cap_present();    // a FrameCap line exists    T1.1
     int  frame_cap();            // its value (0 = off)
     void set_frame_cap(int v);   // the panel's live value
+    // T1.1: wait out this frame's cap slot. BLOCKING, on the game's present thread, by design
+    // (the same shape as OwnReflex's anchor sleep). Both present paths call it: the D3D12 hook
+    // in dllmain and the DX11 producer's finish_effects. Does nothing when the cap is off.
+    //
+    // [2026-12-08] It lives here because this module owns FrameCap, and it moved out of
+    // dllmain the moment the DX11 path needed it too - a second copy of the clock would drift.
+    void cap_pace();
+    // T1.1: the DX11 producer paced at least one frame this session. dllmain's "not applied"
+    // warning checks this first: on teardown the producer is already off (`on() == false`) and
+    // the warning fired as a false alarm 2 minutes after the cap had been working (measured
+    // 2026-12-11 18:42:05, Sekiro). A warning that can cry wolf during shutdown is worse than
+    // no warning - it teaches the reader to skip the line.
+    void note_cap_paced();
+    bool cap_paced_any();
 }

@@ -651,6 +651,13 @@ struct ui_state
 };
 void ui_read(ui_state &out);
 
+// The game's output (backbuffer) extent that the stream is copying. Lock-free: written once when the
+// stream arms and read by fsr2_core's multi-view gate on the game's render thread. Zero until armed.
+// This is the screen-size baseline RE4DLSS's SecondaryView uses; without it the first FSR2 chain a
+// route sees (e.g. a scope's small second view while another B route owns the main view) has no
+// larger main view to be compared against and would be mistaken for the main upscaler.
+void display_extent(unsigned &w, unsigned &h);
+
 // [OURS] NRS (2026-10-12). The panel and the hotkeys drive the neural scale through these.
 // ui_nrs_stage only RECORDS a value under the stream lock - the consumer thread applies it
 // on the next evaluate, which is also where the rebuild happens. That is the same rule the
@@ -949,6 +956,14 @@ void stream_request();
 void stream_note_no_real_vectors(const char *why);
 // R232: the producer saw real vectors (D3D11 DLSS evaluate tapped) - clears the above.
 void stream_note_real_vectors();
+
+// [PUB 2026-12-11] The DX11 tap route STATING what it feeds, once per frame, on the game's thread.
+// Publishes mv_scale + the create flags into the one calibrator table every other provider writes,
+// with src=6 and evidence=3 (description only - it is NOT a declaration, so game_contract_seen()
+// stays false and R311's tap hold / R280's extract keep running). Handles are deliberately not
+// published: they already travel the ring, and a second writer would make [R139b] SAME ambiguous.
+// A no-op until the stream has a real vector lane (mvec_mode != 3, or no extent yet).
+void publish_tap_contract();
 
 // GAME thread, every frame, with the game's command list open. Filters by
 // adapter LUID; signals the previous frame's fence value before recording the

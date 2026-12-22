@@ -139,6 +139,7 @@
 #include "dx11_probe.hpp"     // DX11 transport-hop probe, off unless Dx11Probe=1 (DX11_CONTRACT_LEDGER.md)
 #include "dx11_producer.hpp"  // R227: the DX11 producer, off unless DX11=1 (DX11_CONTRACT_LEDGER.md section 7)
 #include "mvec_census.hpp"
+#include "luma_provider.hpp"  // [LUMA-PUB 2026-12-12] the LUMA publisher, step 1: identification only (LumaId=1)
 #include "mvec_extract.hpp"   // R280: the virtual velocity target (D3D12, no NGX contract) - own file pair, own keys
 #include "tex_census.hpp"     // R279: TexCensus=1 instrument, off by default (removable)    // R253: what a D3D11 title exposes for vectors, off unless MVecCensus=1 (section 13)
 #include "calibrator.hpp"
@@ -484,6 +485,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
                         mgpu::own_reflex::note_gpu1_device(g1);
                 }
                 mgpu::mvec_census::init(bd0.texture.width, bd0.texture.height);   // R253: off unless MVecCensus=1
+                mgpu::luma::init();   // [LUMA-PUB] the identify half of the LUMA publisher; off unless LumaId=1
                 if (mgpu::dx11producer::on() && mgpu::gpu1::dcomp_overlay_mode())
                 {
                     if (void *ghwnd = (void *)swapchain->get_hwnd())
@@ -1076,25 +1078,48 @@ static void t117_count_game_present(reshade::api::swapchain *sc)
 // Paces the GAME present, never the GPU1 worker by itself: a GPU1-only cap would manufacture the frame-age
 // problem the control is meant to test. Sleeps on the present thread by design (like OwnReflex). The value
 // comes from t119_keys (the ini at init, then the panel), not from a file read per present.
+//
+// [2026-12-08] TWO PRESENT PATHS. This hook is the D3D12 one: for a D3D11 title `queue == nullptr` above
+// and it is never reached, which is why a D3D11 title used to see the panel's cap do nothing at all
+// (measured: Sekiro, FrameCap=30 in mgpu.ini:1099, ~50 fps on screen). The clock now lives in
+// t119_keys::cap_pace and the DX11 producer calls it from finish_effects; this function is the D3D12 gate
+// plus the one line that says which path paced the frame, or why neither did.
+static bool t119_is_game_d3d12(reshade::api::swapchain *sc);
+
 static void mgpu_frame_cap_tick(reshade::api::swapchain *swapchain)
 {
     const int cap = mgpu::t119::frame_cap();
     if (cap < 20 || cap > 500) return;
-    if (!t119_is_game_d3d12(swapchain)) return;
-    using clock = std::chrono::steady_clock;
-    static clock::time_point next{};
-    static int last_cap = 0;
-    const auto now = clock::now();
-    const auto period = std::chrono::duration<double>(1.0 / (double)cap);
-    if (last_cap != cap || next.time_since_epoch().count() == 0 || now > next + period * 4)
+    if (!t119_is_game_d3d12(swapchain))
     {
-        next = now;
-        last_cap = cap;
+        // Reached only on a chain that is not the game's D3D12 one. Two different facts, two lines,
+        // said once each: "the DX11 producer paces it" and "nothing paces it".
+        static bool said_d11 = false, said_none = false;
+        if (mgpu::dx11producer::on())
+        {
+            if (!said_d11)
+            {
+                said_d11 = true;
+                char l[300];
+                snprintf(l, sizeof l,
+                         "[MGPU][T1.1] FrameCap=%d: this chain has no D3D12 present path, so the cap is paced at the "
+                         "DX11 producer's finish_effects instead (one sleep before the game's Present).", cap);
+                mgpu::diag::info(l);
+            }
+        }
+        else if (!said_none && !mgpu::t119::cap_paced_any())
+        {
+            said_none = true;
+            char l[320];
+            snprintf(l, sizeof l,
+                     "[MGPU][T1.1] FrameCap=%d is NOT applied on this run: the chain is not D3D12 and the DX11 "
+                     "producer is off (DX11= in mgpu.ini). Nothing paces the game's present; the value in the ini is "
+                     "kept and will apply once a path exists.", cap);
+            mgpu::diag::warn(l);
+        }
+        return;
     }
-    next += std::chrono::duration_cast<clock::duration>(period);
-    const auto coarse = next - std::chrono::microseconds(500);
-    if (coarse > clock::now()) std::this_thread::sleep_until(coarse);
-    while (clock::now() < next) YieldProcessor();
+    mgpu::t119::cap_pace();
 }
 
 #if defined(MGPU_HAVE_IMGUI)
@@ -4003,6 +4028,18 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                     reinterpret_cast<void *>(static_cast<uintptr_t>(icl->get_native())),
                     reinterpret_cast<void *>(static_cast<uintptr_t>(res11.handle)),
                     reinterpret_cast<void *>(static_cast<uintptr_t>(depth11)));
+
+            // [PUB 2026-12-11] STATE WHAT THIS ROUTE FEEDS. The tap route delivers its guides through the
+            // ring but never stated them to the one table every other provider writes, so the second
+            // consumer read "no mvecScale stated" and fell back to the API default (1,1) on a field the
+            // stream itself scales by (-1920,-1080). Description only (mv_scale + create flags), src=6,
+            // evidence=3 - game_contract_seen() stays false, R311's tap hold and R280's extract keep running.
+            mgpu::gpu1::publish_tap_contract();
+
+            // [CAM-PUB 2026-12-11] P1a's second half: the camera this route identified ([R253][CAM])
+            // now reaches the FG feed. No consumer change - the feed already reads
+            // calibrator::read_camera_external() after the DLSS-G channel.
+            mgpu::mvec_census::publish_camera();
         }
         return;
     }
@@ -4676,6 +4713,7 @@ static void on_destroy_device(reshade::api::device *device)
         mgpu::stallwatch::signal_stop();
         mgpu::dx11producer::shutdown();
         mgpu::mvec_census::shutdown();   // R253: unregisters its events; nothing of its own on the device
+        mgpu::luma::shutdown();          // [LUMA-PUB] unregisters the identifier's events
         mgpu::tex_census::shutdown();    // R279: the instrument's events, if on
         mgpu::mvec_extract::shutdown();  // R280: releases its objects, writes MVecExtract if decided
         mgpu::lq::signal_stop();

@@ -49,6 +49,7 @@
 #include "calibrator.hpp"   // R104: jitter compensation
 #include "mgpu_ini_parser.hpp"
 #include "screen.hpp"   // R108: the idle screen. Compiled since R108, called since V26.
+#include "mvec_census.hpp"   // P3: first_candidate_frame(), the scene-based half of the vector hold
 #include "sl_probe.hpp"   // SL1: is our own device an SL proxy
 #include "t119_keys.hpp"         // R300 (T1.19): Dom's keys, every one absent = off
 #include "startup_trace.hpp" // R313: trace points + DcompSafeMode
@@ -76,6 +77,7 @@
 #include "sl_camera.hpp"   // R379: stamps each seal with the game's newest camera block. Off unless FGCamera=1
 #include "depth_src.hpp"   // R376: the game's own depth as a lane source. Off unless DepthSource=1|2|3
 #include "fg_map.hpp"     // D2.0 NR step one: read-only frame-gen vector map. Off unless NRFrameFilter=1 (one load per site)
+#include "taa_capture_profile.hpp"   // [PROFILE 2026-12-11] the per-title capture data (LUMA/RE layer)
 
 // R111. DXGI_STATUS_OCCLUDED comes from dxgi.h by way of <dxgi1_4.h> above.
 // Guarded because it is a SUCCESS code and a build where it went missing
@@ -668,11 +670,41 @@ void r312_set_target(unsigned w, unsigned h, unsigned fmt)
 // itself is - after every guard in stream_mvec_copy has passed. Key absent: never set, one TLS load per copy.
 static thread_local bool     t_t119_tag_barrier = false;
 static thread_local unsigned t_t119_tag_state = 0u;
+// [PROFILE 2026-12-11] THE HOST PROCESS'S EXE NAME, lower-cased, bare (no path).
+// The capture profile is keyed by it, and nothing else on this path needs the path.
+// An exe name that is not printable ASCII yields "" on purpose: a profile must never be matched
+// by a mangled name - the fallback is "no profile", which is every route's behaviour before this.
+static const char *host_exe_name()
+{
+    static char name[128] = { 0 };
+    static bool tried = false;
+    if (tried) return name;
+    tried = true;
+    wchar_t p[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, p, (DWORD)MAX_PATH);
+    if (n == 0 || n >= (DWORD)MAX_PATH) return name;
+    const wchar_t *base = p;
+    for (const wchar_t *q = p; *q != 0; ++q) if (*q == L'\\' || *q == L'/') base = q + 1;
+    unsigned i = 0;
+    for (const wchar_t *q = base; *q != 0 && i + 1u < sizeof name; ++q, ++i)
+    {
+        if (*q < 0x20 || *q > 0x7e) { name[0] = 0; return name; }
+        char c = (char)*q;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        name[i] = c;
+    }
+    name[i] = 0;
+    return name;
+}
 bool game_contract_seen()   // R280k
 {
     if (mgpu::calibrator::game_ngx_init_seen()) return true;
     mgpu::calibrator::table ct;
-    return mgpu::calibrator::read(ct) && ct.have != 0u;
+    // [PUB 2026-12-11] ONLY A DECLARATION COUNTS. A table published by the DX11 tap route states the
+    // description of a field THAT ROUTE IDENTIFIED BY HEURISTIC (evidence 3); treating it as a
+    // contract would stand down the very mechanisms that deliver it (R311's tap hold, R280's extract).
+    // Every provider that predates the field leaves evidence 0 and is filled to 1 by publish_external.
+    return mgpu::calibrator::read(ct) && ct.have != 0u && ct.evidence == 1u;
 }
 // R311. MVecSource: 0 (absent) the path as before; 1 R280's extract, 2 the velocity tap,
 // 3 the zero field - each ALSO on a title with an NGX contract (that is what the key is
@@ -11769,6 +11801,29 @@ namespace
         bool swapguard_said = false;
         unsigned long long mvec_arm_waits = 0;
         unsigned long long mvec_hold = 1800ull;   // R234: MVecHold - frames the arm holds for vectors on a path that has none yet
+        // P3 v2 (2026-12-08): the budget BEFORE this title has ever produced a scene-shaped
+        // render target. Two budgets, because the frame count was never a property of the
+        // title: Sekiro's first candidate arrived at f=5712 in one run and f=1449 in another.
+        unsigned long long mvec_hold_no_scene = 7200ull;
+        // P3 (2026-12-08): THE HOLD'S BUDGET MUST NOT BE SPENT ON FRAMES THAT ARE NOT A SCENE.
+        //
+        // Measured basis, same build, same keys, two Sekiro runs:
+        //   15:36  armed from a MENU. The hold counted every frame from 0, expired at 1800
+        //          ([R227] 15:37:01), gameplay began around f=5000, the first two-channel
+        //          screen-sized render target appeared at f=5831, and the run kept the
+        //          synthetic field while the game's own velocity target sat there unused.
+        //   19:10  armed during a SAVE LOAD. The first target appeared at f=1449, inside the
+        //          budget, and the run carried real vectors for 99.4% of its frames and
+        //          generated frames.
+        // The frame count is therefore not a property of the title but of how long the player
+        // spent in menus. The signal that separates the two is one the census already has:
+        // until a two-channel screen-sized render target has existed at least once, this title
+        // has not rendered a scene that could deliver vectors, and "no vectors yet" is not
+        // evidence about it. So the budget counts from the first such target; a title that
+        // never produces one still expires at MVecHold total frames, exactly as before.
+        unsigned long long mvec_hold_from_scene = 0;
+        unsigned long long mvec_hold_scene_f = 0;      // frame of the first candidate, 0 = none
+        bool mvec_hold_scene_said = false;
         // ---- R336 (0.5.0 discovery): the D3D12 vector hold gets a bound, and a late-DLSS probe ----
         //
         // On D3D12 the R78 hold has no bound (the [R236] line says so): a title that runs
@@ -13114,6 +13169,27 @@ namespace
         if (!ini_slurp(buf, sizeof buf)) return 1800ull;
         const char *k = ini_find(buf, "MVecHold");
         if (k == nullptr) return 1800ull;
+        const long v = atol(k);
+        return (v < 0) ? 0ull : (unsigned long long)v;
+    }
+
+    // P3 v2 (2026-12-08). MVecHoldNoScene = the budget spent BEFORE this title has ever
+    // produced a two-channel screen-sized render target. MVecHold is the budget spent AFTER
+    // it has one, i.e. the wait for the vectors themselves. Absent = 7200 frames (~2 min at
+    // 60 fps). 0 = no bound while no scene has appeared (not recommended: a title that never
+    // renders one would never arm NR at all).
+    //
+    // Why two: measured on Sekiro, same build, 2026-12-08 - the first candidate appeared at
+    // f=5712 in one run and f=1449 in another. One 1800-frame budget expired at f=1800 in the
+    // slow one, so that run spent its whole length on the zero field while the game's own
+    // velocity target sat there from f=5712. The frame count was never a property of the
+    // title; it is how long the player spent in menus.
+    unsigned long long ini_read_mvec_hold_no_scene()
+    {
+        char buf[INI_BYTES];
+        if (!ini_slurp(buf, sizeof buf)) return 7200ull;
+        const char *k = ini_find(buf, "MVecHoldNoScene");
+        if (k == nullptr) return 7200ull;
         const long v = atol(k);
         return (v < 0) ? 0ull : (unsigned long long)v;
     }
@@ -21313,6 +21389,19 @@ void present_screen_state(int &st_out, const char *&l1, const char *&l2)
     }
 }
 
+// 2026-12-20: the screen-size baseline for fsr2_core's multi-view gate. The previous baseline was
+// "largest FSR2 display area this route has seen"; when RE4DLSS owns the main FSR2 chain and only a
+// scope's second view reaches our anchor, that baseline is still 0 and the first view becomes
+// "main". s.width/s.height are the copy source's own extent (the game's output); expose them as
+// atomics so fsr2_core can use the same screen-size rule as RE4DLSS without taking the stream lock.
+static std::atomic<unsigned> g_display_extent_w{0};
+static std::atomic<unsigned> g_display_extent_h{0};
+void display_extent(unsigned &w, unsigned &h)
+{
+    w = g_display_extent_w.load(std::memory_order_relaxed);
+    h = g_display_extent_h.load(std::memory_order_relaxed);
+}
+
 void ui_read(ui_state &out)
 {
     stream_state &s = str();
@@ -22072,6 +22161,63 @@ void stream_note_real_vectors()
                      "already happened as synthetic (an R227 line above), this run keeps it.");
 }
 
+// [PUB 2026-12-11] THE DX11 TAP ROUTE STATING WHAT IT FEEDS - AND SAYING HOW STRONG ITS EVIDENCE IS.
+//
+// THE GAP. This route delivers its guides through the ring (dx11producer -> stream_on_finish_effects),
+// but never stated them to the one table every other provider writes. Measured on Sekiro 2026-12-11:
+//   [XFG][HO] feed source: 600 lookup(s), 0 published table(s)
+//   [R139b] ... declared contract mvec=0x0 | SAME=no table | src=none
+// so the second consumer (XeSS-FG) read `fd.mvscale == nullptr` and fell back to the API default
+// (1,1 = "the vectors are already pixels") on a field the stream itself was scaling by (-1920,-1080).
+// One route, two answers. This entry makes it one.
+//
+// WHY evidence = 3 AND NOT A DECLARATION. The tap picks its target by heuristic ([R254] "the live
+// two-channel target bound in the most frames so far"). Saying that is a contract would flip
+// game_contract_seen() and stand down R311's tap hold and R280's extract - the mechanisms that make
+// this route work at all. So the table says description-only, and game_contract_seen() ignores it.
+//
+// WHAT IS DELIBERATELY NOT PUBLISHED YET: the handles. They already travel the ring, and claiming
+// KEY_MVEC/KEY_DEPTH here would turn this into a second writer for facts the transport already owns
+// (`[R139b] SAME` answers whose field the lane holds). Adding extents waits for the same reason.
+// The scale and the create flags are the two facts NOBODY else states for this route.
+void publish_tap_contract()
+{
+    stream_state &s = str();
+    mgpu::calibrator::table t{};
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        if (s.mvec_mode != 3 || s.mvec_w == 0u || s.mvec_h == 0u) return;
+        if (s.mvec_scale_x == 0.0f || s.mvec_scale_y == 0.0f) return;
+        t.mv_scale_x = s.mvec_scale_x;
+        t.mv_scale_y = s.mvec_scale_y;
+        t.render_w = s.width;  t.render_h = s.height;
+        t.display_w = s.width; t.display_h = s.height;
+        t.sub_w = s.mvec_w;    t.sub_h = s.mvec_h;
+        t.depth_inverted = (s.depth_inverted != 0u) ? 1u : 0u;
+        t.mv_low_res = 0u;      // the tap target is at the render extent on every title measured so far
+        t.mv_jittered = 0u;     // [R257]/[R486]: the field is raw; the jitter is the title's, not applied
+        t.is_hdr = 0u;
+        t.reset = 0u;
+    }
+    t.evidence = 3u;
+    t.have = mgpu::calibrator::KEY_MV_SCALE | mgpu::calibrator::KEY_FLAGS;
+    if (!mgpu::calibrator::publish_external(t, 6u)) return;   // 6 = the DX11 tap route (peer of 1..5)
+    static bool said = false;
+    if (!said)
+    {
+        said = true;
+        char l[520];
+        snprintf(l, sizeof l,
+                 "[MGPU][R139q] TAP CONTRACT published: this route now STATES what it feeds - src=6 "
+                 "(dx11-tap), evidence=3 (description only, NOT a declaration), mvScale=(%.3f, %.3f), "
+                 "render %ux%u, vectors %ux%u, depthInverted=%u, mvLowRes=0, mvJittered=0. game_contract_seen() "
+                 "stays false on purpose: R311's tap hold and R280's extract must keep running on this route.",
+                 (double)t.mv_scale_x, (double)t.mv_scale_y, t.render_w, t.render_h, t.sub_w, t.sub_h,
+                 t.depth_inverted);
+        mgpu::diag::info(l);
+    }
+}
+
 void stream_request()
 {
     // V43. Refuse every arm during a recovery launch - AutoArm, the hotkey,
@@ -22120,6 +22266,7 @@ void stream_request()
     // 38.6 s, TR-11). The arm HOLDS for vectors as on D3D12, bounded by MVecHold
     // frames; the degrade, with the R227 line, happens in the hold itself.
     s.mvec_hold = ini_read_mvec_hold();
+    s.mvec_hold_no_scene = ini_read_mvec_hold_no_scene();   // P3 v2: the budget before a scene exists
     s.mvec_hold_d3d12 = (unsigned long long)ini_read_sr_int("MVecHoldD3D12", 0, 0, 1000000);   // R336
     s.late_probe_on   = (unsigned)ini_read_sr_int("MVecLateProbe", 0, 0, 1);                   // R336
     s.r336_fired = false; s.r336_probe_said = false;
@@ -23929,8 +24076,17 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             s.mvec_mode = 1;
             s.r336_fired = true;
         }
+        // P3 v2 (2026-12-08): WHICH budget decides. No scene-shaped target yet -> the wait for
+        // one is bounded by MVecHoldNoScene (absent = 7200 frames, 0 = unbounded); once one
+        // exists -> the wait for the vectors is bounded by MVecHold (absent = 1800). The zero
+        // field is still the fallback in both cases; what changed is that it no longer fires
+        // before the title has shown it can deliver anything at all.
+        const bool have_scene = (s.mvec_hold_scene_f != 0ull);
+        const unsigned long long hold_budget = have_scene ? s.mvec_hold : s.mvec_hold_no_scene;
+        const unsigned long long hold_spent_n = have_scene ? s.mvec_hold_from_scene : s.mvec_arm_waits;
+        const bool hold_spent = (hold_budget != 0ull) && (hold_spent_n >= hold_budget);
         if (s.mvec_mode == 3 && mvec_handle == 0 && g_no_real_vectors.load(std::memory_order_acquire) &&
-            (s.mvec_arm_waits >= s.mvec_hold || (!mgpu::calibrator::game_ngx_init_seen() && !can_tap)))
+            (hold_spent || (!mgpu::calibrator::game_ngx_init_seen() && !can_tap)))
         {
             // R234 (was R227 at the request): a path that said it has no real
             // vectors, and none arrived within the hold. Synthetic from here.
@@ -23945,12 +24101,21 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                          "[MGPU][R227] MVec=3 requested but this title never initialised NGX (no DLSS contract, R236): "
                          "nothing on this path can deliver real vectors, so there is no hold. Using the synthetic field "
                          "(MVec=1) now. The picture is NR without the game's motion; that is the state, not a fault.");
+            else if (!have_scene)
+                snprintf(nv, sizeof nv,
+                         "[MGPU][R227] MVec=3 requested and MVecHoldNoScene=%llu frame(s) passed with NO two-channel "
+                         "screen-sized render target ever created on this title - it has not rendered a scene that "
+                         "could deliver vectors (%s). Falling back to the synthetic zero field (MVec=1), which is the "
+                         "measured-playable state without motion information. MVecHoldNoScene= sets that budget (0 = "
+                         "unbounded), MVecHold= sets the wait once a scene exists.",
+                         s.mvec_hold_no_scene, g_no_real_vectors_why);
             else
                 snprintf(nv, sizeof nv,
-                         "[MGPU][R227] MVec=3 requested, the arm held %llu frame(s) for the game's vectors and none "
-                         "arrived (%s). Using the synthetic field (MVec=1) for this run. The picture is NR without the "
-                         "game's motion; that is the state, not a fault. MVecHold= in mgpu.ini sets the hold.",
-                         s.mvec_arm_waits, g_no_real_vectors_why);
+                         "[MGPU][R227] MVec=3 requested, the arm held %llu frame(s) since this title's first "
+                         "scene-shaped render target (frame %llu) for the game's vectors and none arrived (%s). Using "
+                         "the synthetic field (MVec=1) for this run. The picture is NR without the game's motion; that "
+                         "is the state, not a fault. MVecHold= in mgpu.ini sets that budget.",
+                         s.mvec_hold_from_scene, s.mvec_hold_scene_f, g_no_real_vectors_why);
             mgpu::diag::warn(nv);
             s.mvec_mode = 1;
         }
@@ -23960,6 +24125,36 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             // candidate is being written, no source yet), the hold does not count: the decision
             // is coming and is bounded by the module's own give-up. A title with no such
             // candidate, a contract title and D3D11 never set this - their hold is as before.
+            // P3 v2 (2026-12-08): TWO BUDGETS, ONE FOR EACH KIND OF WAIT.
+            //
+            // Before this title has ever produced a two-channel screen-sized render target it
+            // has not rendered a scene that could deliver vectors, so the wait is bounded by
+            // MVecHoldNoScene; from the first such target on, by MVecHold. Measured on Sekiro,
+            // same build: the first candidate appeared at f=1449 in one run and f=5712 in
+            // another - one 1800-frame budget expired at f=1800 in the slow one and that run
+            // spent its whole length on the zero field.
+            //
+            // The zero field stays the FALLBACK, as it was: when a budget runs out the arm
+            // degrades to MVec=1 and NR runs with no motion (measured playable, and the author's
+            // own note calls a 0,0 field equivalent in information to no field at all). What is
+            // gone is the case where the fallback fired before the title had shown it could
+            // ever deliver anything else.
+            const unsigned long long scene_f = mgpu::mvec_census::first_candidate_frame();
+            if (scene_f != 0ull)
+            {
+                if (s.mvec_hold_scene_f == 0ull)
+                {
+                    s.mvec_hold_scene_f = scene_f;
+                    char sl[460];
+                    snprintf(sl, sizeof sl,
+                             "[MGPU][R78b] the first two-channel screen-sized render target is frame %llu "
+                             "(%llu frame(s) into the hold). From here the vector wait is bounded by MVecHold=%llu "
+                             "instead of MVecHoldNoScene=%llu.",
+                             scene_f, s.mvec_arm_waits, s.mvec_hold, s.mvec_hold_no_scene);
+                    mgpu::diag::info(sl);
+                }
+                ++s.mvec_hold_from_scene;
+            }
             if (!g_mvec_x_deciding.load(std::memory_order_relaxed)) ++s.mvec_arm_waits;
             s.hold_lane = 2;                      // R146: live, this frame
             if (!s.mvec_arm_logged)
@@ -24072,6 +24267,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
 
         const D3D12_RESOURCE_DESC rd = src->GetDesc();
         s.width = (UINT)rd.Width; s.height = rd.Height; s.format = rd.Format;
+        g_display_extent_w.store((unsigned)rd.Width, std::memory_order_relaxed);
+        g_display_extent_h.store((unsigned)rd.Height, std::memory_order_relaxed);
         UINT rows = 0; UINT64 rowb = 0;
         gdev->GetCopyableFootprints(&rd, 0, 1, 0, &s.fp, &rows, &rowb, &s.payload_bytes);
 
@@ -24633,7 +24830,73 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 char un[16]; ini_read_word("MVecUnits", un, sizeof un);
                 const bool un_from_ini = (un[0] != 0);   // R311f
                 if (un[0] == 0 && (x_on || r311a_first)) { un[0] = 'u'; un[1] = 'v'; un[2] = 0; }
-                const int gx = ui_ini_read("MVecSignX", 1) < 0 ? -1 : 1, gy = ui_ini_read("MVecSignY", 1) < 0 ? -1 : 1;
+                const int gx_ini = ui_ini_read("MVecSignX", 1) < 0 ? -1 : 1, gy_ini = ui_ini_read("MVecSignY", 1) < 0 ? -1 : 1;
+                int gx = gx_ini, gy = gy_ini;
+                // [PROFILE 2026-12-11] THE TITLE'S OWN ROW OUTRANKS WHAT A WARP TEST LEARNED HERE.
+                //
+                // These three values (unit class + two signs) are the ONLY thing that decided whether the
+                // frame generator was told the truth on Sekiro. They normally arrive from mgpu.ini, written
+                // by an earlier R258 verdict - so a launch without them (a fresh install, a reinstall, a
+                // wiped ini) derives 1,1 and the generated frames degenerate to copies. The profile makes
+                // the right answer a property of the title. When the ini disagrees, the line says both and
+                // the profile wins: two sources for one fact is exactly the defect this file keeps filing.
+                {
+                    const mgpu::caprofile::title *pf = mgpu::caprofile::find(host_exe_name());
+                    if (pf != nullptr && pf->units[0] != 0)
+                    {
+                        char ini_units_saved[16];
+                        strcpy_s(ini_units_saved, sizeof ini_units_saved, un);   // what the INI said, before any overwrite
+                        const bool ini_present = (un[0] != 0);
+                        const bool ini_agrees = ini_present && (_stricmp(un, pf->units) == 0) &&
+                                                (gx_ini == ((pf->sign_x < 0) ? -1 : 1)) &&
+                                                (gy_ini == ((pf->sign_y < 0) ? -1 : 1));
+                        // [PROFILE-V 2026-12-12] TWO SOURCES, RANKED BY EVIDENCE - not by who wrote last.
+                        //
+                        // The table now holds Luma's 33 DX11 titles as well as this rig's one measured row.
+                        // A MEASURED row outranks the ini. A row copied from Luma's catalog (verified=0) may
+                        // only FILL A GAP: Luma's numbers are what LUMA believes, and letting them overwrite a
+                        // working ini would flip a title whose field we already measured - BO3 is the example
+                        // (the catalog says px/+x+y for the raw field; this rig measured the SNORM encoding and
+                        // decodes it to uv/-x-y). Same rule as everywhere else in this tree: the stronger
+                        // evidence wins, and a weaker one never silently replaces it.
+                        const bool row_wins = (pf->verified != 0u) || !ini_present;
+                        if (row_wins)
+                        {
+                            strcpy_s(un, sizeof un, pf->units);
+                            gx = (pf->sign_x < 0) ? -1 : 1;
+                            gy = (pf->sign_y < 0) ? -1 : 1;
+                            char pl[820];
+                            snprintf(pl, sizeof pl,
+                                     "[MGPU][R139p] PROFILE MATCH: exe=%s (%s) -> units %s, signs %+d/%+d, mvec fmt %u expected %ux%u, depthInverted=%u%s | "
+                                     "ini said units %s, signs %+d/%+d | depth: %s | camera: %s | from: %s | source: %s",
+                                     pf->exe ? pf->exe : "(exe not named by Luma)", pf->api, pf->units, gx, gy, pf->mvec_fmt, pf->mvec_w, pf->mvec_h,
+                                     pf->depth_inverted, ini_agrees ? "" : " (PROFILE WINS - the ini disagreed)",
+                                     ini_units_saved[0] ? ini_units_saved : "(absent)", gx_ini, gy_ini,
+                                     pf->depth_src, pf->camera, pf->evidence,
+                                     (pf->verified != 0u) ? "MEASURED row" : "Luma declaration (filled a gap)");
+                            mgpu::diag::info(pl);
+                            if (ini_present && !ini_agrees && pf->verified != 0u)
+                                mgpu::diag::warn("[MGPU][R139p] PROFILE vs INI: the MEASURED profile row superseded the ini's "
+                                                 "unit class and signs for this title.");
+                        }
+                        else
+                        {
+                            static bool said_unverified = false;
+                            if (!said_unverified)
+                            {
+                                said_unverified = true;
+                                char pl[620];
+                                snprintf(pl, sizeof pl,
+                                         "[MGPU][R139p] PROFILE ROW PRESENT, NOT USED: title=%s says units %s, signs %+d/%+d, but the ini states "
+                                         "units %s, signs %+d/%+d and this row is UNVERIFIED (Luma's declaration, never measured here). "
+                                         "The ini wins; nothing was changed. from: %s",
+                                         pf->title, pf->units, (pf->sign_x < 0) ? -1 : 1, (pf->sign_y < 0) ? -1 : 1,
+                                         ini_units_saved, gx_ini, gy_ini, pf->evidence);
+                                mgpu::diag::info(pl);
+                            }
+                        }
+                    }
+                }
                 float sx = 0.0f, sy = 0.0f;
                 if (_stricmp(un, "uv") == 0)          { sx = (float)s.width;        sy = (float)s.height; }
                 else if (_stricmp(un, "uvhalf") == 0) { sx = (float)s.width * 0.5f; sy = (float)s.height * 0.5f; }
@@ -27017,20 +27280,29 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                     if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
                     {   // R382 (N01950's [R139b], on the contract path only): which buffer wrote the lane last
                         mgpu::calibrator::table r139{};
-                        const bool r139_have = mgpu::calibrator::read(r139) && (r139.have & mgpu::calibrator::KEY_MVEC) != 0u;
+                        const bool r139_read = mgpu::calibrator::read(r139);
+                        const bool r139_have = r139_read && (r139.have & mgpu::calibrator::KEY_MVEC) != 0u;
                         const unsigned long long r139_decl = r139_have ? r139.mvec : 0ull;
                         // [DF-19 2026-11-25] WHICH PROVIDER THIS CAME FROM. Without it, "declared=0x0" could
                         // not be told apart from "the FSR contract declared it and a DLSS table clobbered it",
                         // and that ambiguity cost two wrong conclusions in one evening.
+                        // [PUB 2026-12-11] 5 and 6 added: the RE Scene provider was ALREADY publishing and this
+                        // line called it "none"; 6 is the DX11 tap route's description-only table (evidence 3).
                         const char *r139_src = (r139.src == 1u) ? "ngx" : (r139.src == 2u) ? "ffx"
-                                             : (r139.src == 3u) ? "pass-hash" : (r139.src == 4u) ? "fsr2-api" : "none";
+                                             : (r139.src == 3u) ? "pass-hash" : (r139.src == 4u) ? "fsr2-api"
+                                             : (r139.src == 5u) ? "re-scene" : (r139.src == 6u) ? "dx11-tap" : "none";
+                        // [PUB 2026-12-11] "no table" and "a table that carries no mvec" are different states and
+                        // used to print the same word. The second is what the dx11-tap route publishes on purpose.
                         const unsigned long long r139_last = s.mvec_last_src.load(std::memory_order_relaxed);
+                        const char *r139_same = !r139_read ? "no table"
+                                             : (!r139_have ? "table has no MVEC"
+                                                           : ((r139_decl == r139_last) ? "yes" : "NO"));
                         char bl[520];
                         snprintf(bl, sizeof bl,
-                                 "[MGPU][R139b] MVEC SOURCES: last-copy-src=0x%llx | declared contract mvec=0x%llx | SAME=%s | src=%s (1 ngx, 2 ffx, 3 pass-hash, 4 fsr2-api, 0 none). NO means "
+                                 "[MGPU][R139b] MVEC SOURCES: last-copy-src=0x%llx | declared contract mvec=0x%llx | SAME=%s | src=%s (1 ngx, 2 ffx, 3 pass-hash, 4 fsr2-api, 5 re-scene, 6 dx11-tap, 0 none) | evidence=%u (1 declared, 2 profile, 3 runtime fallback). NO means "
                                  "the lane's last writer is not the field the game handed its upscaler: another route copied "
                                  "after the contract copy in the same frame.",
-                                 r139_last, r139_decl, (r139_decl == 0ull) ? "no table" : ((r139_decl == r139_last) ? "yes" : "NO"), r139_src);
+                                 r139_last, r139_decl, r139_same, r139_src, (unsigned)r139.evidence);
                         mgpu::diag::info(bl);
                     }
 

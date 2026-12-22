@@ -116,6 +116,9 @@ src/fsr2_profile.cpp          # S3: the FfxProfile selector (FfxProfile=re4|di2;
     # R253: motion-vector census for D3D11 titles (DX11_CONTRACT_LEDGER.md section 13).
     # Observe-only, OFF unless MVecCensus=1; registers its own ReShade events.
     src/mvec_census.cpp
+    # [LUMA-PUB 2026-12-12] the LUMA publisher, step 1: identification only (LumaId=1,
+    # read-only). A peer of the five existing publishers; writes nothing yet.
+    src/luma_provider.cpp
     # R279: TexCensus=1 instrument (remove with the file pair when done)
     src/tex_census.cpp
     # R280: the virtual velocity target for D3D12 titles without an NGX contract (MVEC_D3D12_LEDGER.md)

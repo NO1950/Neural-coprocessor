@@ -54,6 +54,7 @@
 
 #include <reshade.hpp>          // the ImGui wrappers (function table), as everywhere else
 #include "gpu1_context.hpp"     // ui_ini_read / ui_ini_write / ui_nrs_* / ui_read
+#include "t119_keys.hpp"      // T1.1: set_frame_cap, the live half of the fps cap
 #include "residual.hpp"         // R364: residual::carries for the live Residual / Native row
 #include "nrhdr.hpp"            // 2026-12-05: the scRGB bridge's live white point
 #include "fg_map.hpp"           // R330: frame-generation mode/keep are live only through fgmap
@@ -671,9 +672,15 @@ namespace mgpu::psimple
             int v = mgpu::gpu1::ui_ini_read("FrameCap", 0);
             ImGui::SetNextItemWidth(150.0f);
             if (ImGui::SliderInt("##capfps", &v, 0, 240, (v == 0) ? "off" : "%d"))
+            {
+                // [2026-12-08] the live setter too, exactly as the full panel does (dllmain.cpp:2019/2027):
+                // writing the file alone only took effect on the next launch, so the two panels behaved
+                // differently for the same key.
+                mgpu::t119::set_frame_cap(v);
                 (void)mgpu::gpu1::ui_ini_write("FrameCap", v);
+            }
             ImGui::SameLine();
-            if (ImGui::SmallButton(L("ui.turn_off", "off", "cap_zero").c_str())) (void)mgpu::gpu1::ui_ini_write("FrameCap", 0);
+            if (ImGui::SmallButton(L("ui.turn_off", "off", "cap_zero").c_str())) { mgpu::t119::set_frame_cap(0); (void)mgpu::gpu1::ui_ini_write("FrameCap", 0); }
         }
 
         void row_colour16()

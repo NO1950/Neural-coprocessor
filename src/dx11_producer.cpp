@@ -12,6 +12,7 @@
 #include "diag.hpp"
 #include "adapter.hpp"
 #include "gpu1_context.hpp"
+#include "t119_keys.hpp"   // T1.1: the FrameCap clock, shared with the D3D12 present hook
 #include "mgpu_ini_parser.hpp"
 
 namespace mgpu::dx11producer
@@ -22,6 +23,25 @@ std::atomic<int> g_mode{0};                 // 0 off, 1 on
 std::atomic<bool> g_inited{false};
 bool g_ready = false, g_failed = false;
 unsigned g_w = 0, g_h = 0, g_fmt = 0;
+
+// [MVEC-DECODE 2026-12-11] WHICH ENCODING THE TAP MUST INVERT BEFORE TRANSPORT.
+//
+// The tap hands the title's velocity target over bit for bit, and that is right for a field
+// that IS a linear pixel delta. Some titles encode it. Black Ops III's motionvectors shader
+// (motionvectors_0xB8A51615.ps_5_0.hlsl:151-159) writes
+//     |mv| <= 10 px :  e = |mv| * 0.05            (e in [0, 0.5])
+//     10 < |mv| <= 40 : e = 0.5 + (|mv| - 10)/60  (e in [0.5, 1])
+// with the sign kept, into R16G16_SNORM. No scalar MVecScale can invert that: the scale that
+// is right at e = 0.5 is 20, the one that is right at e = 1 is 40. The 2026-12-11 arm used
+// MVecScale = -20, which is exact only below 10 px and 2x short above - a title constant in a
+// generic knob, and an approximation presented as a fix.
+//
+// This is the structural form: the ENCODING is declared by name in the ini (MVecDecode=sn16),
+// the inverse runs in the pixel pass that already existed here for format conversion, and the
+// transport keeps transporting. The lane carries UV (decoded pixels / extent), so the title's
+// own unit and sign declaration (MVecUnits / MVecSignX/Y) still applies unchanged.
+enum class mvec_decode { none, sn16 };
+mvec_decode g_mvec_decode = mvec_decode::none;
 
 // ---- D3D11 side (the game's device; not owned) ----
 ID3D11Device *g_dev11 = nullptr;
@@ -50,6 +70,50 @@ unsigned long long g_value = 0;             // shared fence: D3D11 signals, D3D1
 unsigned long long g_done_value = 0;
 unsigned long long g_frames = 0, g_depth_frames = 0, g_depth_remakes = 0, g_waits = 0;
 unsigned long long g_mvec_frames = 0, g_mvec_remakes = 0;   // R232
+
+// [COPY-COST 2026-12-12] READ-ONLY TIMING OF THE FOUR CALLS THE GAME THREAD PAYS FOR EVERY FRAME.
+//
+// Everything measured so far (20 fps with both cards near 20 %, allocator waits 0, a link that
+// trained to Gen5 during the slow phase) says the frame time is spent WAITING, not computing -
+// but not on what. The one thing nobody has measured is how long the three CopyResource calls
+// and the fence Signal themselves take ON THE CALLING THREAD: a D3D11 copy from a bitblt-model
+// swapchain backbuffer, or into a cross-adapter shared texture, may block the caller until the
+// GPU is idle, and that stall is invisible to a GPU utilisation counter. QPC around the calls,
+// nothing else changed; one line every 600 frames.
+long long g_qpc_freq = 0;
+double g_cc_sum[4] = {};      // 0 colour, 1 depth, 2 vectors, 3 the whole block
+double g_cc_max[4] = {};
+unsigned long long g_cc_n = 0;
+
+long long qpc_now()
+{
+    if (g_qpc_freq == 0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpc_freq = f.QuadPart; }
+    LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart;
+}
+void cc_add(int i, long long a, long long b)
+{
+    if (b <= a || g_qpc_freq <= 0) return;
+    const double ms = (double)(b - a) * 1000.0 / (double)g_qpc_freq;
+    g_cc_sum[i] += ms;
+    if (ms > g_cc_max[i]) g_cc_max[i] = ms;
+}
+void cc_report(long long block_a, long long block_b)
+{
+    cc_add(3, block_a, block_b);
+    if (++g_cc_n < 600ull) return;
+    char l[420];
+    snprintf(l, sizeof l,
+             "[MGPU][DX11P] COPY COST (CPU time inside the calls, read-only): colour mean=%.2f max=%.2f ms | "
+             "depth mean=%.2f max=%.2f | vectors mean=%.2f max=%.2f | whole finish_effects mean=%.2f max=%.2f | "
+             "over %llu frame(s)",
+             g_cc_sum[0] / (double)g_cc_n, g_cc_max[0],
+             g_cc_sum[1] / (double)g_cc_n, g_cc_max[1],
+             g_cc_sum[2] / (double)g_cc_n, g_cc_max[2],
+             g_cc_sum[3] / (double)g_cc_n, g_cc_max[3], g_cc_n);
+    mgpu::diag::info(l);
+    for (int i = 0; i < 4; ++i) { g_cc_sum[i] = 0.0; g_cc_max[i] = 0.0; }
+    g_cc_n = 0ull;
+}
 unsigned long long g_wait_ms_total = 0;
 
 template <class T> void rel(T *&p) { if (p != nullptr) { p->Release(); p = nullptr; } }
@@ -83,6 +147,13 @@ int read_key()
     if (got > mgpu::config::MAX_BYTES) return 0;
     buf[got] = '\0';
     const char *v = mgpu::config::find(buf, got, "DX11");
+    // [MVEC-DECODE 2026-12-11] the encoding is a NAMED declaration, not a scale. An absent or
+    // unknown value leaves the field untouched (the historical behaviour, bit for bit).
+    const char *dec = mgpu::config::find(buf, got, "MVecDecode");
+    if (dec != nullptr &&
+        (dec[0] == 's' || dec[0] == 'S') && (dec[1] == 'n' || dec[1] == 'N') &&
+        dec[2] == '1' && dec[3] == '6')
+        g_mvec_decode = mvec_decode::sn16;
     return (v != nullptr && *v == '1') ? 1 : 0;
 }
 
@@ -430,6 +501,14 @@ unsigned float_view_of(unsigned f)
 
 bool cv_shaders()
 {
+    // [MVEC-DECODE 2026-12-11] the decode pass bakes the extent into its source (its output is
+    // UV), so an extent change must recompile; the copy path is extent-free.
+    static unsigned cv_extent[2] = { 0u, 0u };
+    if (g_mvec_decode != mvec_decode::none && (cv_extent[0] != g_mw || cv_extent[1] != g_mh))
+    {
+        rel(g_cv_ps); rel(g_cv_vs); g_cv_src = nullptr;
+        g_cv_shaders_tried = false;
+    }
     if (g_cv_vs != nullptr && g_cv_ps != nullptr) return true;
     if (g_cv_shaders_tried) return false;
     g_cv_shaders_tried = true;
@@ -442,19 +521,47 @@ bool cv_shaders()
         "float4 main(uint id : SV_VertexID) : SV_Position {"
         " float2 p = float2((id << 1) & 2, id & 2);"
         " return float4(p * float2(2, -2) + float2(-1, 1), 0, 1); }";
-    static const char PS[] =
-        "Texture2D<float4> src : register(t0);"
-        "float4 main(float4 pos : SV_Position) : SV_Target {"
-        " return float4(src.Load(int3((int2)pos.xy, 0)).xy, 0, 0); }";
+    // [DECODE VERIFIED 2026-12-12] THIS INVERSE IS THE GAME'S OWN, NOT LUMA'S.
+    //
+    // The authority is the shader the TITLE uses to read this texture back - aa_t2x_0xD9288CF8.ps_5_0.hlsl
+    // (Luma shader folder), lines 335-340:
+    //     _193 = e - 0.5;
+    //     x    = clamp(2*_193, 0, 1) * 30.0 + min(2*e, 1.0) * 10.0;
+    //     x    = (e >= 0) ? x : -x;
+    // i.e. x = 20e below 0.5, x = 10 + (e-0.5)*60 from 0.5 to 1.0 (saturating at 40 px), sign kept.
+    // That is exactly `a * 20 / 10 + (a - 0.5) * 60` below. Its lines 343-344 then convert pixels to UV
+    // with *1/extent - the same arithmetic as this lane (UV value, extent as the declared scale).
+    //
+    // Luma's Luma_CoDBO3_LinearizeVelocity.hlsl states the same inverse; the raw shader dump in that
+    // folder has the encoder's two clamp lines COMMENTED OUT, which would make the encode disagree with
+    // the game's own decoder. The decoder is the authority for reading the field, so the decoder's form
+    // is what this pass implements. Cross-checked 2026-12-12 against the title's own T2x shader.
+    char ps_src[640];
+    if (g_mvec_decode == mvec_decode::sn16)
+        snprintf(ps_src, sizeof ps_src,
+                 "Texture2D<float4> src : register(t0);"
+                 "float2 dec_(float2 e) { float2 s = sign(e), a = abs(e);"
+                 " return s * (a <= 0.5 ? a * 20.0 : 10.0 + (a - 0.5) * 60.0); }"
+                 "float4 main(float4 pos : SV_Position) : SV_Target {"
+                 " float2 e = src.Load(int3((int2)pos.xy, 0)).xy;"
+                 " float2 p = dec_(e);"                                  // the title's pixels, cur - prev
+                 " return float4(p * float2(1.0 / %.1f, 1.0 / %.1f), 0, 0); }",
+                 (double)g_mw, (double)g_mh);
+    else
+        snprintf(ps_src, sizeof ps_src,
+                 "Texture2D<float4> src : register(t0);"
+                 "float4 main(float4 pos : SV_Position) : SV_Target {"
+                 " return float4(src.Load(int3((int2)pos.xy, 0)).xy, 0, 0); }");
     ID3DBlob *b = nullptr, *e = nullptr;
     HRESULT hr = compile(VS, sizeof VS - 1, "mgpu_cv_vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &b, &e);
     if (SUCCEEDED(hr)) hr = g_dev11->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_cv_vs);
     if (b) b->Release(); if (e) e->Release(); b = e = nullptr;
     if (FAILED(hr)) { note_absent("mvec", "typed copy vertex shader (vs_5_0)", hr); return false; }
-    hr = compile(PS, sizeof PS - 1, "mgpu_cv_ps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &b, &e);
+    hr = compile(ps_src, strlen(ps_src), "mgpu_cv_ps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &b, &e);
     if (SUCCEEDED(hr)) hr = g_dev11->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_cv_ps);
     if (b) b->Release(); if (e) e->Release();
     if (FAILED(hr)) { note_absent("mvec", "typed copy pixel shader (ps_5_0)", hr); rel(g_cv_vs); return false; }
+    cv_extent[0] = g_mw; cv_extent[1] = g_mh;
     return true;
 }
 
@@ -540,6 +647,30 @@ bool ensure_mvec(ID3D11Texture2D *src)
     g_mw = d.Width; g_mh = d.Height; g_mfmt = (unsigned)d.Format;
     cv_release(); g_mvec_converted = false;
     bool tl = false;
+    // [MVEC-DECODE 2026-12-11] THE DECLARED ENCODING IS INVERTED ON THE GAME'S DEVICE.
+    // Same format, so the lane's size/format/pitch do not change and the stream sees no
+    // difference in shape; only the numbers become the title's pixels instead of its code.
+    // The pass writes UV (pixels / extent); unit and sign stay in the ini, so no scalar
+    // MVecScale has to encode a title fact.
+    if (g_mvec_decode != mvec_decode::none)
+    {
+        if (!make_shared_tex(g_mw, g_mh, g_mfmt, &g_mvec11, &g_mvec_h, &g_mvec12, "mvec-decoded", false, &tl) || tl)
+        {
+            mgpu::diag::warn("[MGPU][DX11P] vectors: MVecDecode asks for a decode pass but the decoded carrier "
+                             "could not be shared - vectors ABSENT for this session.");
+            g_mvec_refused = true; return false;
+        }
+        if (!cv_shaders()) { g_mvec_refused = true; return false; }
+        g_mvec_converted = true;
+        char c[420];
+        snprintf(c, sizeof c, "[MGPU][DX11P] vectors: DECODED (MVecDecode=sn16) on the game's device: fmt=%u %ux%u, "
+                              "piecewise 16-bit SNorm inverse (e*20 below 0.5, 10+(e-0.5)*60 above) -> UV, one pixel "
+                              "pass per evaluate. The lane's format/size are unchanged; MVecUnits/MVecSign declare "
+                              "the unit. NO scalar scale is used to express the encoding.",
+                 g_mfmt, g_mw, g_mh);
+        mgpu::diag::info(c);
+        return true;
+    }
     if (!make_shared_tex(g_mw, g_mh, g_mfmt, &g_mvec11, &g_mvec_h, &g_mvec12, "mvec", false, &tl))
     {
         // R237: the game's format will not share here. The carrier the census
@@ -597,6 +728,12 @@ void init(void *device, void *swapchain, unsigned width, unsigned height, unsign
     if (!g_inited.compare_exchange_strong(expect, true, std::memory_order_acq_rel)) return;
     (void)swapchain;
     if (read_key() != 1) return;
+    if (g_mvec_decode == mvec_decode::sn16)
+        mgpu::diag::info("[MGPU][DX11P] MVecDecode=sn16: the velocity target carries the title's piecewise 16-bit "
+                         "SNorm encoding, not a linear pixel delta (|mv|<=10 px -> e=|mv|*0.05, 10..40 px -> "
+                         "e=0.5+(|mv|-10)/60). It is inverted in one pixel pass on the game's device before "
+                         "transport, same format and size; the lane carries UV and MVecUnits/MVecSign declare the "
+                         "unit. Absent or unknown = the field is transported bit for bit, as before.");
     if (device == nullptr || width == 0 || height == 0) { fail("init: no D3D11 device or an empty chain", E_INVALIDARG); return; }
     g_dev11 = reinterpret_cast<ID3D11Device *>(device);
     g_w = width; g_h = height; g_fmt = dxgi_format;
@@ -638,8 +775,10 @@ void on_mvec(void *context, void *resource)
     if (ensure_mvec(tex))
     {
         bool ok = true;
+        const long long t0 = qpc_now();
         if (g_mvec_converted) ok = cv_run(ctx, res, g_mfmt);
         else ctx->CopyResource(g_mvec11, res);
+        cc_add(2, t0, qpc_now());
         if (ok) g_mvec_fresh = true;
         if (ok)
         if (g_mvec_frames++ == 0ull) mgpu::gpu1::stream_note_real_vectors();   // R232: clears R227's degrade
@@ -651,16 +790,50 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
 {
     if (!on() || !g_ready || g_failed) return;
     if (context == nullptr || back_buffer == nullptr) return;
+
+    // T1.1 (2026-12-08): THE GAME'S FRAME CAP, FOR D3D11 TITLES.
+    //
+    // dllmain's cap hook sits behind `queue == nullptr`, and a D3D11 title has no D3D12 queue, so
+    // before this line the panel's FrameCap was a no-op on every DX11 title (measured: Sekiro,
+    // FrameCap=30 written to mgpu.ini:1099, ~50 fps on screen, and the ini value was the only
+    // evidence the control had been touched). finish_effects is the last point before the game's
+    // Present, which is where the D3D12 path sleeps too, so the wait belongs here and nowhere else.
+    //
+    // The clock is t119_keys::cap_pace's one copy; the value is the same live one the panel sets.
+    if (mgpu::t119::frame_cap() >= 20)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            char l[280];
+            snprintf(l, sizeof l,
+                     "[MGPU][T1.1] FrameCap=%d: paced here, in the DX11 producer's finish_effects, one sleep "
+                     "before the game's Present (this title has no D3D12 present path).",
+                     mgpu::t119::frame_cap());
+            mgpu::diag::info(l);
+        }
+        mgpu::t119::cap_pace();
+        mgpu::t119::note_cap_paced();   // T1.1: this session paced a frame here, so dllmain must not warn
+    }
+
     ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(context);
     ID3D11Texture2D *bb = reinterpret_cast<ID3D11Texture2D *>(back_buffer);
     ID3D11Texture2D *tap = reinterpret_cast<ID3D11Texture2D *>(depth);
 
     // ---- D3D11: the copies and the signal, on the game's own context ----
-    ctx->CopyResource(g_color11, bb);
+    const long long block0 = qpc_now();
+    {
+        const long long c0 = qpc_now();
+        ctx->CopyResource(g_color11, bb);
+        cc_add(0, c0, qpc_now());
+    }
     bool have_depth = false;
     if (tap != nullptr && ensure_depth(tap))
     {
+        const long long d0 = qpc_now();
         ctx->CopyResource(g_depth11, tap);
+        cc_add(1, d0, qpc_now());
         have_depth = true;
         ++g_depth_frames;
     }
@@ -677,6 +850,7 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     hr = ctx4->Signal(g_fence11, g_value);
     ctx4->Release();
     if (FAILED(hr)) { fail("ID3D11DeviceContext4::Signal", hr); return; }
+    cc_report(block0, qpc_now());   // [COPY-COST] the D3D11 half of the frame, once every 600
 
     // ---- D3D12: our queue waits for those copies ON THE GPU, then the
     //      existing producer records its copies into the ring slot ----

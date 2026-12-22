@@ -945,6 +945,10 @@ void capture(const NVSDK_NGX_Parameter *p, bool from_fg = false)
     // counted but never published. The counters keep counting it: [R381]'s fg_captures and scene_nonfg depend
     // on the increment below, not on this store.
     t.src = 1u;
+    // [PUB 2026-12-11] THE NGX ROUTE WRITES store_table DIRECTLY, so the default that publish_external
+    // fills in does not reach it. This is the game's own evaluate - a declaration - and game_contract_seen()
+    // now asks for exactly that (evidence 1); leaving it 0 would read every NGX title as having no contract.
+    t.evidence = 1u;
     if (!from_fg) store_table(t);
 
     // R283: which thread evaluates the game's scene. One thread-id read and
@@ -3254,6 +3258,11 @@ bool publish_external(table t, unsigned char src)
     // provider that actually drove this frame's guides; labelling it lets [R139b] and any future
     // consumer tell it apart from a DLSS evaluate's table.
     t.src = src;   // 2 = FFX upscale dispatch, 3 = the RE4 pass-hash route (F3), 4 = the legacy FSR2 API / AOB route (M3)
+    // [PUB 2026-12-11] A CALLER THAT DOES NOT SAY HOW STRONG ITS EVIDENCE IS IS A DECLARATION: every
+    // route that predates this field hands over something the game itself stated, and filling 1 here
+    // is what keeps every one of them byte-for-byte the behaviour it had before the field existed.
+    // The DX11 tap route sets 3 explicitly and game_contract_seen() ignores anything below 1.
+    if (t.evidence == 0u) t.evidence = 1u;
     store_table(t);
     g_captures.fetch_add(1, std::memory_order_relaxed);
     return true;

@@ -76,6 +76,20 @@ struct table
     // from a DLSS call, src=ffx the FSR call, src=5 the RE Engine's own Scene layer.
     unsigned char src;   // 0 unknown
 
+    // [PUB 2026-12-11] HOW STRONG THIS TABLE'S EVIDENCE IS - a different question from `src`.
+    //
+    // Every provider that existed before this field publishes something the GAME handed over or
+    // declared: an NGX/FFX call, an FSR2 pass chain, the RE Engine's Scene layer. A route that
+    // IDENTIFIES the guides by heuristic (the DX11 census tap) can state the same description
+    // without claiming to be a declaration - and it must not claim it, because game_contract_seen()
+    // decides whether the bridge second-guesses a title's own vectors (R280/R311: on a contract
+    // title the tap and the extract route stand down).
+    //   1 = declared, or located on the game's own pipeline (every provider that predates this field)
+    //   2 = a per-title profile of ours (LUMA/RE-style identification - not built yet)
+    //   3 = a runtime fallback (the DX11 tap): description only, never a contract
+    // publish_external() fills 1 when a caller leaves it 0, so no existing route changes behaviour.
+    unsigned char evidence;   // 0 unknown
+
 
     // Motion vector units. The question R83 through R100 kept guessing at.
     float mv_scale_x;
