@@ -1,26 +1,51 @@
-# Neural Coprocessor / MGPU Bridge (clean-060 maintenance build: manual End arm · live upscaler switching)
+# Neural Coprocessor / MGPU Bridge (clean-060 architecture overhaul: contract owner · one GuideRecord · manual End arm)
 
 **Run DLSS Neural Rendering on a second GPU while the first GPU renders the game.**
 
 **English** | **[简体中文](README.md)**
 
-![release](https://img.shields.io/badge/release-manual--arm--20261224-orange)
+![release](https://img.shields.io/badge/release-clean--060--20261224-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 **[Download](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[简体中文](README.md)** · **[2026-12-24 update](docs/UPDATE_20261224_ZH.md)** · **[HDR note](#hdr-support-matrix)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default branch `pr/060-xess-fg`). The current build is **clean-060 + contract owner / manual End OFF/ON + clock-free fresh arm**. The author is Marcelo Guibout; XeSS-FG, the depth/vector lanes, window/panel, HDR, FSR2→DLSS, REFramework integration, the contract ledger and the current arm/guide lifetime are maintained by NO1950. MIT license.
+This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default branch `pr/060-xess-fg`). The current build is the **clean-060 architecture overhaul: unified adapter selection, a single-writer contract owner, a Seal v4 frame ledger and one shared NR/XeFG GuideRecord, finished with manual End + clock-free fresh arm**. The author is Marcelo Guibout; XeSS-FG, the depth/vector lanes, window/panel, HDR, FSR2→DLSS, REFramework integration, the contract ledger and the current arm/guide lifetime are maintained by NO1950. MIT license.
 
 > **Download / releases:** <https://github.com/NO1950/Neural-coprocessor/releases>
 >
 > **Latest build:** **`2,254,336 B / B7AAB360…809D52 / 2026-12-24 06:49:42`**
 >
-> Packages: `MGPU_Bridge_pack_20261224_full.zip` (278,077,845 B / 43 files, full) / `MGPU_Bridge_pack_20261224_lite.zip` (14,855,552 B / 27 files, lite, no large third-party runtimes).
+> Packages: `MGPU_Bridge_pack_20261224_full.zip` (278,088,940 B / 43 files, full) / `MGPU_Bridge_pack_20261224_lite.zip` (14,865,952 B / 27 files, lite, no large third-party runtimes).
 
 ---
 
-## 2026-12-24 — Manual End arm; change upscaler quality in-game without restarting
+## 2026-12-24 — clean-060 architecture overhaul: the big picture
+
+**This is not just a "manual arm" patch.** clean-060 turns the main path from "several publishers merge into one table; each consumer reads its own view; timeouts guess the arm" into **one chain: adapter selection → contract owner → same-frame capture → one frame ledger → one GuideRecord → NR/XeFG consumers**. **Manual End + clock-free fresh arm is only the final hand-back of the re-arm control to the player.** The layers:
+
+| Layer | Before | Clean-060 |
+|---|---|---|
+| **Selection / card identity** | output count, display ownership, names, preferences and single-candidate shortcuts | Game's real D3D device LUID + physical identity only: R = actual render GPU (any vendor); N = the other physical NVIDIA that can host the current NR backend; displays do not decide. Optional `mgpu.selection.ini` BDF override. 88-check policy tests + fault injection; CP2077 auto and manual runs; AMD/Intel render + three-GPU only policy-tested. |
+| **Contract ledger / single writer** | several publishers merged into `calibrator::table` in one frame; stale owner/instance/geometry, tables and handles could survive; | New `contract_owner.hpp`: one accepted owner per stream/epoch; table carries epoch/commit/instance/provenance; owner/instance/geometry change → `EPOCH LOST`, no automatic source switch, no tap/census/carry fallback. Epoch starts at request; sizing/arm waits for a bound owner's current declared handle/geometry; `R103` clears override on pending/lost; tombstones; late contracts refused. Strict depth/MV are a same-frame pair: missing/failed/refused/foreign handle → whole pair withheld with a named reason. |
+| **Frame ledger / one transport** | fields/flags spread across seal, old `g_xfg_guides`, `xfg_frame_meta`, `g_pipe_snap` views; | **Seal v4 (512 B stride) transport record**: owner/epoch/commit/pair + colour/depth/MV extents/formats/states/handles + optional jitter/mvscale/camera, over the shared heap/fence; `OWNER FRAME complete/reason/pair`; `R63`/`R78`/`R139b` reconcile. Removed old XeFG atomic staging/seqlock/snapshot views (11C8). New `R188` depth churn, `R825` publication-ticket freshness, `R486d` provenance labels, A0/A1 field trace (A1 opt-in pilot). |
+| **One GuideRecord for both consumers** | NR read GPU1 local flags + live table; XeFG read its own snapshot; two authorities; | Per-frame `xfg_guide_record` (16-deep ring): GPU1 unpack writes the **raw half** (independent of XeFG handover); next poll `seal_consume` merges seal v4 owner/epoch/commit/pair + optional jitter/mvscale/camera and finalizes. **NR reads only the raw half of the same record** (not local `*_slot_valid`/`r331_*`), **XeFG tags only the delayed finalized record**. `[GUIDE][NR]` reports lookups/seen/raw/bound/handle_disagree. NR optional jitter/mvscale/reset still use live table; camera still has no frame identity — stated boundaries. |
+| **Guide lifetime / Pipe=2** | double-buffered guide textures could be overwritten by the CopyQueue f+1 prefetch before tag; | `Pipe=2` timing preserved; with Pipe=2 + XFG handover, **cancel the f+1 CopyQueue lookahead** (normal/LateLatch/latch), keep current-frame CQ unpack; `[GUIDE][LIFE] skipped_fplus1_prefetch`. 6001 run: skipped=9001 pipe=2, `R78u cq calls=8928 = inline=8928`, R63/R78 normal, tags9001 fails0. Cost (lost overlap/rhythm) not causally measured with a display-layer meter; flip queue work is paused, not implemented. |
+| **Arm / epoch lifecycle** | AutoArm 600 frames + 3 s idle; strict `240 pending→no-contract`, first-frame lock, `STABLE_NEED=240`, `DepthHoldMax`/`MVecHold*` automatic fallbacks; no-contract by timeout; | Manual **End** default (`ArmMode=manual`), End OFF/ON latch + **clock-free fresh arm**: startup OFF shows native game; ON waits for accepted owner/depth/MVec with no timeout (End cancels); OFF drains and `stream_release(true)` frees arm-scoped resources while keeping device/present/XFG handover; ON rebuilds NGX features (reusing the process NGX session, destroying old params), transport/NR, then arms at the new geometry; XFG re-enables on the first guided present. Strict paths no longer change route on 240/STABLE/DepthHold/MVecHold timers; no-contract only by explicit legacy config; pending never auto-locks no-contract. |
+| **External scene notifications / request sources** | panel START NOW and REFramework `mgpu_re_arm_now()` shared `ui_request_arm()`, so manual mode could be armed by an external scene notice on the menu/temporary geometry; | Split panel `ui_request_panel_arm()` from external `ui_request_arm()`; manual ignores external (logged once); only `ArmMode=auto` accepts it. `re_provider` logs the external source. Fixes RE4 menu auto-arm → 1920→2560 `EPOCH LOST` / initial flash. |
+| **Multi-contract / recognition expansion** | NGX/FFX/FSR2/legacy + RE Scene as guide owner, but Ffx B-chain and RE provider both published; A3 low-res Scene view could poison the owner; TAA/LUMA only tap/heuristics; | RE Scene `src=5` is a guide owner; when B chain is the sole owner (`FfxBackend=1`/`FfxReplace=2` and chain armed) RE provider no longer publishes a second table; RE4/A3-only secondary Scene view is rejected against the main view baseline; RE4 second FSR2 view is rejected by stream output screen area. **LUMA/TAA are WIP identification extensions**: `LumaId=1` read-only shader/binding ID (publishes nothing); `TaaProfile=re2` A2 identifies/logs only (`publish=0`, not an owner); `mvec_census` RT/CB/camera checks and `dx11_producer` changes are groundwork for the DX11/TAA no-contract path. **TAA A2/LUMA are not contract owners yet; no-contract TAA requires explicit legacy config (`DepthContract=0`, `DepthSource=0`, etc.); no automatic no-contract fallback.** |
+| **Diagnostics / tests / cleanup** | counters not reconciled; old `g_xfg_guides`/frame_meta/pipe_snap views still present; no unified owner frames/negatives; | `OWNER FRAME` + reason enum, `OWNER REQUEST/BOUND/LOST`, `EPOCH LOST`; `ContractFault=depth/mv` negatives live-tested on FF7 FSR/FFX (no arm/no publish/whole pair withheld); `R825` freshness (publication ticket, Reset consumed once); `R188` churn; `R486d` CONTRACT/COPY label fix; CQ/guide lifetime counters. 11 offline exes exit0 (owner rearm 390 checks, pending97, A3 96, fix2 92, base85, selection88, aob/camera/ffx guards PASS, legacy adapter/panel exit0); owner fault injection exit1. |
+
+### Design rules now in force
+
+- **One chain, four things**: real render GPU R → the game's actual contract declaration → fields captured for the same frame → one transport/ledger → NR and XeFG on GPU1 read the same read-only view → existing present chain. No new generic FrameAuthority class framework; keep ReShade add-on, GPU0 staging, shared heap, seal/fence and the existing present chain.
+- **One frame, one writer per role, one publication, two consumers read the same data**: depth/MV/colour each have exactly one source; the producer decides whether a frame is committed; consumers only do their API adaptation and memory/sync safety checks, not another vote or field patch.
+- **Same-frame proof**: not "latest evaluate", "last frame still warm" or "zero field looks still"; accepted fresh table + actually landed handle/copy + owner/epoch/commit/pair. Missing required fields withhold the whole pair; optional jitter/camera absence does not veto or fabricate.
+- **Policy upstream; clocks do not guess routes**: selection, owner, route, completeness and commit are decided before consumers; strict routes change only by events (owner/epoch/declaration/End), not 240 frames, 3 s, 600 frames or "no table yet".
+
+---
+
+## User-visible behaviour (the last step): manual End arm; live quality/RT changes
 
 **In one line:** the bridge no longer arms itself. Start the game, enter gameplay, press **End** to arm. To change DLSS/FSR quality, FSR mode or RT in-game, press **End OFF → End ON** for a fresh arm on the new owner/geometry — no game restart.
 
@@ -40,7 +65,7 @@ Changing DLSS/FSR quality, FSR mode or RT changes the declared owner's instance/
 - Not covered: changes to the actual display resolution/fullscreen mode that rebuild the app swapchain; use a restart or a chain re-arm for those.
 - RE4 5892 evidence: 4 End OFF/ON cycles, 5 arms, 4 NGX-session reuses, 10 `CreateFeature Success`, 4 `DestroyParameters Success`, 5 XFG generation enables; final `OWNER FRAME complete=yes pair=both`, `XFG GUIDE pair=1`, `tags=4201 fails=0`.
 
-### Other changes in this build
+### More runtime details
 
 - **Contract owner ledger:** under strict config (`DepthContract=1` or `DepthSource=1/4`) each stream/epoch binds one depth+MV owner; missing field/copy failure/size refusal/unowned handle withholds the whole pair — no per-field tap/census/carry fallback; owner/instance/geometry change → `EPOCH LOST`, re-arm only via an explicit new epoch.
 - **No clock-guessed routes:** strict paths no longer have `240 pending → no-contract`, `STABLE_NEED=240` or automatic `DepthHoldMax` fallbacks; no-contract is an explicit legacy configuration (`DepthContract=0`, `DepthSource=0`, etc.); `pending` never auto-locks no-contract.
@@ -59,7 +84,7 @@ Changing DLSS/FSR quality, FSR mode or RT changes the declared owner's instance/
 
 **Boundaries:** render-side changes only (output swapchain unchanged); under strict config a missing owner waits/withholds (no automatic no-contract fallback); **no-contract TAA** needs explicit legacy config (TAA A2/LUMA currently identify only, not owners); **CP2077 built-in FSR2.1/TAA** is outside the FFX hook and defaults to `MVecTap=0` — use DLSS or an explicit legacy/tap config; rolling handle window 32 always accepts the current fresh handle and rejects handles that fell out of the window. Not a universal game matrix.
 
-**Packages (defaults = the RE4 deployment files):** full `MGPU_Bridge_pack_20261224_full.zip` (278,077,845 B / 43 files / SHA-256 `4a587401…e6f947`; B7AA addon, RE4 `mgpu.ini` 62,229 B / `FBD4EE1A…028B2`, `panel_simple.txt` 7,433 B / `B42E8471…19809` — 33 control rows all registered + 33 `ui.*` labels, REFramework/ReShade/DLSS/XeSS libraries, depth tap, runtime, docs/scripts/source); lite `MGPU_Bridge_pack_20261224_lite.zip` (14,855,552 B / 27 files / SHA-256 `8a479b46…9f1820`; REFramework `dinput8.dll`, addon, config, panel, `re2_fw_config.txt`, depth tap, docs/scripts/source; no large runtimes). Both include `deploy.ps1` (auto backup `*.bak_<timestamp>`) and the new 7-criterion `check.ps1`. Install: close game → copy `game_root\` next to the exe → in gameplay press End → verify.
+**Packages (defaults = the RE4 deployment files):** full `MGPU_Bridge_pack_20261224_full.zip` (278,088,940 B / 43 files / SHA-256 `dcd2af6d…112304`; B7AA addon, RE4 `mgpu.ini` 62,229 B / `FBD4EE1A…028B2`, `panel_simple.txt` 7,433 B / `B42E8471…19809` — 33 control rows all registered + 33 `ui.*` labels, REFramework/ReShade/DLSS/XeSS libraries, depth tap, runtime, docs/scripts/source); lite `MGPU_Bridge_pack_20261224_lite.zip` (14,865,952 B / 27 files / SHA-256 `4f64aa81…7643d6`; REFramework `dinput8.dll`, addon, config, panel, `re2_fw_config.txt`, depth tap, docs/scripts/source; no large runtimes). Both include `deploy.ps1` (auto backup `*.bak_<timestamp>`) and the new 7-criterion `check.ps1`. Install: close game → copy `game_root\` next to the exe → in gameplay press End → verify.
 
 > **The entries below are the historical changelog (2026-12-08 and earlier).** Statements there about REFramework/AutoArm automatic arming are superseded by the manual-End default above; kept for traceability.
 

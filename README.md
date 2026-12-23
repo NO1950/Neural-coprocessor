@@ -1,26 +1,51 @@
-# Neural Coprocessor / MGPU Bridge（clean-060 维护版：手动 End arm · 游戏内热改超分）
+# Neural Coprocessor / MGPU Bridge（clean-060 架构翻新：契约 owner · 同帧 GuideRecord · 手动 End arm）
 
 **让第二张显卡跑游戏的 DLSS 神经渲染，第一张显卡继续渲染游戏。**
 
 **[English](README_EN.md)** | **简体中文**
 
-![release](https://img.shields.io/badge/release-manual--arm--20261224-orange)
+![release](https://img.shields.io/badge/release-clean--060--20261224-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 **[下载](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[English](README_EN.md)** · **[12-24 更新](docs/UPDATE_20261224_ZH.md)** · **[HDR 说明](docs/HDR_20261205_ZH.md)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的维护分支（fork），默认分支为 `pr/060-xess-fg`。当前版本是 **clean-060 + 契约 owner / 手动 End OFF/ON + 无时钟 fresh arm**。原作者是 **Marcelo Guibout**；XeSS-FG、向量/深度通道、窗口/面板、HDR、FSR2→DLSS、REFramework 整合、契约 owner 与当前 arm/guide 生命周期由 **NO1950** 维护。许可证仍是 MIT。
+本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的维护分支（fork），默认分支为 `pr/060-xess-fg`。当前版本是 **clean-060 架构翻新：统一选卡 / 契约 owner 单写者 / Seal v4 同帧账与 NR·XeFG 共用 GuideRecord，最后以手动 End + 无时钟 fresh arm 收口**。原作者是 **Marcelo Guibout**；XeSS-FG、向量/深度通道、窗口/面板、HDR、FSR2→DLSS、REFramework 整合、契约 owner 与当前 arm/guide 生命周期由 **NO1950** 维护。许可证仍是 MIT。
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
 > 最新构建：**`2,254,336 B / B7AAB360…809D52 / 2026-12-24 06:49:42`**
 >
-> 包：`MGPU_Bridge_pack_20261224_full.zip`（278,077,845 B / 43 文件，全量）/ `MGPU_Bridge_pack_20261224_lite.zip`（14,855,552 B / 27 文件，轻量，不含大件运行库）。
+> 包：`MGPU_Bridge_pack_20261224_full.zip`（278,088,940 B / 43 文件，全量）/ `MGPU_Bridge_pack_20261224_lite.zip`（14,865,952 B / 27 文件，轻量，不含大件运行库）。
 
 ---
 
-## 2026-12-24 — 必须手动 End arm；游戏内改超分挡位不用重启
+## 2026-12-24 — clean-060 架构翻新：先看全貌
+
+**这不是一个“手动 arm”单点补丁。** clean-060 把主线从原来的“多发布者共享一张表 + 各消费者各自取数/各自判断 + 用时间猜 arm”收敛成**一条选卡 → 契约 owner → 同帧抓取 → 单帧账 → 单 GuideRecord → NR/XeFG 两消费者**的链路；**手动 End + 无时钟 fresh arm 只是最后把重绑权交回玩家的入口**。下面按主线顺序列出这次翻新的全部主要变化。
+
+| 主线层 | 之前 | 这版 clean-060 |
+|---|---|---|
+| **选卡 / 卡身份** | 依赖输出数、显示器归属、名字、偏好、单候选等旁路； | 只认游戏真实 D3D 渲染设备的 LUID/物理身份；R=真实渲染卡（厂商不限），N=排除 R 后另一张可承载当前 NR 后端的实体 NVIDIA；显示接哪不参与；可选 `mgpu.selection.ini` 手工覆盖（BDF，无回退）。88 项纯策略测试 + 故障注入；CP2077 自动/手动两局通过；A 主 N 副/三实体卡仅策略未实机。 |
+| **契约账本 / 单写者** | 多个发布者在同一帧 merge 到 `calibrator::table`；旧 owner/instance/geometry 与 stale table/handle 可被下一帧继续用； | 新增 `contract_owner.hpp`：每 stream/epoch 只能有一个 accepted owner；`table` 带 epoch/commit/instance/provenance；owner/instance/geometry 变化即 `EPOCH LOST`，不自动换源、不落 tap/census/carry；`request` 时开 epoch，`ARM` 前只以 bound owner 的 current declared handle/几何 sizing；`R103` 在 pending/lost 清 override；owner lost 写空 tombstone；晚到的 contract 拒绝；旧 epoch 不能偷生。严格路径的 depth/MV 必须同帧成对完整（任一缺失/拷贝失败/尺寸拒绝/句柄不在 owner 集 → 整对 withheld，`reason` 具名）。 |
+| **同帧账 / 单运输** | 字段/标记散落在 `seal`、旧 `g_xfg_guides`、`xfg_frame_meta`、`g_pipe_snap` 等多个视图； | **Seal v4（512B stride）单运输记录**：owner/epoch/commit/pair、colour/depth/MV 的格式/偏移/extent/状态/valid、可选 jitter/mvscale/camera 一起过共享堆/fence；`OWNER FRAME` 以 `complete/reason/pair` 给出整帧判决；`R63`/`R78`/`R139b` 与 seal 对账。删掉旧 XeFG 原子 staging、seqlock ring、pipe snapshot 等重复视图（11C8 清理）；新增 `R188` depth churn、`R825` 发布票号 freshness、`R486d` 来源标签与 A0/A1 FIELD TRACE 诊断（A1 为 opt-in pilot）。 |
+| **消费者统一：单 GuideRecord** | NR 读 GPU1 本地 flags + live table；XeFG 读自己的一套 guide 快照；同一条 guides 有两个权威视图； | 新增 per-frame `xfg_guide_record`（16-deep ring）：GPU1 unpack 写 **raw 半**（与 XeFG 是否启用无关）；下一 poll `seal_consume` 合入 seal v4 owner/epoch/commit/pair + 可选 jitter/mvscale/camera 后 finalize；**NR 只读同一 record 的 raw 半**（不再读本地 `depth_slot_valid/mvec_slot_valid/r331_*`），**XeFG tag 只读延迟 finalized record**；`[GUIDE][NR]` 打印 lookups/seen/raw/bound/handle_disagree；`[XFG][GUIDE]`/`[GUIDE][*]` 可对账。NR 的可选 jitter/mvscale/reset 仍走 live table（未全部并进 record，明确边界）；camera 仍无 frame identity。 |
+| **Guide 生命周期 / Pipe=2** | 双缓冲 guide 纹理会被 CopyQueue 的 f+1 预取在 tag 前覆盖（同 owner/epoch/commit 的 record 也可能指向已被下一帧写过的纹理）； | 保留用户要求的 `Pipe=2` 时序；在 Pipe=2 + XFG handover 时**取消 f+1 CopyQueue lookahead**（普通/LateLatch/latch 分支），只保留当前帧 CQ unpack；新增 `[GUIDE][LIFE] skipped_fplus1_prefetch`；`6001` 实测 31 条最后 skipped=9001 pipe=2、`R78u cq calls=8928 = inline=8928`、R63/R78 正常、XFG tags9001 fails0；避免 record 指向的深/向纹理被 tag 前替换。**代价（失去部分 overlap/节奏）未做显示层因果测量，CQ 对 burst 的加重因素仍属探索证据；flip queue 研究按用户决定暂缓，未实现。** |
+| **arm / epoch 生命周期** | AutoArm = 600 帧 + 3s 静默；严格路线 240 pending→no-contract、首帧锁 no-contract、`STABLE_NEED=240`、`DepthHoldMax`/`MVecHold*` 自动降级；无契约靠超时猜； | 默认 **手动 End**（`ArmMode=manual`），`End` OFF/ON latch + **无时钟 fresh arm**：启动 OFF 露原生；ON 等 accepted owner/depth/MVec 无超时（可 End 取消）；OFF 排空→`stream_release(true)` 释放 arm-scoped 资源但保留 device/present/XFG handover；ON 重建 NGX features（复用进程 NGX session、销毁旧 params）、transport/NR，再以新几何 arm；XFG 首张 guide present 重新 enable。严格路径删除 240/STABLE/DepthHold/MVecHold 等由时钟或帧数改变路线的状态转换；无契约只由显式 legacy 配置选择，`pending` 永不自动锁 no-contract。手动 OFF/ON 与 fresh arm 见下一节。 |
+| **外部场景通知 / 请求来源** | 面板 START NOW 与 REFramework `mgpu_re_arm_now()` 共用 `ui_request_arm()`，manual 下外部场景通知也会在菜单/临时几何自动 arm； | 拆成面板 `ui_request_panel_arm()` 与外部 `ui_request_arm()`；manual 忽略 external 并日志说明一次，只有 `ArmMode=auto` 接受；`re_provider` 加 external 来源日志。修复 RE4 菜单自动 arm→入场 1920→2560 `EPOCH LOST`/初始闪。 |
+| **多契约与识别扩展** | NGX/FFX/FSR2/legacy FSR2 为主，RE Scene 加入 guide owner，但 Ffx B 路与 RE provider 会同写一张表；A3 低分辨率 Scene view 可毒化 owner；TAA/LUMA 只有 tap/启发式； | RE Scene `src=5` 纳入 guide owner；B 路（`FfxBackend=1`/`FfxReplace=2` 且 chain 已 armed）为唯一 owner 时 RE provider 不再 publish 第二张表（保留身份/探针/camera）；RE4/A3-only 低分辨率 second Scene view 用主视图基线拦截、不落表；RE4 FSR2 第二 view 用 stream 输出屏幕面积拦截（此前 `SecondaryView` 误当 main）。**LUMA/TAA 是 WIP 识别扩展**：`LumaId=1` 只读识别（shader bytecode/绑定记录，不发布）；`TaaProfile=re2` A2 只识别/日志（`publish=0`，不是 owner）；`mvec_census` 扩 RT table / camera CB 检查、`dx11_producer` 调整作为 DX11/TAA 无契约路线的调查基础。**TAA A2/LUMA 尚不是契约 owner；无契约 TAA 必须显式 legacy（`DepthContract=0`、`DepthSource=0` 等），没有自动 no-contract 回退。** |
+| **诊断 / 测试 / 清理** | 若干计数器各说各话，旧 `g_xfg_guides`/frame_meta/pipe_snap 等旧视图还在；没有统一的 owner frames/negative tests； | `OWNER FRAME` + reason 枚举 + `OWNER REQUEST/BOUND/LOST` + `EPOCH LOST`；`ContractFault=depth/mv` 负例在 FF7 FSR/FFX 实测（不 arm/不发布/整对 withheld）；`R825` freshness（发布票号只消费一次 Reset）；`R188` churn；`R486d` CONTRACT/COPY 标签修复；CQ/guide lifetime counters；11 个离线 exe 全部 exit0（owner rearm 390 checks、pending97、A3 96、fix2 92、基线85、选卡88、aob/camera/ffx guard PASS、旧 adapter/panel exit0）；owner fault injection exit1。 |
+
+### 关键设计原则（这版开始按它们说话）
+
+- **一条链、四种东西**：真实渲染物理卡 R → 游戏真实契约声明 → 抓到同一帧的字段 → 单运输/单账 → GPU1 上 NR 与 XeFG 读同一份只读视图 → 现有呈现链。不是新造一个通用 FrameAuthority 类框架；保留 ReShade add-on、GPU0 暂存、共享堆、seal/fence、现有呈现链。
+- **一帧一笔账、一个角色一个写者、一次发布、两个消费者共读**：同一帧的 depth、MV、原图/颜色等各只有一个来源；生产者先决定是否成帧，消费者只做自己本来要做的 API 适配与内存/同步安全校验，不再各自投票/补字段。
+- **同帧要有产出证明**：不是“最近一次 evaluate”“上一帧还热着”“零场看起来像静止”就算；accepted fresh table + 实际 landing 的 handle/copy + owner/epoch/commit/pair 共同证明。缺必要字段 → 整对 withheld；jitter/camera 等可选项缺席不否决、不伪造。
+- **策略只在上游；时钟不猜路线**：选卡、owner、route、完整性与是否提交在到达消费者前一次决定；严格契约只由事件（owner/epoch/declaration/End）改变，不再由 240 帧、3 秒、600 帧或“表没来”猜。
+
+---
+
+## 用户可见行为（最后一步）：手动 End arm；游戏内改超分挡位无需重启
 
 **一句话**：默认不再自动 arm；进游戏看到原生画面后按 **End** 启动；之后在游戏里改 DLSS/FSR 超分挡位或 RT，按 **End OFF → End ON** 走一次 fresh arm 即可生效，**不需要退出游戏**。
 
@@ -40,7 +65,7 @@
 - 不保证：改实际显示分辨率/全屏模式导致 **app swapchain 重建**；这类需重启/专门的 chain re-arm。
 - RE4 5892 实测：4 次 End OFF/ON、5 次 arm、4 次 NGX session 复用、10 次 `CreateFeature Success`、4 次 `DestroyParameters Success`、5 次 XFG generation 重开；末段 `OWNER FRAME complete=yes pair=both`、`XFG GUIDE pair=1`、`tags=4201 fails=0`。
 
-### 本轮其它重要改动
+### 补充运行细节
 
 - **契约 owner / guide 账本**：严格配置（`DepthContract=1` 或 `DepthSource=1/4`）下每 stream/epoch 只绑定一个 depth+MV owner；缺字段/拷贝失败/尺寸拒绝/句柄不属 owner 时整对 withheld，不再逐字段回退 tap/census/carry；owner/instance/geometry 变化 → `EPOCH LOST`，只能显式新 epoch 重绑。
 - **删除时钟猜路线**：严格路径不再有 `240 pending → no-contract`、`STABLE_NEED=240`、`DepthHoldMax` 自动无 depth 等状态转换；无契约路线只由显式 legacy 配置选择（`DepthContract=0`、`DepthSource=0` 等），`pending` 永不自动变 `no_contract`。
@@ -60,8 +85,8 @@
 **边界**：仅覆盖 render-side 变化（输出 swapchain 不变）；严格配置下无 owner 只等/withhold，无自动 no-contract 回退；**无契约 TAA** 必须显式 legacy 配置（TAA A2/LUMA 当前只识别，不是 owner）；**CP2077 自带 FSR2.1/TAA** 不在 FFX 钩子覆盖内且默认 `MVecTap=0`，请用 DLSS 或显式 legacy/tap；`handle_set` 为 rolling32（当前 fresh handle 必接受，滑出窗口旧 handle 仍拒绝）。不是全游戏矩阵。
 
 **包（默认文件 = RE4 实测部署）**：
-- 全量 `MGPU_Bridge_pack_20261224_full.zip`（278,077,845 B / 43 文件 / SHA-256 `4a587401…e6f947`）：RE4 默认 `nvngx.dll_mgpu_bridge.addon64`（B7AA）、`mgpu.ini`（62,229 B / `FBD4EE1A…028B2`）、`panel_simple.txt`（7,433 B / `B42E8471…19809`；33 控件行全注册 + 33 `ui.*` 标签）、REFramework/ReShade/DLSS/XeSS 库、depth tap、runtime、文档/脚本/源码。
-- 轻量 `MGPU_Bridge_pack_20261224_lite.zip`（14,855,552 B / 27 文件 / SHA-256 `8a479b46…9f1820`）：只含 `dinput8.dll`、addon、`mgpu.ini`、`panel_simple.txt`、`re2_fw_config.txt`、depth tap、文档/脚本/源码；不含 ReShade/DLSS/XeSS 大件，需机器上已有。
+- 全量 `MGPU_Bridge_pack_20261224_full.zip`（278,088,940 B / 43 文件 / SHA-256 `dcd2af6d…112304`）：RE4 默认 `nvngx.dll_mgpu_bridge.addon64`（B7AA）、`mgpu.ini`（62,229 B / `FBD4EE1A…028B2`）、`panel_simple.txt`（7,433 B / `B42E8471…19809`；33 控件行全注册 + 33 `ui.*` 标签）、REFramework/ReShade/DLSS/XeSS 库、depth tap、runtime、文档/脚本/源码。
+- 轻量 `MGPU_Bridge_pack_20261224_lite.zip`（14,865,952 B / 27 文件 / SHA-256 `4f64aa81…7643d6`）：只含 `dinput8.dll`、addon、`mgpu.ini`、`panel_simple.txt`、`re2_fw_config.txt`、depth tap、文档/脚本/源码；不含 ReShade/DLSS/XeSS 大件，需机器上已有。
 - 两包都带 `deploy.ps1`（自动备份 `*.bak_<时间戳>`）与新版 `check.ps1`（七条判据：加载/配置/B7AA 身份/manual 启动/End→ON/fresh frame/complete frame）。安装：关游戏 → `game_root\` 复制到 exe 同目录 → 进 gameplay 按 End → 首次验收。
 
 > **以下为历史版本记录（12-08 及更早）**。其中“REFramework 自动 arm / AutoArm 自动 arm”的说明已被 12-24 的手动 End 默认取代；保留原文仅供追溯。当前默认行为以本节为准。

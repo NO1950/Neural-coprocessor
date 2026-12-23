@@ -12,6 +12,16 @@
 
 **构建**：`2,254,336 B / B7AAB360DC541F000466E8B9F8200C3A70883270A06A8EF24397FD8974809D52 / 2026-12-24 06:49:42`
 
+### 架构翻新全貌（不是单一手动 arm）
+
+- **选卡**：从输出/显示器/名称/偏好改为游戏真实 D3D 渲染设备 LUID + 物理身份；R=真实渲染卡（厂商不限）、N=另一张可承载当前 NR 后端的实体 NVIDIA；可选 `mgpu.selection.ini` BDF 覆盖；88 项测试，CP2077 自动/手动两局通过。
+- **契约 owner / 单写者**：每 stream/epoch 一个 accepted owner；owner/instance/geometry 变化 → `EPOCH LOST`、不自动换源、不落 tap/census/carry；严格 depth/MV 同帧成对完整，缺一即整对 withheld；`R103` pending/lost 清 override；owner lost tombstone、晚到 contract 拒绝、request-time epoch；RE provider B 路让位、RE Scene `src=5` 纳入 owner、RE4/A3 second view 守卫。
+- **同帧账 / Seal v4**：单运输记录带 owner/epoch/commit/pair + colour/depth/MV + 可选 jitter/mvscale/camera；`OWNER FRAME complete/reason/pair`；`R63`/`R78`/`R139b` 对账；删旧 XeFG staging/seqlock/pipe snapshot 重复视图；`R825` freshness、`R188` churn、`R486d` 标签、A0/A1 FIELD TRACE。
+- **单 GuideRecord**：NR 读 raw 半（与 XeFG 是否启用无关），XeFG 读下一 poll finalize 的半；NR 不再读本地 slot flags；可选 jitter/mvscale/reset 仍 live（边界）。
+- **Pipe=2 / guide 生命周期**：保留 Pipe=2；Pipe=2+XFG 时取消 CopyQueue f+1 lookahead（当前帧 CQ unpack 保留），避免 tag 前覆盖 guide 双缓冲；`[GUIDE][LIFE]`。
+- **arm / 无契约**：手动 End OFF/ON、无时钟 fresh arm、NGX session 复用/feature 重建、XFG pause/resume、`handle_set` rolling32、external 与 panel 请求分源；严格路径删除 240 pending/STABLE_NEED/DepthHold/MVecHold 自动转换；无契约只由显式 legacy 配置选择。
+- **多契约 WIP**：LUMA/TAA 当前只读识别（`LumaId=1`；`TaaProfile=re2` A2 仅识别/不发布），不是 owner；DX11/mvec census/camera 检查为无契约调查基础；CP2077 自带 FSR2.1/TAA 不在 FFX 钩子且默认 `MVecTap=0`；TAA 需显式 legacy。
+
 ### 新增 / 改动
 
 - **手动 OFF/ON + 无时钟 fresh arm**（`ArmMode` 默认 manual，`ArmKey` 默认 End）：启动/OFF 用 F6 peek 隐藏桥窗/取消 root 露出原生游戏；End ON 走无超时 fresh arm（等首个 declared owner/depth/MVec）；End OFF 排空→`stream_release(true)` 释放 arm-scoped 资源但保留 device/present/XFG handover；ON 复用进程级 NGX session、销毁旧 neural params、按新几何重建 features/transport；XFG 在第一张新 guide present 重新 enable。`ArmMode=auto` 才走 AutoArm/外部通知 fallback；现 `AutoArm=1` 在 manual 下忽略。覆盖 render-side 变化（输出 swapchain 不变），不覆盖 app swapchain 重建。
