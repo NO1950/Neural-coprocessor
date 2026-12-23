@@ -248,6 +248,10 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
         b.Transition.StateAfter = (D3D12_RESOURCE_STATES)j.state;
         j.cl->ResourceBarrier(1, &b);
     }
+    // [OWNER 2026-12-23] Tell the seal which handle actually landed.  The
+    // ledger uses it to reject a handle outside the bound owner's set even if
+    // some other declarer wrote the depth region this frame.
+    mgpu::gpu1::stream_note_depth_source(ln.slot, (unsigned long long)(uintptr_t)j.res);
     if (!g_said_first.exchange(true))
     {
         snprintf(l, sizeof l, "[MGPU][R376] DepthSource=%d ACTIVE: first copy of the game's own depth, %s, resource 0x%llx %ux%u "
@@ -434,4 +438,3 @@ void on_declared_external(void *cmd_list, unsigned long long resource, unsigned 
 void note_sealed() { g_sealed.fetch_add(1, std::memory_order_relaxed); }
 }   // namespace depthsrc
 }   // namespace mgpu
-

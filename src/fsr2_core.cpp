@@ -945,6 +945,7 @@ bool publish_contract(reshade::api::command_list *cl, cb_view &f)
     }
 
     mgpu::calibrator::table t{};
+    t.owner_instance = reinterpret_cast<unsigned long long>(g_profile);
     t.color = st.color; t.depth = st.depth; t.mvec = st.motion; t.output = st.output;
     t.reactive = st.reactive;
     t.mv_scale_x = static_cast<float>(f.rw); t.mv_scale_y = static_cast<float>(f.rh);   // FSR2's vectors are pixels
@@ -2034,6 +2035,11 @@ bool chain_will_publish()
     return g_key == 1 && g_profile != nullptr && g_profile->chain_count != 0u;
 }
 
+bool dlss_backend_owns_contract()
+{
+    return g_backend.load(std::memory_order_relaxed) == kBackendDlss && chain_will_publish();
+}
+
 void register_events(const profile &p)
 {
     if (g_registered.exchange(true, std::memory_order_acq_rel)) return;
@@ -2185,8 +2191,6 @@ void shutdown()
 }
 }   // namespace fsr2core
 }   // namespace mgpu
-
-
 
 
 

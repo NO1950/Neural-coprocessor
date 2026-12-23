@@ -289,6 +289,7 @@ template <class T> T rd(const unsigned char *b, size_t off) { T v; memcpy(&v, b 
 struct up_fields
 {
     void *cmd;
+    unsigned long long owner_instance;   // *context: the FFX upscale context, not a resource handle
     unsigned long long color, depth, mvec, output, reactive, transparency, exposure;
     unsigned mvec_format, mvec_state, depth_format, depth_state;
     unsigned rw, rh, uw, uh;          // render size / upscale size, as declared
@@ -773,6 +774,7 @@ void on_upscale(const up_fields &f)
     publish_lens(f, rw, rh, true);
 
     mgpu::calibrator::table t{};
+    t.owner_instance = f.owner_instance;
     t.color = color; t.depth = depth; t.mvec = mvec; t.output = output;
     t.reactive = r_ok ? f.reactive : 0ull;
     t.transparency = t_ok ? f.transparency : 0ull;
@@ -1076,7 +1078,11 @@ uint32_t det_dispatch(void **context, const void *desc)
         {
         case read_result::not_upscale: break;   // a dispatch for something else: passed through, never over-read
         case read_result::fault: g_n_fault.fetch_add(1ull, std::memory_order_relaxed); break;
-        case read_result::ok: on_upscale(f); break;
+        case read_result::ok:
+            f.owner_instance = (context != nullptr && *context != nullptr)
+                ? (unsigned long long)(uintptr_t)(*context) : 0ull;
+            on_upscale(f);
+            break;
         }
     }
     return g_t_dispatch(context, desc);

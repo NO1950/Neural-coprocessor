@@ -200,6 +200,11 @@ void ui_set_enabled(bool on);
 // [GUIDE 2026-12-01] Called once when the stream ends (guide L656-659): SetEnabled(0) on the spot, so the proxy
 // stops interpolating from guides nobody refreshes and the input history is marked for cleanup.
 void stop_generation(const char *why);
+// [REARM 2026-12-24] Operator re-arm: disable generation BEFORE the guide gap
+// (once enabled, an untagged present is a provider contract violation), then
+// re-enable through the normal g_gen_pending path at the first taggable present.
+bool suspend_generation_for_rearm(const char *why);
+void resume_generation_after_rearm();
 unsigned ui_frames();
 bool ui_enabled();
 // [HOT-XFG 2026-12-01] The ceiling that was actually cooked into the provider at arm (5 = 6x). The

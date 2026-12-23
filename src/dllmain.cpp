@@ -2518,7 +2518,7 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *runtime)
             ImGui::TextDisabled("The file is mgpu.ini, next to the game's exe.");
 
             ImGui::Spacing();
-            if (ImGui::Button("  START NOW  ")) mgpu::gpu1::ui_request_arm();
+            if (ImGui::Button("  START NOW  ")) mgpu::gpu1::ui_request_panel_arm();
             ImGui::SameLine();
             ImGui::TextDisabled("starts the bridge with the settings already saved");
         }
@@ -4100,6 +4100,48 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                     // Calib=0 is the off switch: no calibrator, no table, no
                     // override, and this build behaves exactly like R99.
                     {
+                        // [OWNER 2026-12-23] Do not expose a stale declared handle after the
+                        // contract owner has been lost or is waiting for a new epoch.  Before
+                        // this gate, R103 kept feeding the previous epoch's MV resource to the
+                        // probe; AutoArm then sized the whole stream from a rebuilt/freed
+                        // handle (FF7 08:42 crash).  pending/lost = no declared override;
+                        // bound = only the current accepted owner table; no-contract keeps
+                        // the legacy/independent tap/census route unchanged.
+                        mgpu::contract::owner_epoch owner_now{};
+                        bool owner_blocks_override = false;
+                        bool owner_table_matches = true;
+                        const bool have_owner = mgpu::calibrator::contract_owner_read(owner_now);
+                        if (have_owner)
+                        {
+                            if (owner_now.state == mgpu::contract::owner_state::pending ||
+                                owner_now.state == mgpu::contract::owner_state::lost)
+                                owner_blocks_override = true;
+                            else if (owner_now.state == mgpu::contract::owner_state::bound)
+                            {
+                                mgpu::calibrator::table ot{};
+                                owner_table_matches = mgpu::calibrator::read(ot) &&
+                                    ot.epoch == owner_now.epoch && ot.src == owner_now.src &&
+                                    ot.evidence == 1u;
+                            }
+                        }
+                        if (owner_blocks_override || !owner_table_matches)
+                        {
+                            mgpu::probe::clear_mvec_override();
+                            static unsigned long long r103_held_epoch = 0ull;
+                            if (r103_held_epoch != owner_now.epoch)
+                            {
+                                r103_held_epoch = owner_now.epoch;
+                                char r103h[360];
+                                snprintf(r103h, sizeof r103h,
+                                    "[MGPU][OWNER] R103 override CLEARED epoch=%llu state=%s: old table handles are "
+                                    "not exposed while the contract owner is pending/lost; AutoArm cannot size from a "
+                                    "stale epoch.", owner_now.epoch,
+                                    mgpu::contract::owner_state_name(owner_now.state));
+                                mgpu::diag::warn(r103h);
+                            }
+                        }
+                        else
+                        {
                         // R300c (Dom's R220; SLTagsMvec=1 only, needs SLTags). Streamline's own ResourceTag
                         // declaration outranks the calibrator table and the lateral ranking when SLT1 has
                         // one. This changes RESOURCE IDENTITY only; the barrier / R118 triggers still decide
@@ -4154,6 +4196,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                             else
                                 mgpu::probe::clear_mvec_override();   // [R71b] no contract: the census may publish again
                         }
+                        } // owner/epoch gate
                     }
                     // R315 (MVecBarrierSource=1 only): the probe's fire count to gpu1 for its [R315] line.
                     if (mgpu::probe::mvec_barrier_source() != 0)
@@ -4168,7 +4211,34 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                     // Key absent (1): this block is three loads and nothing else.
                     {
                         static bool r312_done = false;
-                        const int r312 = r312_done ? 1 : mgpu::gpu1::depth_transport();
+                        static const int r312_key = mgpu::gpu1::depth_transport();
+                        static unsigned r312_pushed_w = 0u, r312_pushed_h = 0u;
+                        int r312 = r312_done ? 1 : r312_key;
+                        // [OWNER 2026-12-23] The tap geometry is a stream-sizing input,
+                        // not a once-per-launch constant.  FF7's startup first evaluated
+                        // DLSS at 853x480 and rebuilt to 2560x1440 before arm; the old
+                        // one-shot push left an 853x480 tap lane while the owner table
+                        // described 2560x1440.  Re-push while no frame has been produced
+                        // yet (pre-arm), then arm waits for the tap resource to match.
+                        // After the first seal a resolution change is a new epoch/restart,
+                        // not a live relayout.
+                        if (r312_done && r312_key >= 3 && !mgpu::gpu1::stream_producing())
+                        {
+                            mgpu::calibrator::table rg{};
+                            if (mgpu::calibrator::read(rg) && rg.render_w != 0u && rg.render_h != 0u &&
+                                (rg.render_w != r312_pushed_w || rg.render_h != r312_pushed_h))
+                            {
+                                r312 = r312_key;
+                                r312_done = false;
+                                char r312c[360];
+                                snprintf(r312c, sizeof r312c,
+                                         "[MGPU][R312] DEPTH LANE: render geometry changed to %ux%u before the "
+                                         "stream produced its first frame (was %ux%u); re-pushing the tap geometry "
+                                         "and holding the arm until the tap resource matches.",
+                                         rg.render_w, rg.render_h, r312_pushed_w, r312_pushed_h);
+                                mgpu::diag::info(r312c);
+                            }
+                        }
                         // R342a (E8): the pushed definitions persist in ReShadePreset.ini across launches, so
                         // a launch with DepthTransport absent / 1 after a run at 2-4 kept the tap at the OLD
                         // geometry while this add-on expected the full frame. Once per launch: if any
@@ -4233,6 +4303,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                             if (ready)
                             {
                                 r312_done = true;
+                                if (want_size) { r312_pushed_w = rw; r312_pushed_h = rh; }
                                 char wv[16], hv[16];
                                 if (want_half) runtime->set_preprocessor_definition_for_effect("mgpu_depth_tap.fx", "MGPU_DEPTH_FORMAT", "R16F");
                                 if (want_size)

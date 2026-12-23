@@ -1,42 +1,25 @@
 // MGPU Bridge - adapter enumeration and selection (T2)
 //
-// Selection pipeline (brief section 06). The rules are ordered so a
-// partial application is always safe - the swapchain-derived game LUID
-// gate is evaluated before any filter, and the refuse-rather-than-guess
-// gate last, so an incomplete set of filters can never produce a wrong
-// selection:
+// Current contract: the swapchain's device LUID is the render identity; its
+// adapter must be non-software with a kernel-verified PCI BDF. The other NR
+// candidate must also be a verified physical NVIDIA adapter. Outputs, display
+// ownership, names, SubSysId, VRAM and enumeration order are diagnostics only.
+// mgpu.selection.ini is an opt-in launcher request; absent or Override=0 is the
+// automatic path, and an enabled request narrows the same eligible set by BDF.
 //
-//   1. The game LUID must come from the swapchain. UE5's probe devices
-//      mean the first init_device is not reliably the game's renderer
-//      (one run captured a software adapter as the game LUID). init_device
-//      is captured only as a *provisional* value; the LUID of the device
-//      that owns the swapchain (the device CreateSwapChainForHwnd was
-//      called on) overrides it and is the only value a selection may be
-//      based on. No swapchain-derived game LUID -> no selection.
-//   2. Software adapters (DXGI_ADAPTER_FLAG_SOFTWARE in
-//      DXGI_ADAPTER_DESC1::Flags) are still enumerated and logged, but
-//      cannot be selected. Flags (hex), VendorId (Microsoft is 0x1414)
-//      and DedicatedVideoMemory are logged so the rig can confirm which
-//      discriminator actually separates them.
-//   3. Refuse rather than guess. If the filter does not leave *exactly
-//      one* candidate, select nothing and log loudly - a missing device
-//      is diagnosable; a device on the wrong adapter succeeds, logs
-//      cleanly, and proves nothing. This replaces the old
-//      last-in-enum-order fallback.
-//   4. Output count is never the primary discriminator - this project's
-//      topology puts the display on the target card, and any rig with
-//      displays on both cards breaks an output-count rule silently.
-//      Output counts are logged for every adapter and used only as a
-//      tie-break when more than two hardware adapters are present.
+// Selection contract:
+//   - the game LUID must come from the device that owns the swapchain;
+//     init_device is provisional (UE5 probes adapters first);
+//   - the render adapter must be non-software with a kernel-verified PCI BDF;
+//   - NR is the only other verified physical NVIDIA adapter;
+//   - Unknown is not physical; no unique result means refuse, not guess;
+//   - outputs, display ownership, name, SubSysId, VRAM and enumeration order
+//     are diagnostics only.
 //
-// Diagnostic only, must not influence the selection: per-adapter
-// IDXGIAdapter3::QueryVideoMemoryInfo (DXGI_MEMORY_SEGMENT_GROUP_LOCAL) -
-// this process's VRAM usage reads multi-GB on the game's adapter and
-// near-zero on every other one.
-//
-// The binding always keys on the LUID, never on the enumeration index
-// (index order is not stable across driver restarts, and the LUIDs
-// themselves are reassigned across sessions).
+// mgpu.selection.ini is the opt-in launcher interface. Absent or Override=0 is
+// the automatic path above. An enabled request narrows the same physical/NVIDIA
+// set by BDF; a miss or duplicate refuses without falling back. Binding keys on
+// this run's LUID, never an enumeration index or a persisted LUID.
 #pragma once
 
 #include <windows.h>
@@ -50,17 +33,14 @@ namespace mgpu::adapter
     struct selection_result
     {
         bool valid = false;               // an adapter was selected
-        bool degenerate = false;          // a tie-break was needed; confirm the binding manually
         bool game_luid_known = false;     // known from any source (provisional or swapchain)
         bool game_luid_from_swapchain = false;   // the only source that authorises a selection
         LUID game_luid{};
         LUID selected_luid{};
         UINT selected_index = 0;          // log only - never used for binding
+        // Diagnostic output counts retained for existing status lines; they
+        // do not participate in selection.
         UINT selected_outputs = 0;
-        // R185. The GAME adapter's DXGI output count, beside the selected
-        // one. Needed because the CCD display namespace and the DXGI LUID
-        // namespace do not have to agree, and a topology line that trusts
-        // only one of them can say the display is on the wrong card.
         UINT game_outputs = 0;
         char selected_desc[128]{};
         const char *rule = "none";

@@ -141,5 +141,13 @@ void note_render_size(uint32_t w, uint32_t h);
 // depth resources for one frame.
 bool chain_will_publish();
 
+// True when the FSR2 chain B route (FfxBackend=1 or FfxReplace=2 -> DLSS) is the
+// contract owner for this session: the backend is DLSS AND this anchor has a
+// chain profile that will publish. A different provider of the same role (the
+// RE/REFramework A3 scene probe) must then keep its identity/camera data but
+// stop publishing a second table. A configured backend with no active chain
+// returns false so that the A-side still feeds the consumers.
+bool dlss_backend_owns_contract();
+
 }   // namespace fsr2core
 }   // namespace mgpu

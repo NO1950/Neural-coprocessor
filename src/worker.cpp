@@ -360,6 +360,23 @@ namespace
         }
     }
 
+    // [ARM-MODE 2026-12-24] OFF / pre-arm view: expose the live game.  Mode 0
+    // reuses the tested F6 peek (hide our window).  Mode 1 unroots the
+    // composition visual; it is re-rooted by the normal first-neural-frame
+    // path after the new arm (neural_shown is reset on unarm), so it is not
+    // rooted here before a real frame exists.
+    static void set_game_visible(HWND bridge, bool game_visible)
+    {
+        if (mgpu::gpu1::dcomp_overlay_mode() != 0)
+        {
+            if (game_visible && mgpu::gpu1::dcomp_visual_rooted())
+                (void)mgpu::gpu1::dcomp_peek_toggle();
+            return;
+        }
+        if (bridge == nullptr || !IsWindow(bridge)) return;
+        if (g_peek != game_visible) peek_toggle(bridge);
+    }
+
     static void follow_foreground(HWND bridge, unsigned long long frame)
     {
         if (bridge == nullptr || !IsWindow(bridge)) return;
@@ -1475,11 +1492,23 @@ namespace
         // A rig log shows what happens when that is violated: a ResizeBuffers on
         // the game's chain, and a second later a continuous run of DROPPED and
         // REORDERED seals for the rest of the session.
+        // [ARM-MODE 2026-12-24] Manual-first is the default.  ArmMode=auto in
+        // mgpu.ini keeps the old AutoArm as an opt-in fallback; End works in
+        // both modes as the OFF/ON operator latch.
+        const bool arm_manual_mode = !mgpu::gpu1::arm_mode_auto();
+        const unsigned arm_key_code = mgpu::gpu1::arm_key_vk();
         const unsigned autoarm_at = mgpu::gpu1::autoarm_frames();
         const unsigned long long AUTOARM_QUIET_MS = 3000;
-        bool autoarm_done = (autoarm_at == 0);
+        bool autoarm_done = (autoarm_at == 0) || arm_manual_mode;
+        bool manual_wait_show = false;
         bool autoarm_waiting_logged = false;
-        if (autoarm_at != 0)
+        if (arm_manual_mode)
+        {
+            mgpu::diag::info("[MGPU][ARM] ArmMode=manual (default): initial state is OFF and the bridge is hidden "
+                             "until End starts a fresh arm; AutoArm is ignored. ArmKey is configurable in mgpu.ini "
+                             "(default End). No timeout changes state.");
+        }
+        else if (autoarm_at != 0)
         {
             snprintf(line, sizeof line,
                      "[MGPU][P7.10] AutoArm is ON: the stream will arm itself after %u presented "
@@ -1487,6 +1516,13 @@ namespace
                      "and arm by hand in gameplay - that is what every published figure ran under.",
                      autoarm_at, (unsigned long long)AUTOARM_QUIET_MS);
             mgpu::diag::info(line);
+        }
+        if (arm_key_code == 0u)
+            mgpu::diag::info("[MGPU][ARM] ArmKey=0/none: manual End toggle is disabled (ArmMode=manual would then never arm).");
+        if (arm_manual_mode)
+        {
+            mgpu::gpu1::stream_arm_off_init();
+            set_game_visible(hwnd, true);   // show the native game while OFF
         }
 
         for (;;)
@@ -1863,15 +1899,91 @@ namespace
                     }
                 }
 
-                // V19. THE PANEL ARMS, AND HOLDS AUTOARM WHILE IT IS OPEN.
-                // Taken before the AutoArm block so a manual arm always wins.
+                // [ARM-MODE 2026-12-24] Separate the two old callers of
+                // ui_request_arm(): the operator panel button and REFramework's
+                // mgpu_re_arm_now() scene notification.  The latter fires while
+                // the game can still be on menu/loading geometry; in manual mode
+                // it must NOT start an arm (observed 06:17:43: armed at the menu
+                // at 1920x1080, then EPOCH LOST at 2560x1440 on entering play).
                 if (mgpu::gpu1::ui_take_arm_request())
                 {
-                    autoarm_done = true;   // manual arm stands down the timer
-                    mgpu::diag::info("[MGPU][P7.10] ARM NOW pressed in the panel. Settings are "
-                                     "read from mgpu.ini at this moment, so anything changed in "
-                                     "the panel before now applies to THIS session.");
-                    mgpu::gpu1::stream_request();
+                    if (arm_manual_mode)
+                    {
+                        static bool said_external_ignored = false;
+                        if (!said_external_ignored)
+                        {
+                            said_external_ignored = true;
+                            mgpu::diag::info("[MGPU][ARM] external arm request (mgpu_re_arm_now / REFramework scene "
+                                             "notice) ignored in ArmMode=manual; the operator End or panel START NOW "
+                                             "is the only way to start an arm. This prevents a menu/loading-geometry arm.");
+                        }
+                    }
+                    else if (mgpu::gpu1::stream_arm_can_start_now())
+                    {
+                        autoarm_done = true;
+                        mgpu::diag::info("[MGPU][ARM] external arm request in ArmMode=auto: entering fresh arm.");
+                        const int act = mgpu::gpu1::stream_arm_toggle();
+                        if (act == 2)
+                        {
+                            manual_wait_show = true;
+                            set_game_visible(hwnd, true);
+                        }
+                    }
+                }
+
+                // V19. Operator panel START NOW (explicit user action, works in
+                // both ArmMode values), still holding AutoArm back while open.
+                if (mgpu::gpu1::ui_take_panel_arm_request())
+                {
+                    autoarm_done = true;
+                    if (mgpu::gpu1::stream_arm_can_start_now())
+                    {
+                        mgpu::diag::info("[MGPU][P7.10] ARM NOW pressed in the panel: entering the same fresh "
+                                         "owner-driven arm as End ON (no timeout; hidden until first frame).");
+                        const int act = mgpu::gpu1::stream_arm_toggle();
+                        if (act == 2)
+                        {
+                            manual_wait_show = true;
+                            set_game_visible(hwnd, true);
+                        }
+                    }
+                    else
+                    {
+                        mgpu::diag::info("[MGPU][P7.10] ARM NOW ignored: stream already requested/armed; "
+                                         "use End for OFF/ON re-arm.");
+                    }
+                }
+
+                // [ARM-MODE 2026-12-24] End is a bare-edge control like 2RadeonNR's
+                // NR toggle, but polled via GetAsyncKeyState (not RegisterHotKey):
+                // the game still receives the key.  Only when the game (or our
+                // own window in this process) is foreground, to avoid firing in
+                // a browser/launcher.  It is deliberately NOT wired to the
+                // panel/mgpu_re_arm_now path (automatic scene notifications).
+                if (arm_key_code != 0u) {
+                    static bool prev_end_down = false;
+                    HWND fg = GetForegroundWindow();
+                    DWORD fg_pid = 0;
+                    if (fg != nullptr) GetWindowThreadProcessId(fg, &fg_pid);
+                    const bool end_down = (fg_pid == GetCurrentProcessId()) &&
+                                          ((GetAsyncKeyState((int)arm_key_code) & 0x8000) != 0);
+                    if (end_down && !prev_end_down)
+                    {
+                        autoarm_done = true;   // operator takes control from the fallback timer
+                        mgpu::diag::info("[MGPU][ARM] ArmKey pressed (foreground is this process): toggling operator OFF/ON.");
+                        const int act = mgpu::gpu1::stream_arm_toggle();
+                        if (act == 1)
+                        {
+                            manual_wait_show = false;
+                            set_game_visible(hwnd, true);   // show native game while OFF
+                        }
+                        else if (act == 2)
+                        {
+                            manual_wait_show = true;
+                            set_game_visible(hwnd, true);   // stay hidden until the fresh arm has a frame
+                        }
+                    }
+                    prev_end_down = end_down;
                 }
 
                 // V55. Hold AutoArm while the one-display hint is on screen -
@@ -1958,7 +2070,19 @@ namespace
                 // instrument is off, pace_instr_on() is one relaxed load and no clock is read.
                 const bool r440_on = mgpu::gpu1::pace_instr_on();
                 const long long r440_t_iter = r440_on ? r440_qpc() : 0;
+                mgpu::gpu1::stream_arm_service();
                 mgpu::gpu1::stream_poll();
+                mgpu::gpu1::stream_arm_service();
+                if (manual_wait_show && mgpu::gpu1::stream_producing())
+                {
+                    // Fresh arm has a real frame: restore the neural view and
+                    // arm XFG's first-taggable-present enable path.
+                    mgpu::gpu1::stream_arm_resume_xfg();
+                    set_game_visible(hwnd, false);
+                    manual_wait_show = false;
+                    mgpu::diag::info("[MGPU][ARM] fresh arm has a sealed frame: bridge picture restored, XFG left "
+                                     "to enable at its first taggable present.");
+                }
                 const long long r440_t_poll = r440_on ? r440_qpc() : 0;
                 const bool r440_gate_ok = mgpu::gpu1::stream_present_gate(mgpu::gpu1::gate_timeout_ms());
                 const long long r440_t_gate = r440_on ? r440_qpc() : 0;

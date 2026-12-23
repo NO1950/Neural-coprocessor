@@ -12,10 +12,12 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdio>
 
 #include "calibrator.hpp"
 #include "depth_src.hpp"
+#include "fsr2_core.hpp"
 #include "gpu1_context.hpp"
 #include "diag.hpp"
 
@@ -28,6 +30,17 @@ bool g_last_ok = false;
 // [UI 2026-12-06] when the publish last ran, so the panel can say whether A is still feeding rather
 // than showing a stale frame as if it were live.
 unsigned long long g_last_tick = 0ull;
+// [A3 2026-12-24] The RE Scene provider also sees the game's secondary (scope/biometric)
+// Scene view at 682x682 on RE4.  The FSR2 pass anchor already refuses such views
+// (`fsr2_core::publish_contract`, R381i); A3 had no equivalent gate, so a
+// low-resolution secondary view was fed into the owner ledger and closed the
+// main 2560x1440 epoch with EPOCH LOST geometry-change.  Keep the main extent
+// baseline here and never publish a view at most half of it in either axis or
+// area.  This is the same SecondaryView rule the FSR2 chain already applies,
+// expressed in render extent because A3's display fields mirror render on RE4.
+uint64_t g_a3_main_w = 0ull, g_a3_main_h = 0ull, g_a3_main_area = 0ull;
+unsigned g_a3_drop_w = 0u, g_a3_drop_h = 0u;
+unsigned long long g_a3_drop_n = 0ull;
 }   // namespace
 
 bool mgpu_re_last_frame(mgpu_re_frame *out)
@@ -40,6 +53,37 @@ bool mgpu_re_last_frame(mgpu_re_frame *out)
 extern "C" __declspec(dllexport) int __cdecl mgpu_re_provider_publish(const mgpu_re_frame *f)
 {
     if (f == nullptr) return 0;
+
+    {
+        const unsigned w = f->render_w, h = f->render_h;
+        const uint64_t area = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        if (w != 0u && h != 0u && g_a3_main_area != 0ull)
+        {
+            const bool secondary =
+                (static_cast<uint64_t>(w) * 2u <= g_a3_main_w) ||
+                (static_cast<uint64_t>(h) * 2u <= g_a3_main_h) ||
+                (area * 2u <= g_a3_main_area);
+            if (secondary)
+            {
+                ++g_a3_drop_n;
+                if (g_a3_drop_n == 1ull || w != g_a3_drop_w || h != g_a3_drop_h)
+                {
+                    g_a3_drop_w = w; g_a3_drop_h = h;
+                    char l[360];
+                    snprintf(l, sizeof l,
+                             "[MGPU][REP] secondary Scene view %ux%u not published (main %llux%llu): "
+                             "A3 keeps the main contract epoch; the low-res view is the game's own second view.",
+                             w, h, (unsigned long long)g_a3_main_w, (unsigned long long)g_a3_main_h);
+                    mgpu::diag::info(l);
+                }
+                return 0;
+            }
+        }
+        if (area > g_a3_main_area)
+        {
+            g_a3_main_w = w; g_a3_main_h = h; g_a3_main_area = area;
+        }
+    }
 
     // [TAA B 2026-12-06] A's identification handoff, kept beside (not instead of) the table publish.
     // The TAA->DLSS backend reads this; the consumers never do. Same thread (render -> present).
@@ -71,7 +115,35 @@ extern "C" __declspec(dllexport) int __cdecl mgpu_re_provider_publish(const mgpu
     // [TAA B 2026-12-06] A's table publish is the FEED half of A. With TaaBackendBridge=1, B owns the
     // image and C feeds the consumers from the DLSS evaluate; A keeps only the identification (the
     // Scene-layer handles the adapter reads) and must not publish a second table: one source at a time.
-    const bool pub = (mgpu::gpu1::taa_backend_bridge() == 0)
+    // [OWNER 2026-12-23] B (FSR2->DLSS) is the contract owner when FfxBackend=1
+    // (or FfxReplace=2) AND the FSR2 chain is actually armed. The game publishes
+    // two different contract sets on RE4: this A3 scene probe (RE handles) and
+    // the FSR2 pass chain (chain handles). Both writing the one calibrator table
+    // let the RE probe overwrite the chain's declaration between samples
+    // (R139b SAME=NO at f=2701, 2026-12-23). Keep the identity handoff, the
+    // [REP] probe, last-frame/tick and the camera publication below; only the
+    // duplicate table publish is withheld while B owns the contract.
+    const bool b_owns = mgpu::fsr2core::dlss_backend_owns_contract();
+    const bool chain_owns = mgpu::fsr2core::chain_will_publish();
+    if (b_owns)
+    {
+        static std::atomic<bool> said_owner{false};
+        if (!said_owner.exchange(true, std::memory_order_relaxed))
+            mgpu::diag::info("[MGPU][REP] table publish suppressed: FfxBackend=1 / FSR2->DLSS B route owns "
+                             "the contract for this session. Identity/last-frame/camera probe kept; one writer for the table.");
+    }
+    else if (chain_owns)
+    {
+        // [OWNER 2026-12-23] The active FSR2 pass chain is the contract owner
+        // in the direct A route too, not only under the DLSS B backend.  The
+        // A3 provider stays the identity/camera probe; letting it publish a
+        // second table here is the same two-writer race ARCH-008 closed for B.
+        static std::atomic<bool> said_chain{false};
+        if (!said_chain.exchange(true, std::memory_order_relaxed))
+            mgpu::diag::info("[MGPU][REP] table publish suppressed: the active FSR2 pass chain owns the "
+                             "contract table (A or B route). Identity/last-frame/camera probe kept.");
+    }
+    const bool pub = (mgpu::gpu1::taa_backend_bridge() == 0 && !chain_owns)
                          ? mgpu::calibrator::publish_external(t, 5u)
                          : false;
 
@@ -216,5 +288,7 @@ extern "C" __declspec(dllexport) int __cdecl mgpu_re_last_frame_info(int *render
 // the panel's START NOW button and the hotkey use (gpu1::ui_request_arm), so there is one arm path.
 extern "C" __declspec(dllexport) void __cdecl mgpu_re_arm_now()
 {
+    mgpu::diag::info("[MGPU][ARM] external mgpu_re_arm_now (REFramework scene notification) requested; "
+                     "ArmMode=manual ignores it, ArmMode=auto may start a fresh arm.");
     mgpu::gpu1::ui_request_arm();
 }

@@ -383,6 +383,10 @@ int monitor_index();
 // the graphics menu - leaves the consumer bound to an arrangement that is about
 // to be replaced.
 unsigned autoarm_frames();
+// [ARM-MODE 2026-12-24] ArmMode=manual (default) | auto; ArmKey=<VK name|number>
+// (default End).  Manual mode: initial OFF + fresh arm only on operator End.
+bool arm_mode_auto();
+unsigned arm_key_vk();
 
 // R246. THE STARTUP NGX PROBE IS DEFERRED UNTIL THE GAME HAS RENDERED.
 //
@@ -412,6 +416,10 @@ void set_mvec_extract_deciding(bool on); // R280j: armed, no source yet, candida
 // R280k: a contract title = the game's NGX Init was seen OR the calibrator holds the game's
 // own NGX table (DW-R1: Dawnwalker's Init never reaches the hook, its table does). Lock-free.
 bool game_contract_seen();
+// [OWNER 2026-12-23] depthsrc reports the handle it actually copied for a slot;
+// the seal uses it to verify the copy belongs to the session-bound owner's
+// declared depth handle set.  Plain atomic store, same game thread, no wait.
+void stream_note_depth_source(unsigned slot, unsigned long long handle);
 // R311: game_contract_seen() for the VECTOR path only - false when MVecSource is set (key absent: identical).
 bool vectors_contract();
 int  mvec_source_in_force();   // R311: MVecSource as stored (0 until the hold or R280's arm read it)
@@ -792,6 +800,22 @@ void ui_panel_drawn();
 bool ui_panel_is_open();
 void ui_request_arm();
 bool ui_take_arm_request();
+void ui_request_panel_arm();
+bool ui_take_panel_arm_request();
+// [REARM 2026-12-24] Operator-only full contract re-arm for Pipe=2: gate
+// producer, drain old pipeline, force a fresh owner epoch, clear guide views,
+// then resume when the new declaration binds.  One live transport allocation;
+// no resource resize in this cut.
+void ui_request_rearm();
+bool ui_take_rearm_request();
+bool stream_rearm_begin();
+void stream_rearm_service();
+// [ARM-MODE 2026-12-24] End OFF/ON latch + fresh arm (strict, event-driven).
+void stream_arm_off_init();
+int stream_arm_toggle();
+bool stream_arm_can_start_now();
+void stream_arm_service();
+void stream_arm_resume_xfg();
 
 // V28. Write a key into mgpu.ini and report whether it landed. THE RUNNING
 // SESSION IS UNCHANGED - every key is read at arm, so this takes effect on the

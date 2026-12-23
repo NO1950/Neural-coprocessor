@@ -109,6 +109,7 @@ std::uint64_t g_skipped_decl = 0ull;
 // printed verdicts, so [R486d] fires on change and not per frame
 std::uint64_t g_last_pick = ~0ull;
 unsigned g_last_unit = 99u;
+bool g_last_contract = false;   // label-only: was the last printed pick independently verified against the calibrator table?
 // [C2] the frame of the last declaration, for the gate's line. Nothing decides on it.
 std::uint64_t g_last_decl_f = 0ull;
 std::uint64_t g_lines = 0ull, g_changes = 0ull;
@@ -165,6 +166,7 @@ inline void init(int mode)
     g_st = mvecfunnel::state{};
     g_last_pick = ~0ull;
     g_last_unit = 99u;
+    g_last_contract = false;
     g_last_totals_f = ~0ull;
     g_lines = 0ull;
     g_changes = 0ull;
@@ -178,14 +180,14 @@ inline void init(int mode)
     {
         if (mode >= 2)
             mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL armed MODE 2 (read-only + VALIDITY GATE): every "
-                             "declared handle is tracked with the unit its content measures in and with its "
+                             "copy-call handle is tracked with the unit its content measures in and with its "
                              "catalogue rank. A field measured STILL/DEAD (>=95% zero), or a declared handle "
                              "the catalogue does not hold, is NOT copied this frame - the slot stays invalid "
                              "and the consumer is handed NONE, exactly as the depth lane already does. The "
                              "handle itself is never substituted. MVecFunnel=1 removes the gate, =0 the funnel.");
         else
-            mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL armed MODE 1 (read-only): every handle the game "
-                             "declares is tracked with the unit its content measures in and with its catalogue "
+            mgpu::diag::info("[MGPU][R486d] VECTOR FUNNEL armed MODE 1 (read-only): every handle handed to "
+                             "the vector copy route is tracked with the unit its content measures in and with its catalogue "
                              "rank, and the four-layer net ranks them. Nothing is copied differently by this: "
                              "the lane still copies what it copies today. MVecFunnel=2 adds the validity gate, "
                              "=0 silences the funnel.");
@@ -209,7 +211,7 @@ inline unsigned pick_fmt(std::uint64_t h)
 inline void note_switch()  { ++g_switched; }
 inline void note_refused() { ++g_refused; }
 
-// Called with the handle the game just declared for this frame.
+// Called with each handle handed to stream_mvec_copy for this frame (contract copy OR barrier candidate copy).
 inline void note_declared(std::uint64_t h, unsigned w, unsigned hh, unsigned fmt, std::uint64_t f,
                           bool desc_ok)
 {
@@ -355,12 +357,16 @@ inline void note_class(std::uint64_t h, double zero_pct, double mean_abs, unsign
     }
 }
 
-// Called once per declaration. Returns the RANKED identity for the log; the caller never delivers
-// it (DF-14: the lane copies the handle the game declared). `declared` is this call's handle, so
-// CONTRACT means "the game declared it", not "we picked it last time".
+// Called once per copy-call handle. Returns the RANKED identity for the log; the caller never
+// delivers it (DF-14). `declared` is only the handle handed to this stream_mvec_copy() call: it is
+// NOT proof of a contract (barrier candidates use the same copy door). `copy_is_contract` is the
+// caller's independent check of the calibrator's latest declaration; only then may the log say
+// CONTRACT. Otherwise a copy-handle match is labelled COPY / copy-handle-match. The ranked score
+// and is_block semantics are unchanged - this flag changes labels only.
 inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned render_w,
                               unsigned render_h, bool producing, unsigned reuse_window,
-                              float scale_x = 1.0f, float scale_y = 1.0f)
+                              float scale_x = 1.0f, float scale_y = 1.0f,
+                              bool copy_is_contract = false)
 {
     if (!on() || g_n == 0u) return 0ull;
     if (g_busy.exchange(true, std::memory_order_acq_rel)) { ++g_skipped; return g_last_pick; }
@@ -432,7 +438,15 @@ inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned 
     for (unsigned i = 0u; i < g_n; ++i)
         if (g_rows[i].handle == r.handle) { pick_unit = g_rows[i].unit; break; }
 
-    const bool changed = (r.handle != g_last_pick) || (pick_unit != g_last_unit);
+    const bool actual_contract = copy_is_contract && r.handle == declared;
+    const char *shown_layer = r.layer;
+    const char *shown_reason = r.reason;
+    if (r.handle == declared && !actual_contract)
+    {
+        shown_layer = "COPY";
+        shown_reason = "copy-handle-match";
+    }
+    const bool changed = (r.handle != g_last_pick) || (pick_unit != g_last_unit) || (actual_contract != g_last_contract);
     if (changed)
     {
         // [DF-14] COUNTING AND PRINTING ARE SEPARATE. The old code incremented g_changes only
@@ -446,19 +460,23 @@ inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned 
             char l[620];
             std::snprintf(l, sizeof l,
                           "[MGPU][R486d] MV PICK f=%llu | layer=%s | reason=%s | pick=0x%llx class=%s | "
-                          "candidates=%u | declared=0x%llx | scale=%.0f,%.0f -> %s | %s",
-                          (unsigned long long)f, r.layer, r.reason, (unsigned long long)r.handle,
+                          "candidates=%u | copy_handle=0x%llx contract=%s | scale=%.0f,%.0f -> %s | %s",
+                          (unsigned long long)f, shown_layer, shown_reason, (unsigned long long)r.handle,
                           (pick_unit == 1u) ? "PIX" : (pick_unit == 2u) ? "FRAC" : (pick_unit == 3u) ? "DEAD" : "UNKNOWN",
-                          n, (unsigned long long)declared,
+                          n, (unsigned long long)declared, actual_contract ? "yes" : "no",
                           scale_x, scale_y,
                           mvecfunnel::uv_scaled(in) ? "UV x extent = pixels (FRAC is usable here)"
                                                     : "unit-space, scale 1 (FRAC is no motion here)",
-                          (r.handle == 0ull) ? "RANKED NONE for this call; the lane still copies the DECLARED handle"
-                                             : "RANKED, NOT DELIVERED: the lane copies the DECLARED handle");
+                          (r.handle == 0ull) ? "RANKED NONE for this call; the lane still copies the handle handed to this copy call"
+                                             : (r.handle == declared)
+                                                 ? (actual_contract ? "RANKED, NOT DELIVERED: the lane copies the DECLARED handle"
+                                                                    : "RANKED, NOT DELIVERED: this is a copy-call handle, not a contract declaration")
+                                                 : "RANKED, NOT DELIVERED: the lane copies the handle handed to this copy call");
             mgpu::diag::info(l);
         }
         g_last_pick = r.handle;
         g_last_unit = pick_unit;
+        g_last_contract = actual_contract;
     }
 
     // the "just changed" flag is spent by the decision that saw it
@@ -476,7 +494,7 @@ inline std::uint64_t evaluate(std::uint64_t f, std::uint64_t declared, unsigned 
         char l[1400];
         int used = 0;
         used += std::snprintf(l + used, sizeof l - used,
-                              "[MGPU][R486d] DECLARED VECTORS f=%llu: %u handle(s) |",
+                              "[MGPU][R486d] COPY-CALL HANDLES f=%llu: %u handle(s) |",
                               (unsigned long long)f, g_n);
         for (unsigned i = 0u; i < g_n && used < (int)sizeof l - 110; ++i)
         {

@@ -1,26 +1,76 @@
-# Neural Coprocessor / MGPU Bridge（中文维护版：0.6.0 + XeSS-FG + HDR + FSR2→DLSS）
+# Neural Coprocessor / MGPU Bridge（clean-060 维护版：手动 End arm · 游戏内热改超分）
 
 **让第二张显卡跑游戏的 DLSS 神经渲染，第一张显卡继续渲染游戏。**
 
 **[English](README_EN.md)** | **简体中文**
 
-![release](https://img.shields.io/badge/release-fsr--evidence--20261208-orange)
+![release](https://img.shields.io/badge/release-manual--arm--20261224-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-**[下载](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[English](README_EN.md)** · **[简体中文](README.md)** · **[HDR 说明](docs/HDR_20261205_ZH.md)** · **[完整 0.6.0 差异](#我们和-060-的差别完整版)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
+**[下载](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[English](README_EN.md)** · **[12-24 更新](docs/UPDATE_20261224_ZH.md)** · **[HDR 说明](docs/HDR_20261205_ZH.md)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的一个维护分支（fork），默认分支为 `pr/060-xess-fg`。原作者是 **Marcelo Guibout**；本分支的 XeSS-FG、向量/深度通道、窗口/面板、HDR 颜色桥、KCD2 HDR10 quirk 和中文文档由 **NO1950** 维护。许可证仍是 MIT。
+本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的维护分支（fork），默认分支为 `pr/060-xess-fg`。当前版本是 **clean-060 + 契约 owner / 手动 End OFF/ON + 无时钟 fresh arm**。原作者是 **Marcelo Guibout**；XeSS-FG、向量/深度通道、窗口/面板、HDR、FSR2→DLSS、REFramework 整合、契约 owner 与当前 arm/guide 生命周期由 **NO1950** 维护。许可证仍是 MIT。
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> 最新构建：`2,156,544 B / DDC29054… / 2026-12-08`（FFX 证据纪律：有界注入 / create 上限 / 调试视图 / 镜头行 / 标题结论要契约）
+> 最新构建：**`2,254,336 B / B7AAB360…809D52 / 2026-12-24 06:49:42`**
+>
+> 包：`MGPU_Bridge_pack_20261224_full.zip`（278,077,845 B / 43 文件，全量）/ `MGPU_Bridge_pack_20261224_lite.zip`（14,855,552 B / 27 文件，轻量，不含大件运行库）。
 
 ---
 
-> 本节起**按时间倒序**：最新的更新在最上面，往下是更早的版本记录。
+## 2026-12-24 — 必须手动 End arm；游戏内改超分挡位不用重启
+
+**一句话**：默认不再自动 arm；进游戏看到原生画面后按 **End** 启动；之后在游戏里改 DLSS/FSR 超分挡位或 RT，按 **End OFF → End ON** 走一次 fresh arm 即可生效，**不需要退出游戏**。
+
+### 先读：手动 arm（默认）
+
+- 启动默认 **OFF**：桥窗口隐藏，看到原生游戏画面；`AutoArm=1` 在 manual 下**被忽略**。默认 RE4 `mgpu.ini` 没写 `ArmMode`/`ArmKey`，行为就是代码默认 **`ArmMode=manual`、`ArmKey=End`**。
+- 进到可操作 gameplay 后按 **End** 一次 → 桥 fresh arm，**无超时**等 owner/depth/MVec；成功日志 `[MGPU][ARM] fresh arm has a sealed frame`。
+- 再按 End → OFF（排空旧流水、释放 arm-scoped 资源，保留 device/present/XFG handover）；第三次按 → ON，按当前 owner/几何重建。
+- **不要在标题/读盘/菜单阶段按 End**：会 arm 到临时几何，进 gameplay 后 owner geometry 变化会 `EPOCH LOST`、guides withheld；进 gameplay 后 End OFF→ON 即可。启动页久留不会消耗任何超时。
+- 可选：`ArmMode=auto` 才启用 AutoArm + REFramework 外部通知；`ArmKey` 可配（默认 End）。建议保持 manual。
+
+### 游戏中改超分挡位 / RT：End OFF→ON，不重启
+
+改 DLSS/FSR 质量档、FSR 模式或 RT 等 **render-side** 设置后，旧 owner 会因 instance/geometry 改变而 `EPOCH LOST`；按 End OFF 排空并释放旧 arm-scoped 资源，再按 End ON 开新 epoch：复用 NGX session（不重复 Init）、销毁旧 params、按新几何重建 feature/transport，XFG 在第一帧新 guides 到来时重新 enable。
+
+- 适用：游戏内超分质量/模式、RT 等 **render-side** 变化（输出 swapchain 不变）。
+- 不保证：改实际显示分辨率/全屏模式导致 **app swapchain 重建**；这类需重启/专门的 chain re-arm。
+- RE4 5892 实测：4 次 End OFF/ON、5 次 arm、4 次 NGX session 复用、10 次 `CreateFeature Success`、4 次 `DestroyParameters Success`、5 次 XFG generation 重开；末段 `OWNER FRAME complete=yes pair=both`、`XFG GUIDE pair=1`、`tags=4201 fails=0`。
+
+### 本轮其它重要改动
+
+- **契约 owner / guide 账本**：严格配置（`DepthContract=1` 或 `DepthSource=1/4`）下每 stream/epoch 只绑定一个 depth+MV owner；缺字段/拷贝失败/尺寸拒绝/句柄不属 owner 时整对 withheld，不再逐字段回退 tap/census/carry；owner/instance/geometry 变化 → `EPOCH LOST`，只能显式新 epoch 重绑。
+- **删除时钟猜路线**：严格路径不再有 `240 pending → no-contract`、`STABLE_NEED=240`、`DepthHoldMax` 自动无 depth 等状态转换；无契约路线只由显式 legacy 配置选择（`DepthContract=0`、`DepthSource=0` 等），`pending` 永不自动变 `no_contract`。
+- **CP2077 菜单 churn 修复**：`handle_set` 改为 rolling recent window（32）：满则淘汰最旧、新 handle 必入窗；owner/epoch/instance/geometry 规则不变，菜单/背包切换不限总次数、内存固定。B7AA 在 CP2077 切菜单 60+ 次：`depth-handle-not-owned=0`、`ERROR=0`、`EPOCH LOST=0`、`R188=164`、`tags=2401 fails=0`，无闪烁/帧生成正常。
+- **外部场景通知不再冒充操作员**：REFramework `mgpu_re_arm_now()` 与面板 START NOW 拆成两个请求；manual 忽略 external（日志说明一次），只有 auto 接受。RE4 菜单自动 arm→入场几何丢失/初始闪由此修复。
+- **其它**：单 owner RE provider 约束、adapter selection 接口、NR/XeFG 共用 GuideRecord、Pipe=2 guide lifetime（取消 f+1 CQ lookahead）、`R188` depth churn 观测等。细节见 [12-24 更新](docs/UPDATE_20261224_ZH.md) 与 `CHANGELOG.md`。
+
+### 已验证 / 边界
+
+| 构建 | 游戏 / 路径 | 结果 |
+|---|---|---|
+| **B7AA** | **CP2077 / NGX** | 手动 End；60+ 次菜单：`depth-handle-not-owned=0`、`ERROR=0`、`EPOCH LOST=0`、`R188=164`、`tags=2401 fails=0`；无闪烁、FG 正常 |
+| **B7AA** | **FF7 Rebirth / FSR(FFX)→DLSS(NGX)** | 手动 End 多轮；owner=ffx 与 owner=ngx 均 `complete=yes`；用户无可见回归（日志含旧有 f=2,3 两条 BAD MAGIC） |
+| **6F22** | **CP2077 / NGX** | `depth-handle-not-owned=0`、`ERROR=0`、`R188=112`；无闪烁、FG 正常 |
+| **5892** | **RE4 / FSR2→DLSS** | 4 次 End OFF/ON、fresh arm、NGX 复用、XFG pause/resume、末段 complete/both |
+
+**边界**：仅覆盖 render-side 变化（输出 swapchain 不变）；严格配置下无 owner 只等/withhold，无自动 no-contract 回退；**无契约 TAA** 必须显式 legacy 配置（TAA A2/LUMA 当前只识别，不是 owner）；**CP2077 自带 FSR2.1/TAA** 不在 FFX 钩子覆盖内且默认 `MVecTap=0`，请用 DLSS 或显式 legacy/tap；`handle_set` 为 rolling32（当前 fresh handle 必接受，滑出窗口旧 handle 仍拒绝）。不是全游戏矩阵。
+
+**包（默认文件 = RE4 实测部署）**：
+- 全量 `MGPU_Bridge_pack_20261224_full.zip`（278,077,845 B / 43 文件 / SHA-256 `4a587401…e6f947`）：RE4 默认 `nvngx.dll_mgpu_bridge.addon64`（B7AA）、`mgpu.ini`（62,229 B / `FBD4EE1A…028B2`）、`panel_simple.txt`（7,433 B / `B42E8471…19809`；33 控件行全注册 + 33 `ui.*` 标签）、REFramework/ReShade/DLSS/XeSS 库、depth tap、runtime、文档/脚本/源码。
+- 轻量 `MGPU_Bridge_pack_20261224_lite.zip`（14,855,552 B / 27 文件 / SHA-256 `8a479b46…9f1820`）：只含 `dinput8.dll`、addon、`mgpu.ini`、`panel_simple.txt`、`re2_fw_config.txt`、depth tap、文档/脚本/源码；不含 ReShade/DLSS/XeSS 大件，需机器上已有。
+- 两包都带 `deploy.ps1`（自动备份 `*.bak_<时间戳>`）与新版 `check.ps1`（七条判据：加载/配置/B7AA 身份/manual 启动/End→ON/fresh frame/complete frame）。安装：关游戏 → `game_root\` 复制到 exe 同目录 → 进 gameplay 按 End → 首次验收。
+
+> **以下为历史版本记录（12-08 及更早）**。其中“REFramework 自动 arm / AutoArm 自动 arm”的说明已被 12-24 的手动 End 默认取代；保留原文仅供追溯。当前默认行为以本节为准。
+
+---
 
 ## 2026-12-08（续）新增：FFX 路线的证据纪律（`fsr-evidence-20261208`）
+
+（`fsr-evidence-20261208`）
 
 **一句话**：这一版不加能力，只把 FFX（A 段）路线上的**量具与结论**变成有证据的。六件事，每条都有判据行。
 
@@ -434,4 +484,3 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 MIT License，见 [`LICENSE`](LICENSE)。
 
 ---
-

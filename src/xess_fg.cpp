@@ -1473,6 +1473,60 @@ void stop_generation(const char *why)
     if (efg_ok(rr, "SetEnabled(0)")) diag::info(l); else diag::warn(l);
 }
 
+// [REARM 2026-12-24] A manual source re-arm stops guide production for at least
+// one poll.  Once generation is enabled, every present must carry the same
+// inputs, so it must be disabled before the gap and re-enabled only at the
+// first taggable present (the same rule as the handover's first enable).
+static bool g_rearm_paused = false;
+static bool g_rearm_restore_request = false;
+static bool g_rearm_restore_enabled = false;
+// Defined here so suspend/resume above can use it; the original definition
+// (with its full gate comment) is below.
+std::atomic<bool> g_gen_pending{false};
+
+bool suspend_generation_for_rearm(const char *why)
+{
+    if (!handover_live() || g_ctx == nullptr || efg_set_enabled == nullptr) return true;
+    if (g_rearm_paused) return true;
+    g_rearm_restore_request = g_gen_want;
+    g_rearm_restore_enabled = g_live_want_on.load(std::memory_order_relaxed);
+    // If currently enabled, close the provider generation before any guide-less
+    // present can be issued.  Refusal aborts the re-arm rather than leaving the
+    // provider running against a silent guide stream.
+    if (g_live_on.load(std::memory_order_relaxed))
+    {
+        const xefg_swapchain_result_t rr = efg_set_enabled(g_ctx, 0u);
+        char l[320];
+        snprintf(l, sizeof l, "[MGPU][XFG][HO] REARM PAUSE (%s): SetEnabled(0) returned %d (%s).",
+                 why ? why : "manual", (int)rr,
+                 efg_ok(rr, "SetEnabled(0)") ? "accepted" : "REFUSED - re-arm aborted");
+        if (efg_ok(rr, "SetEnabled(0)")) diag::info(l); else { diag::warn(l); return false; }
+    }
+    g_live_on.store(false, std::memory_order_relaxed);
+    g_live_want_on.store(false, std::memory_order_relaxed);
+    g_gen_pending.store(false, std::memory_order_relaxed);
+    g_gen_want = false;
+    g_rearm_paused = true;
+    return true;
+}
+
+void resume_generation_after_rearm()
+{
+    if (!g_rearm_paused) return;
+    g_rearm_paused = false;
+    if (!g_rearm_restore_request) return;
+    g_gen_want = true;
+    g_live_on.store(false, std::memory_order_relaxed);
+    g_live_want_on.store(false, std::memory_order_relaxed);
+    g_gen_pending.store(g_rearm_restore_enabled, std::memory_order_relaxed);
+    char l[300];
+    snprintf(l, sizeof l, "[MGPU][XFG][HO] REARM RESUME: generation request restored (%s); %s.",
+             g_rearm_restore_enabled ? "was enabled" : "user had it off",
+             g_rearm_restore_enabled ? "will enable at the first taggable present with new guides"
+                                     : "stays disabled");
+    diag::info(l);
+}
+
 void apply_live()
 {
     if (!g_live_dirty.exchange(false, std::memory_order_acq_rel)) return;
@@ -1828,7 +1882,8 @@ bool status_probe_on()
 // What this is NOT: a content gate. It never turns generation off again, it holds nothing, it has no timer
 // and no cooldown, and a title whose guides are ready on its first present enables at exactly the present it
 // always did. It is the provider's own precondition, applied at the only moment it can be checked.
-std::atomic<bool> g_gen_pending{false};
+// g_gen_pending is declared above the re-arm helpers so they can restore the
+// first-taggable-present gate.  See the original precondition comment there.
 
 bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
                ID3D12Resource *color, D3D12_RESOURCE_STATES color_state,
@@ -1864,6 +1919,10 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
         if (efg_ok(er, "SetEnabled"))
         {
             g_gen_pending.store(false, std::memory_order_relaxed);
+            // [REARM 2026-12-24] After a manual re-arm generation starts here,
+            // not in apply_live(); keep the panel/bookkeeping in step with it.
+            g_live_on.store(true, std::memory_order_relaxed);
+            g_live_want_on.store(true, std::memory_order_relaxed);
             snprintf(l, sizeof l,
                      "[MGPU][XFG][HO] generation ENABLED at the first taggable present (source frame %llu): "
                      "SetEnabled(1) returned %d (0 = SUCCESS). The handover no longer enables generation, so "

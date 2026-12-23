@@ -39,11 +39,44 @@
 #pragma once
 
 #include <windows.h>
+#include "contract_owner.hpp"
 
 namespace mgpu
 {
 namespace calibrator
 {
+
+// Field-level provenance.  The legacy table::src/evidence pair answers "who
+// published this snapshot last"; it cannot answer which row that publisher
+// declared, from which epoch/commit, or whether a field was inherited from a
+// previous publisher.  This record answers that for every role-bearing field.
+// It is filled by the ONE accepted publication; store_table() no longer merges
+// missing keys from a different writer in the same frame.
+enum table_field : unsigned char
+{
+    TF_COLOR = 0,
+    TF_DEPTH,
+    TF_MVEC,
+    TF_OUTPUT,
+    TF_MV_SCALE,
+    TF_JITTER,
+    TF_RESET,
+    TF_FLAGS,
+    TF_REACTIVE,
+    TF_TRANSPARENCY,
+    TF_COUNT
+};
+
+struct field_provenance
+{
+    unsigned char origin = 0;      // the publication's src (1..6), 0 absent
+    unsigned char evidence = 0;    // 1 declared / 3 inferred description
+    unsigned char present = 0;     // this key group was in that publication
+    unsigned char reserved = 0;
+    unsigned int epoch = 0;
+    unsigned long long frame = 0;  // calibrator frame at capture
+    unsigned long long commit = 0; // accepted publication ticket for this field
+};
 
 // ---- WHAT THE GAME TOLD NVIDIA, for one frame ----
 //
@@ -156,6 +189,16 @@ struct table
     // times the game has called EvaluateFeature on the tracked feature.
     unsigned long long frame;
     unsigned long long evals;
+
+    // [OWNER 2026-12-23] One-publisher-per-epoch record.  These are additive
+    // and zero-initialised by every existing `table t{};`.  commit is the
+    // accepted publication ticket (1..); epoch is the stream epoch stamped at
+    // publication; owner_instance is provider-specific (NGX feature handle /
+    // FFX context / FSR2 profile) and is used only to detect a rebuild.
+    unsigned long long commit;
+    unsigned long long owner_instance;
+    unsigned int epoch;
+    field_provenance field[TF_COUNT];
 };
 
 // have bits. A key group that never appears in a title is a finding about that
@@ -224,6 +267,30 @@ void uninstall();
 // blocks and never allocates - it is called from finish-effects, on the frame
 // path, and DEFECT E is the standing lesson about waits on that thread.
 bool read(table &out);
+
+// [OWNER 2026-12-23] One owner and one route per stream epoch.  The state is
+// changed only by an accepted publication and by the explicit epoch boundary
+// at stream arm; readers are bounded, lock-free snapshots like read(table).
+bool contract_owner_read(mgpu::contract::owner_epoch &out);
+bool begin_contract_epoch(mgpu::contract::owner_epoch &out);
+bool reset_contract_epoch(mgpu::contract::owner_epoch &out);
+void lock_no_contract_epoch(unsigned long long expected_epoch);
+
+// Fault injection only (ContractFault= in mgpu.ini, read at arm):
+// bit 1 = omit declared depth, bit 2 = omit declared MV before the owner
+// table is stored.  Zero in every normal run.  The seal sees a real missing
+// required field and must withhold BOTH guide halves; nothing here inserts a
+// substitute source.
+void set_contract_fault(unsigned mask);
+
+// R825 freshness (ported from the verified GTA6/VODKA rootfix, 2026-12-23):
+// number of completed publications to the shared table. Incremented only
+// after the table and its seqlock are published. A changed value therefore
+// guarantees read(table) can return a newer snapshot than the last look.
+// g_captures cannot serve as this ticket because it is incremented before
+// store_table() actually publishes. Used by the contract-reset consumer so a
+// cached Reset=1 is never replayed once the provider stops publishing.
+unsigned long long table_writes();
 
 // [CAM 2026-11-29] THE GAME'S CAMERA STATEMENT, published for the frame-generation feed.
 //
@@ -443,7 +510,7 @@ void external_note_scene(unsigned long long handle);
 // while DLSS captures). Always true.
 // F1/F3: the provider label is 2 for the FFX upscale dispatch, 3 for the RE4 pass-hash route,
 // 5 for the RE Engine Scene-layer provider (a peer of NGX/FFX/FSR2/legacy FSR2).
-bool publish_external(table t, unsigned char src = 2u);
+bool publish_external(table t, unsigned char src = 2u, unsigned long long *commit_out = nullptr);
 unsigned long long contract_frame_counter();   // R382a: FSR contract publishes so far (0 for ever without FfxHook)
 
 } // namespace calibrator

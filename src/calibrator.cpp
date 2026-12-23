@@ -190,6 +190,11 @@ std::atomic<unsigned long long> g_gpa_calls{0};    // GetProcAddress seen
 std::atomic<unsigned long long> g_resolved{0};     // times NGX eval handed out
 std::atomic<unsigned long long> g_evals{0};        // evaluates intercepted
 std::atomic<unsigned long long> g_captures{0};     // evaluates we read
+// R825 freshness: completed publications to g_tbl. Increment AFTER g_tbl and
+// the g_seq fence are published. g_captures is incremented before store_table()
+// finishes and therefore cannot prove that read() will return the new table.
+// Ported from the GTA6/VODKA rootfix (2026-12-22, 3cd0c55d) into clean-060.
+std::atomic<unsigned long long> g_table_writes{0};
 // [N1-b 2026-11-25] ... of which this many came from the game's FRAME GENERATOR (id 11). Its block is not a
 // scene declaration: on a title that upscales with FSR it is the only NGX evaluate, and counting it as a scene
 // capture made the FSR route stand down for the whole run (measured 22:00: published 524, then 0 for 40 s,
@@ -457,6 +462,14 @@ void decode_flags(unsigned int fl, table &t)
 // costs one frame of staleness. A writer that waits costs the game.
 std::atomic<unsigned> g_seq{0};
 table g_tbl{};
+// [OWNER 2026-12-23] Serialises publications and owns the epoch/route record.
+// This is held for one table copy on the game's render thread; it is never
+// held across a GPU wait, a callback or a log consumer.  Readers use the
+// bounded lock-free paths below.
+std::mutex g_pub_cs;
+mgpu::contract::owner_epoch g_owner_epoch{};
+std::atomic<unsigned> g_contract_fault{0u};
+std::atomic<unsigned long long> g_contract_bind_epoch{0ull};
 
 double g_qpc_to_ns = 0.0;
 
@@ -832,55 +845,209 @@ static void cam_publish(const NVSDK_NGX_Parameter *p)
 
 // read_camera is defined OUTSIDE this anonymous namespace (it is public); see the note there.
 
-// ---- [DF-19 2026-11-25] TWO PROVIDERS, ONE FRAME, ONE TABLE: MERGE, DO NOT CLOBBER ----
+// ---- [OWNER 2026-12-23] ONE PUBLICATION, ONE FRAME ACCOUNT ----
 //
-// The FFX route already published into this table (alt_ffx_hook.cpp calls publish_external), so the
-// storage was shared all along - but whoever wrote last won. Measured on the FSR lane that same day:
-// the FSR upscale call declared mvec=0x13ea2a4090 every frame ([R381]), and the game's NGX feature -
-// a different one, evaluated later in the same frame - published a table without KEY_MVEC, so
-// [R139b] read declared=0x0 in 14 of 17 samples while the contract had been sitting right there.
+// The old store_table() merged missing keys from a previous table with the
+// same `frame` stamp.  That was the field-level fallback at the table itself:
+// an NGX evaluate without MVEC inherited the FFX route's MVEC, or an FFX
+// publication inherited the scene probe's depth.  [R139b] then called the
+// result "one table" even though its fields came from two dispatches.
 //
-// THE RULE: a provider may ADD to this frame's table, never clear a key another provider measured for
-// the same frame. Clearing would need a provider that knows the key is gone, which neither of them
-// does - both read an optional parameter block. The merged keys are the ones a consumer acts on: the
-// resources, the render extent, and the vector scale.
-static void store_table(table t)
+// There is now no cross-publication merge.  A provider hands over exactly the
+// fields it read from ITS declaration; absent stays absent.  Before storage
+// the epoch rule decides whether that publication is allowed at all.  If a
+// later publisher belongs to another owner, another feature/context or another
+// geometry, the epoch is marked lost and both requests are rejected until an
+// explicit new epoch - never blended with the previous owner's fields.
+static void stamp_field(table &t, table_field f, unsigned key_bit)
 {
-    const table prev = g_tbl;
-    if ((g_seq.load(std::memory_order_relaxed) & 1u) == 0u && prev.frame == t.frame)
-    {
-        if ((t.have & KEY_COLOR) == 0u && (prev.have & KEY_COLOR) != 0u) { t.color = prev.color; t.have |= KEY_COLOR; }
-        if ((t.have & KEY_DEPTH) == 0u && (prev.have & KEY_DEPTH) != 0u) { t.depth = prev.depth; t.have |= KEY_DEPTH; }
-        if ((t.have & KEY_MVEC) == 0u && (prev.have & KEY_MVEC) != 0u) { t.mvec = prev.mvec; t.have |= KEY_MVEC; }
-        if ((t.have & KEY_OUTPUT) == 0u && (prev.have & KEY_OUTPUT) != 0u) { t.output = prev.output; t.have |= KEY_OUTPUT; }
-        // F1: the optional guides follow the same same-frame merge rule as the four mandatory resources -
-        // a second capture in this frame that did not declare them must not erase the ones that did.
-        if ((t.have & KEY_REACTIVE) == 0u && (prev.have & KEY_REACTIVE) != 0u)
-        { t.reactive = prev.reactive; t.have |= KEY_REACTIVE; }
-        if ((t.have & KEY_TRANSPARENCY) == 0u && (prev.have & KEY_TRANSPARENCY) != 0u)
-        { t.transparency = prev.transparency; t.have |= KEY_TRANSPARENCY; }
-        if ((t.have & KEY_MV_SCALE) == 0u && (prev.have & KEY_MV_SCALE) != 0u)
-        { t.mv_scale_x = prev.mv_scale_x; t.mv_scale_y = prev.mv_scale_y; t.have |= KEY_MV_SCALE; }
-        if ((t.have & KEY_RENDER_EXT) == 0u && (prev.have & KEY_RENDER_EXT) != 0u)
-        { t.render_w = prev.render_w; t.render_h = prev.render_h; t.have |= KEY_RENDER_EXT; }
-    }
-    // Publish. Odd sequence while the fields are in flux.
+    if ((t.have & key_bit) == 0u) return;
+    field_provenance &p = t.field[f];
+    p.origin = t.src;
+    p.evidence = t.evidence;
+    p.present = 1u;
+    p.reserved = 0u;
+    p.epoch = t.epoch;
+    p.frame = t.frame;
+    p.commit = t.commit;
+}
+
+static void fill_field_provenance(table &t)
+{
+    for (unsigned i = 0; i < TF_COUNT; ++i) t.field[i] = field_provenance{};
+    stamp_field(t, TF_COLOR, KEY_COLOR);
+    stamp_field(t, TF_DEPTH, KEY_DEPTH);
+    stamp_field(t, TF_MVEC, KEY_MVEC);
+    stamp_field(t, TF_OUTPUT, KEY_OUTPUT);
+    stamp_field(t, TF_MV_SCALE, KEY_MV_SCALE);
+    stamp_field(t, TF_JITTER, KEY_JITTER);
+    stamp_field(t, TF_RESET, KEY_RESET);
+    stamp_field(t, TF_FLAGS, KEY_FLAGS);
+    stamp_field(t, TF_REACTIVE, KEY_REACTIVE);
+    stamp_field(t, TF_TRANSPARENCY, KEY_TRANSPARENCY);
+}
+
+// Caller holds g_pub_cs.  The ticket is assigned here, only to an accepted
+// publication; rejected attempts never advance table_writes(), so R825's
+// freshness edge cannot fire on a discarded source.
+static void store_table_locked(table t)
+{
+    t.commit = g_table_writes.load(std::memory_order_relaxed) + 1ull;
+    fill_field_provenance(t);
+    // Odd sequence while the fields are in flux.
     g_seq.fetch_add(1u, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);
     g_tbl = t;
     std::atomic_thread_fence(std::memory_order_release);
     g_seq.fetch_add(1u, std::memory_order_release);
+    g_table_writes.fetch_add(1ull, std::memory_order_release);
 }
 
-void capture(const NVSDK_NGX_Parameter *p, bool from_fg = false)
+// Epoch invalidation writes an explicit empty snapshot (no fields, no owner,
+// but the new epoch and a fresh publication ticket).  Consumers therefore
+// cannot keep reading an old accepted table after an owner loss or an explicit
+// epoch boundary; this is the 2RadeonNR epoch/token invalidation rule applied
+// to the existing single table instead of adding another queue.
+static void invalidate_table_locked(unsigned epoch)
 {
-    if (p == nullptr) return;
+    table tomb{};
+    tomb.epoch = epoch;
+    tomb.frame = g_frames.load(std::memory_order_relaxed);
+    tomb.evals = g_evals.load(std::memory_order_relaxed);
+    tomb.src = 0u;
+    tomb.evidence = 0u;
+    store_table_locked(tomb);
+}
+
+static bool commit_table_locked(table &t, unsigned char src, unsigned char evidence)
+{
+    const mgpu::contract::owner_epoch before = g_owner_epoch;
+    const unsigned rw = (t.have & KEY_RENDER_EXT) != 0u ? t.render_w : 0u;
+    const unsigned rh = (t.have & KEY_RENDER_EXT) != 0u ? t.render_h : 0u;
+    const unsigned dw = (t.have & KEY_DISPLAY_EXT) != 0u ? t.display_w : 0u;
+    const unsigned dh = (t.have & KEY_DISPLAY_EXT) != 0u ? t.display_h : 0u;
+    // The unified owner ledger is the contract guide path; it needs the
+    // declared-depth adapter enabled (DepthContract=1 or DepthSource=1/4).
+    // With no such adapter the run is an explicit legacy configuration and
+    // keeps its old table/fallback behaviour rather than binding an owner and
+    // silently withholding every guide.  This is config opt-in, not a title
+    // or hash branch.
+    const bool declared_guide = evidence == 1u && mgpu::contract::is_guide_owner_family(src);
+    // Match the adapter to the API that actually publishes this table: an NGX
+    // table needs the DLSS/NGX declared-depth adapter, while FFX/FSR2 chain/
+    // legacy FSR2 need the FSR declared-depth adapter.  DepthContract=1 turns
+    // both on.  A mismatched half-configured legacy run must not bind an owner
+    // whose depth would never be copied.
+    const bool depth_adapter_on = (src == 1u)
+        ? mgpu::depthsrc::wants_dlss() : mgpu::depthsrc::wants_fsr();
+    unsigned char offer_src = src;
+    unsigned char offer_evidence = evidence;
+    if (declared_guide && !depth_adapter_on)
+    {
+        static unsigned long long said_legacy_epoch = 0ull;
+        if (said_legacy_epoch != g_owner_epoch.epoch)
+        {
+            said_legacy_epoch = g_owner_epoch.epoch;
+            mgpu::diag::info("[MGPU][OWNER] guide ledger stays legacy: DepthContract/DepthSource declared-depth "
+                             "adapter is not enabled in this configuration; no owner is bound and the existing "
+                             "tap/census routes are left unchanged.");
+        }
+        offer_src = 0u;
+        offer_evidence = 0u;
+    }
+    const mgpu::contract::offer_decision d = mgpu::contract::offer_publication(
+        g_owner_epoch, offer_src, offer_evidence, t.owner_instance, rw, rh, dw, dh);
+    if (!d.accepted)
+    {
+        static unsigned long long said_late_epoch = 0ull;
+        static unsigned long long said_non_owner_epoch = 0ull;
+        if (d.result == mgpu::contract::offer_result::rejected_late_contract)
+        {
+            if (said_late_epoch != g_owner_epoch.epoch)
+            {
+                said_late_epoch = g_owner_epoch.epoch;
+                char l[420];
+                snprintf(l, sizeof l,
+                         "[MGPU][OWNER] LATE CONTRACT REFUSED epoch=%llu src=%u instance=0x%llx: "
+                         "this epoch was already locked to the no-contract route. Explicit restart "
+                         "required; the table stays on the no-contract route, no mid-stream switch.",
+                         g_owner_epoch.epoch, (unsigned)src, (unsigned long long)t.owner_instance);
+                mgpu::diag::warn(l);
+            }
+        }
+        else if (d.result == mgpu::contract::offer_result::rejected_nonowner_while_bound)
+        {
+            if (said_non_owner_epoch != g_owner_epoch.epoch)
+            {
+                said_non_owner_epoch = g_owner_epoch.epoch;
+                char l[420];
+                snprintf(l, sizeof l,
+                         "[MGPU][OWNER] NON-OWNER PUBLICATION REFUSED epoch=%llu owner=%u src=%u: "
+                         "one declared owner already owns this epoch; a description/identity source "
+                         "cannot overwrite its table.", g_owner_epoch.epoch,
+                         (unsigned)g_owner_epoch.src, (unsigned)src);
+                mgpu::diag::info(l);
+            }
+        }
+        if (d.became_lost)
+        {
+            char l[520];
+            snprintf(l, sizeof l,
+                     "[MGPU][OWNER] EPOCH LOST epoch=%llu old_owner=%u new_src=%u old_instance=0x%llx "
+                     "new_instance=0x%llx old_geometry=%ux%u/%ux%u new_geometry=%ux%u/%ux%u reason=%s. "
+                     "No automatic source switch; depth+MV stay absent until explicit restart/new epoch.",
+                     g_owner_epoch.epoch, (unsigned)before.src, (unsigned)src,
+                     (unsigned long long)before.instance, (unsigned long long)t.owner_instance,
+                     before.render_w, before.render_h, before.display_w, before.display_h,
+                     rw, rh, dw, dh, mgpu::contract::offer_result_name(d.result));
+            mgpu::diag::warn(l);
+            // Old fields/handles must not remain visible to R103, R825 or any
+            // optional-field reader after the epoch is closed.
+            invalidate_table_locked(static_cast<unsigned>(g_owner_epoch.epoch));
+        }
+        return false;
+    }
+    if (d.newly_bound)
+    {
+        g_contract_bind_epoch.store(g_owner_epoch.epoch, std::memory_order_release);
+        char l[420];
+        snprintf(l, sizeof l,
+                 "[MGPU][OWNER] BOUND epoch=%llu owner=%u instance=0x%llx geometry=%ux%u/%ux%u. "
+                 "This owner alone may publish the contract table in this epoch.",
+                 g_owner_epoch.epoch, (unsigned)g_owner_epoch.src,
+                 (unsigned long long)g_owner_epoch.instance,
+                 g_owner_epoch.render_w, g_owner_epoch.render_h,
+                 g_owner_epoch.display_w, g_owner_epoch.display_h);
+        mgpu::diag::info(l);
+    }
+
+    // Fault injection is applied before storage, after the owner accepted the
+    // descriptor.  Omitting the key from the stored table is the injected
+    // failure; no fallback field is supplied here.
+    const unsigned fault = g_contract_fault.load(std::memory_order_relaxed);
+    if (fault != 0u)
+    {
+        if ((fault & 1u) != 0u) { t.have &= ~KEY_DEPTH; t.depth = 0ull; }
+        if ((fault & 2u) != 0u) { t.have &= ~KEY_MVEC; t.mvec = 0ull; }
+    }
+
+    t.src = src;
+    t.evidence = evidence;
+    t.epoch = static_cast<unsigned>(g_owner_epoch.epoch);
+    store_table_locked(t);
+    return true;
+}
+
+bool capture(const NVSDK_NGX_Parameter *p, bool from_fg = false, unsigned long long owner_instance = 0ull)
+{
+    if (p == nullptr) return false;
 
     const unsigned long long t0 = qpc();
 
     table t{};
     t.frame = g_frames.load(std::memory_order_relaxed);
     t.evals = g_evals.load(std::memory_order_relaxed);
+    t.owner_instance = owner_instance;
 
     if (get_res(p, K_COLOR,  t.color))  t.have |= KEY_COLOR;
     if (get_res(p, K_DEPTH,  t.depth))  t.have |= KEY_DEPTH;
@@ -949,7 +1116,12 @@ void capture(const NVSDK_NGX_Parameter *p, bool from_fg = false)
     // fills in does not reach it. This is the game's own evaluate - a declaration - and game_contract_seen()
     // now asks for exactly that (evidence 1); leaving it 0 would read every NGX title as having no contract.
     t.evidence = 1u;
-    if (!from_fg) store_table(t);
+    bool stored = false;
+    if (!from_fg)
+    {
+        std::lock_guard<std::mutex> lock(g_pub_cs);
+        stored = commit_table_locked(t, 1u, 1u);
+    }
 
     // R283: which thread evaluates the game's scene. One thread-id read and
     // one load per capture; the stores run only when the thread changes.
@@ -967,10 +1139,15 @@ void capture(const NVSDK_NGX_Parameter *p, bool from_fg = false)
         }
     }
 
-    g_captures.fetch_add(1, std::memory_order_relaxed);
+    // A publication refused by the owner rule is not a scene capture.  FFX's
+    // scene_caps() yield gate must not treat a rejected competing writer as a
+    // new declaration and stand down forever.  FG reads still count in both
+    // buckets, so their difference stays zero.
+    if (stored || from_fg) g_captures.fetch_add(1, std::memory_order_relaxed);
     if (from_fg) g_fg_captures.fetch_add(1ull, std::memory_order_relaxed);   // [N1-b] after g_captures, so fg <= captures always
     g_cost_ns.fetch_add((unsigned long long)((double)(qpc() - t0) * g_qpc_to_ns),
                         std::memory_order_relaxed);
+    return stored || from_fg;
 }
 
 // ---- D2.0 NR STEP ONE: WHAT EACH EVALUATE SAYS, FOR THE FRAME-GEN MAP ----
@@ -1094,7 +1271,9 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
 
         if (take)
         {
-            capture(p, is_fg);
+            const bool published = capture(p, is_fg, (unsigned long long)(uintptr_t)h);
+            if (published)
+            {
 
             // ---- R106: THE COPY, TAKEN HERE INSTEAD OF AT A BARRIER ----
             // Before the real evaluate runs, because the game has finished
@@ -1211,6 +1390,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
                                                          dt6.depth_x, dt6.depth_y);
                 }
             }
+            } // published: a refused competing owner declares/copies nothing
         }
     }
 
@@ -1505,8 +1685,8 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate11(ID3D11DeviceContext *ctx,
             take = false;
         if (take)
         {
-            capture(p);
-            const int ec = g_eval_copy_mode.load(std::memory_order_relaxed);
+            const bool published = capture(p, false, (unsigned long long)(uintptr_t)h);
+            const int ec = published ? g_eval_copy_mode.load(std::memory_order_relaxed) : 0;
             if (ec != 0 && ctx != nullptr && g_mvec_hook11_fn != nullptr)
             {
                 const unsigned long long fr = g_frames.load(std::memory_order_relaxed);
@@ -2650,6 +2830,11 @@ unsigned long long scene_captures()   // R281
     return g_captures.load(std::memory_order_relaxed);
 }
 
+unsigned long long table_writes()
+{
+    return g_table_writes.load(std::memory_order_acquire);
+}
+
 unsigned long long fg_captures()      // [N1-b] the subset of scene_captures() that came from the frame generator
 {
     return g_fg_captures.load(std::memory_order_relaxed);
@@ -3247,11 +3432,10 @@ void external_note_scene(unsigned long long handle)
 static std::atomic<unsigned long long> g_contract_frames{0};
 unsigned long long contract_frame_counter() { return g_contract_frames.load(std::memory_order_relaxed); }
 
-bool publish_external(table t, unsigned char src)
+bool publish_external(table t, unsigned char src, unsigned long long *commit_out)
 {
     // R382: no Calib test. N01950's instruction for the hook routes is Calib=0 (no install rungs); the table is
     // read by read(), which asks only whether anything was ever captured.
-    g_contract_frames.fetch_add(1ull, std::memory_order_relaxed);
     t.frame = g_frames.load(std::memory_order_relaxed);
     t.evals = g_evals.load(std::memory_order_relaxed);
     // [DF-19 2026-11-25] SAME TABLE, SAME MERGE RULE, AND NOW LABELLED. The FFX upscale call is the
@@ -3263,9 +3447,78 @@ bool publish_external(table t, unsigned char src)
     // is what keeps every one of them byte-for-byte the behaviour it had before the field existed.
     // The DX11 tap route sets 3 explicitly and game_contract_seen() ignores anything below 1.
     if (t.evidence == 0u) t.evidence = 1u;
-    store_table(t);
+    {
+        std::lock_guard<std::mutex> lock(g_pub_cs);
+        if (!commit_table_locked(t, src, t.evidence)) return false;
+    }
+    g_contract_frames.fetch_add(1ull, std::memory_order_relaxed);
     g_captures.fetch_add(1, std::memory_order_relaxed);
+    if (commit_out != nullptr) *commit_out = t.commit;
     return true;
+}
+
+bool contract_owner_read(mgpu::contract::owner_epoch &out)
+{
+    std::lock_guard<std::mutex> lock(g_pub_cs);
+    out = g_owner_epoch;
+    return true;
+}
+
+bool begin_contract_epoch(mgpu::contract::owner_epoch &out)
+{
+    std::lock_guard<std::mutex> lock(g_pub_cs);
+    mgpu::contract::begin_epoch(g_owner_epoch);
+    invalidate_table_locked(static_cast<unsigned>(g_owner_epoch.epoch));
+    out = g_owner_epoch;
+    char l[360];
+    snprintf(l, sizeof l,
+             "[MGPU][OWNER] EPOCH %llu state=%s owner=%u instance=0x%llx geometry=%ux%u/%ux%u. "
+             "The epoch boundary is explicit (stream arm); no mid-epoch owner fallback is allowed.",
+             g_owner_epoch.epoch, mgpu::contract::owner_state_name(g_owner_epoch.state),
+             (unsigned)g_owner_epoch.src, (unsigned long long)g_owner_epoch.instance,
+             g_owner_epoch.render_w, g_owner_epoch.render_h,
+             g_owner_epoch.display_w, g_owner_epoch.display_h);
+    mgpu::diag::info(l);
+    return true;
+}
+
+// [REARM 2026-12-24] Explicit operator re-arm after the upstream upscaler was
+// toggled/rebuilt.  A still-bound old owner must NOT be carried into this new
+// epoch: that would let the old instance re-bind before the replacement exists.
+// Force pending + clear the owner/table ticket; only a later accepted
+// publication can bind the new epoch.  No stream/GPU resource is touched here.
+bool reset_contract_epoch(mgpu::contract::owner_epoch &out)
+{
+    std::lock_guard<std::mutex> lock(g_pub_cs);
+    mgpu::contract::reset_epoch(g_owner_epoch);
+    invalidate_table_locked(static_cast<unsigned>(g_owner_epoch.epoch));
+    out = g_owner_epoch;
+    char l[420];
+    snprintf(l, sizeof l,
+             "[MGPU][OWNER] REARM EPOCH %llu forced state=pending src=none instance=0: old owner/table invalidated; "
+             "waiting for a NEW accepted declaration before any guide is committed.",
+             g_owner_epoch.epoch);
+    mgpu::diag::info(l);
+    return true;
+}
+
+void lock_no_contract_epoch(unsigned long long expected_epoch)
+{
+    std::lock_guard<std::mutex> lock(g_pub_cs);
+    if (g_owner_epoch.epoch != expected_epoch || g_owner_epoch.state != mgpu::contract::owner_state::pending)
+        return;
+    mgpu::contract::lock_no_contract(g_owner_epoch, expected_epoch);
+    char l[300];
+    snprintf(l, sizeof l,
+             "[MGPU][OWNER] EPOCH %llu LOCKED no-contract before its first sealed frame; "
+             "tap/census/estimate routes may feed this epoch, a late contract publication must wait "
+             "for an explicit restart.", g_owner_epoch.epoch);
+    mgpu::diag::info(l);
+}
+
+void set_contract_fault(unsigned mask)
+{
+    g_contract_fault.store(mask, std::memory_order_relaxed);
 }
 
 } // namespace calibrator

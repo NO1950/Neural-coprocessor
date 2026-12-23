@@ -1,22 +1,73 @@
-# Neural Coprocessor / MGPU Bridge
+# Neural Coprocessor / MGPU Bridge (clean-060 maintenance build: manual End arm · live upscaler switching)
 
 **Run DLSS Neural Rendering on a second GPU while the first GPU renders the game.**
 
 **English** | **[简体中文](README.md)**
 
-![release](https://img.shields.io/badge/release-fsr--evidence--20261208-orange)
+![release](https://img.shields.io/badge/release-manual--arm--20261224-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-**[Download](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[简体中文](README.md)** · **[HDR note](#hdr-support-matrix)** · **[Full 0.6.0 delta](#what-is-different-from-060)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
+**[Download](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[简体中文](README.md)** · **[2026-12-24 update](docs/UPDATE_20261224_ZH.md)** · **[HDR note](#hdr-support-matrix)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-> **Note:** this is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0, not the author's original release. The branch `pr/060-xess-fg` carries a large XeSS-FG / depth / vector / panel delta plus the 2026-12-05 HDR work. Read the HDR matrix before enabling HDR + frame generation.
+This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default branch `pr/060-xess-fg`). The current build is **clean-060 + contract owner / manual End OFF/ON + clock-free fresh arm**. The author is Marcelo Guibout; XeSS-FG, the depth/vector lanes, window/panel, HDR, FSR2→DLSS, REFramework integration, the contract ledger and the current arm/guide lifetime are maintained by NO1950. MIT license.
 
-> **Latest build:** `2,156,544 B / DDC29054… / 2026-12-08` (FFX evidence discipline: bounded injection / create ceiling / debug view / lens line / title verdicts need a contract)
+> **Download / releases:** <https://github.com/NO1950/Neural-coprocessor/releases>
+>
+> **Latest build:** **`2,254,336 B / B7AAB360…809D52 / 2026-12-24 06:49:42`**
+>
+> Packages: `MGPU_Bridge_pack_20261224_full.zip` (278,077,845 B / 43 files, full) / `MGPU_Bridge_pack_20261224_lite.zip` (14,855,552 B / 27 files, lite, no large third-party runtimes).
+
+---
+
+## 2026-12-24 — Manual End arm; change upscaler quality in-game without restarting
+
+**In one line:** the bridge no longer arms itself. Start the game, enter gameplay, press **End** to arm. To change DLSS/FSR quality, FSR mode or RT in-game, press **End OFF → End ON** for a fresh arm on the new owner/geometry — no game restart.
+
+### Read first: manual arm (default)
+
+- Startup is **OFF**: the bridge window is hidden and you see the native game. `AutoArm=1` is **ignored** in manual mode. The default RE4 `mgpu.ini` does not spell out `ArmMode`/`ArmKey`; the code defaults are **`ArmMode=manual`, `ArmKey=End`**.
+- Enter playable gameplay, press **End** once → fresh arm waits for an owner/depth/MVec with **no timeout**; success is `[MGPU][ARM] fresh arm has a sealed frame`.
+- Press End again → OFF (drain, release arm-scoped resources, keep device/present/XFG handover); press again → ON, rebuilt for the current owner/geometry.
+- **Do not press End in the title/loading/menu screen**: that arms on temporary geometry; entering gameplay then causes `EPOCH LOST`/withheld guides until you press End OFF→ON. Staying on the title screen consumes no timeout.
+- Optional: `ArmMode=auto` enables AutoArm + external REFramework notification; `ArmKey` is configurable (default End). Manual is recommended.
+
+### Change upscaler quality / RT in-game: End OFF→ON, no restart
+
+Changing DLSS/FSR quality, FSR mode or RT changes the declared owner's instance/geometry → `EPOCH LOST`. Press End OFF (drain; release old arm-scoped resources), then End ON (new epoch; reuse the NGX session, destroy old params, rebuild NGX features/transport at the new geometry; XFG re-enables on the first new-guide present).
+
+- Covered: **render-side** changes inside gameplay (upscaler quality/mode, RT) with the output swapchain unchanged.
+- Not covered: changes to the actual display resolution/fullscreen mode that rebuild the app swapchain; use a restart or a chain re-arm for those.
+- RE4 5892 evidence: 4 End OFF/ON cycles, 5 arms, 4 NGX-session reuses, 10 `CreateFeature Success`, 4 `DestroyParameters Success`, 5 XFG generation enables; final `OWNER FRAME complete=yes pair=both`, `XFG GUIDE pair=1`, `tags=4201 fails=0`.
+
+### Other changes in this build
+
+- **Contract owner ledger:** under strict config (`DepthContract=1` or `DepthSource=1/4`) each stream/epoch binds one depth+MV owner; missing field/copy failure/size refusal/unowned handle withholds the whole pair — no per-field tap/census/carry fallback; owner/instance/geometry change → `EPOCH LOST`, re-arm only via an explicit new epoch.
+- **No clock-guessed routes:** strict paths no longer have `240 pending → no-contract`, `STABLE_NEED=240` or automatic `DepthHoldMax` fallbacks; no-contract is an explicit legacy configuration (`DepthContract=0`, `DepthSource=0`, etc.); `pending` never auto-locks no-contract.
+- **CP2077 menu churn:** `handle_set` is now a rolling recent window (32): evict oldest when full, always admit the new handle; owner/epoch/instance/geometry rules unchanged. B7AA with 60+ menu switches: `depth-handle-not-owned=0`, `ERROR=0`, `EPOCH LOST=0`, `R188=164`, `tags=2401 fails=0`; no flicker, frame generation normal.
+- **External scene notifications are not operator input:** REFramework `mgpu_re_arm_now()` and panel START NOW use separate request channels; manual ignores external (logged once), only auto accepts it. Fixes the RE4 menu auto-arm → geometry-loss → initial flicker.
+- Also: single-owner RE provider guard, adapter-selection interface, shared NR/XeFG GuideRecord, Pipe=2 guide lifetime (no f+1 CQ lookahead), `R188` depth-churn telemetry. Details in [2026-12-24 update](docs/UPDATE_20261224_ZH.md) and `CHANGELOG.md`.
+
+### Verified / boundaries
+
+| Build | Game / path | Result |
+|---|---|---|
+| **B7AA** | CP2077 / NGX | manual End; 60+ menu switches: `depth-handle-not-owned=0`, `ERROR=0`, `EPOCH LOST=0`, `R188=164`, `tags=2401 fails=0`; no flicker, FG normal |
+| **B7AA** | FF7 Rebirth / FSR(FFX)→DLSS(NGX) | multiple manual End cycles; both owner=ffx and owner=ngx frames `complete=yes`; user reports no visible regression (two old f=2,3 BAD MAGIC log lines remain) |
+| **6F22** | CP2077 / NGX | `depth-handle-not-owned=0`, `ERROR=0`, `R188=112`; no flicker, FG normal |
+| **5892** | RE4 / FSR2→DLSS | 4 End OFF/ON, fresh arm, NGX session reuse, XFG pause/resume, final complete/both |
+
+**Boundaries:** render-side changes only (output swapchain unchanged); under strict config a missing owner waits/withholds (no automatic no-contract fallback); **no-contract TAA** needs explicit legacy config (TAA A2/LUMA currently identify only, not owners); **CP2077 built-in FSR2.1/TAA** is outside the FFX hook and defaults to `MVecTap=0` — use DLSS or an explicit legacy/tap config; rolling handle window 32 always accepts the current fresh handle and rejects handles that fell out of the window. Not a universal game matrix.
+
+**Packages (defaults = the RE4 deployment files):** full `MGPU_Bridge_pack_20261224_full.zip` (278,077,845 B / 43 files / SHA-256 `4a587401…e6f947`; B7AA addon, RE4 `mgpu.ini` 62,229 B / `FBD4EE1A…028B2`, `panel_simple.txt` 7,433 B / `B42E8471…19809` — 33 control rows all registered + 33 `ui.*` labels, REFramework/ReShade/DLSS/XeSS libraries, depth tap, runtime, docs/scripts/source); lite `MGPU_Bridge_pack_20261224_lite.zip` (14,855,552 B / 27 files / SHA-256 `8a479b46…9f1820`; REFramework `dinput8.dll`, addon, config, panel, `re2_fw_config.txt`, depth tap, docs/scripts/source; no large runtimes). Both include `deploy.ps1` (auto backup `*.bak_<timestamp>`) and the new 7-criterion `check.ps1`. Install: close game → copy `game_root\` next to the exe → in gameplay press End → verify.
+
+> **The entries below are the historical changelog (2026-12-08 and earlier).** Statements there about REFramework/AutoArm automatic arming are superseded by the manual-End default above; kept for traceability.
 
 ---
 
 ## 2026-12-08 (cont.) — evidence discipline on the FFX route (`fsr-evidence-20261208`)
+
+ (`fsr-evidence-20261208`)
 
 **One line:** no new capability; this release makes the FFX (A-stage) route's instruments and conclusions *provable*. Six changes, each with its own log line.
 

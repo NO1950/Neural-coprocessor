@@ -2,6 +2,45 @@
 
 > `pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset、HDR、FSR2→DLSS、REFramework 整合）见 README 的“我们和 0.6.0 的差别（完整版）”。
 
+## 2026-12-24 — 手动 End arm；游戏内热改超分挡位无需重启（clean-060）
+
+> 用户向说明：[docs/UPDATE_20261224_ZH.md](docs/UPDATE_20261224_ZH.md) · Release：`manual-arm-20261224`
+
+### 一句话
+
+默认 **手动 End arm**：启动 OFF/原生画面，进 gameplay 按 End 才 fresh arm；之后在游戏内改 DLSS/FSR 超分挡位或 RT，按 **End OFF→ON** 在新 owner/几何上重建即可，**不需要重启游戏**。严格契约路线不再用时钟猜 no-contract。
+
+**构建**：`2,254,336 B / B7AAB360DC541F000466E8B9F8200C3A70883270A06A8EF24397FD8974809D52 / 2026-12-24 06:49:42`
+
+### 新增 / 改动
+
+- **手动 OFF/ON + 无时钟 fresh arm**（`ArmMode` 默认 manual，`ArmKey` 默认 End）：启动/OFF 用 F6 peek 隐藏桥窗/取消 root 露出原生游戏；End ON 走无超时 fresh arm（等首个 declared owner/depth/MVec）；End OFF 排空→`stream_release(true)` 释放 arm-scoped 资源但保留 device/present/XFG handover；ON 复用进程级 NGX session、销毁旧 neural params、按新几何重建 features/transport；XFG 在第一张新 guide present 重新 enable。`ArmMode=auto` 才走 AutoArm/外部通知 fallback；现 `AutoArm=1` 在 manual 下忽略。覆盖 render-side 变化（输出 swapchain 不变），不覆盖 app swapchain 重建。
+- **契约 owner / guide 账本**：`DepthContract=1` 或 `DepthSource=1/4` 下每 stream/epoch 只绑定一个 depth+MV owner（同 owner/epoch/instance/geometry 的 accepted table 才有效）；depth/MV 必须同帧成对完整；缺失/拷贝失败/尺寸拒绝/句柄不属 owner 时整对 withheld，不再逐字段回退 tap/census/carry；owner/instance/geometry 变化 → `EPOCH LOST`，只有显式新 epoch 可重绑。删除严格路径的 `240 pending→no-contract`、`STABLE_NEED=240`、`DepthHoldMax` 自动无 depth、`MVecHold*` synthetic 降级；无契约路线仅由显式 legacy 配置选择，`pending` 永不自动锁 no-contract。`MVecHold*`/synthetic 降级只在显式 legacy/no-contract 路径保留。
+- **外部场景通知与操作员 arm 分源**：新增 `ui_request_panel_arm()` / `ui_take_panel_arm_request()`；面板 START NOW 走独立请求，REFramework `mgpu_re_arm_now()` 仍走 `ui_request_arm()`；manual 下忽略 external 并打一次说明日志，只有 auto 接受。新增 external 来源日志。修复 RE4 菜单几何自动 arm → 入场 `EPOCH LOST` / 初始闪。
+- **CP2077 菜单 handle churn**：`handle_set` 由 append-only 上限改为 **rolling recent window 32**（满则淘汰最旧、新 handle 必入窗；当前 fresh 表 handle 先 add 后 contains；内存固定、切换次数不限；滑出窗口的旧 handle 仍拒绝）。修复反复开关菜单后 `depth-handle-not-owned` 持续 withheld：C44C 11 条 → 6F22(cap256) 0 条（R188=112）→ B7AA(rolling32) 0 条（60+ 次菜单、R188=164），无闪烁、FG 正常。
+- **其它**：单 owner RE provider 约束；adapter selection 接口/测试（88 checks）；NR 与 XeFG 共用 `GuideRecord`；`Pipe=2` 取消 f+1 CQ lookahead 的 guide lifetime 修复；`R188` depth source churn 观测；`R486d` 消费等。
+
+### 已验证（按构建）
+
+| 构建 | 游戏 / 路径 | 结果 |
+|---|---|---|
+| B7AA | CP2077 / NGX | 手动 End + 60+ 次菜单：`depth-handle-not-owned=0`、`ERROR=0`、`EPOCH LOST=0`、`R188=164`、`tags=2401 fails=0`；无闪烁、FG 正常 |
+| B7AA | FF7 Rebirth / FSR(FFX)→DLSS(NGX) | 手动 End 多轮；owner=ffx/ngx 的 `OWNER FRAME complete=yes`；用户无可见回归（旧有 f=2,3 BAD MAGIC 两条） |
+| 6F22 | CP2077 / NGX | `depth-handle-not-owned=0`、`ERROR=0`、`R188=112`；无闪烁、FG 正常 |
+| 5892 | RE4 / FSR2→DLSS | 4 次 End OFF/ON、5 arm、NGX reuse、10 CreateFeature、4 DestroyParameters、5 XFG enable；末段 complete/both、tags=4201 fails=0 |
+
+### 包
+
+- `MGPU_Bridge_pack_20261224_full.zip`（全量）；`MGPU_Bridge_pack_20261224_lite.zip`（轻量）。
+- 默认 `mgpu.ini` / `panel_simple.txt` = RE4 实测部署（62,229 B / `FBD4EE1A…028B2`；7,433 B / `B42E8471…19809`；33 控件行全注册 + 33 `ui.*` 标签）；全量含 REFramework/ReShade/DLSS/XeSS 库与 runtime，轻量只含我们改的件 + 默认配置 + depth tap + 文档/源码。
+
+### 边界
+
+- 默认需要手动 End；标题/读盘/菜单阶段按 End 会 arm 到临时几何；进 gameplay 后 End OFF→ON。
+- 无契约 TAA 必须显式 legacy 配置；TAA A2/LUMA 当前只识别、不是契约 owner；`NoContractRoute=1` 未实现。
+- CP2077 自带 FSR2.1/TAA 不在 FFX 钩子覆盖内、默认 `MVecTap=0`；用 DLSS 或显式 legacy/tap。
+- 只保证 render-side 变化；app swapchain 重建不在范围内。`handle_set` rolling32 非次数预算。
+
 ## 2026-12-08（续）— FFX 路线的证据纪律（`fsr-evidence-20261208`）
 
 ### 一句话

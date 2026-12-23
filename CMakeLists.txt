@@ -435,6 +435,11 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_aob_scan_test tests/aob_scan_test.cpp src/aob_scan.cpp)
     target_include_directories(mgpu_aob_scan_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_aob_scan_test COMMAND mgpu_aob_scan_test)
+    # [OWNER 2026-12-23] Contract owner/epoch/guide-pair state machine. CPU only,
+    # covers missing depth, missing MV, copy refusal, handle-set growth, resize,
+    # owner/instance change and the explicit no-contract route.
+    add_executable(mgpu_contract_owner_test tests/contract_owner_test.cpp)
+    target_include_directories(mgpu_contract_owner_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_contract_owner_test COMMAND mgpu_contract_owner_test)
 endif()
-
 

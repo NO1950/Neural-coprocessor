@@ -660,6 +660,110 @@ int  history_gate() { return g_hist_gate.load(std::memory_order_relaxed); }
 static thread_local bool t_r315_tail = false;
 int  r315_phase() { return g_r315_phase.load(std::memory_order_relaxed); }
 void r315_tail_scope(bool on) { t_r315_tail = on; }
+// A0 [OBSERVE ONLY]: what actually wrote the slot's vector region. These
+// values are copied into the diagnostic line below and are never consulted by
+// a guard, source choice, copy, carry or consumer decision.
+enum : unsigned char
+{
+    A0_MV_ORIGIN_NONE = 0,
+    A0_MV_ORIGIN_COPY = 1,    // a direct call on the game's list (contract/inline/RE/DX11)
+    A0_MV_ORIGIN_TAIL = 2,    // R315 tail delivery
+    A0_MV_ORIGIN_TAP = 3,     // probe/tap scope
+    A0_MV_ORIGIN_CARRY = 4,   // previous fresh slot copied into this one by C3a
+};
+// A0 bookkeeping, touched only on the game thread under s.cs. It exists only
+// to say how old the latest calibrator table was at each sealed frame; no
+// decision reads it.
+struct a0_trace_state
+{
+    bool seen_table = false;
+    unsigned long long prev_table_frame = 0ull, prev_table_evals = 0ull;
+    unsigned char prev_table_src = 0u, prev_table_evidence = 0u;
+    unsigned int prev_table_have = 0u;
+    unsigned long long prev_color = 0ull, prev_depth = 0ull, prev_mvec = 0ull;
+    unsigned long long last_new_fi = 0ull;
+    bool emitted = false;
+    unsigned char emit_src = 0u, emit_evidence = 0u, emit_depth_origin = 0u, emit_mv_origin = 0u;
+    unsigned int emit_have = 0u;
+    unsigned long long emit_depth = 0ull, emit_mvec = 0ull;
+    bool emit_fresh = false;
+};
+static a0_trace_state g_a0_trace;   // stream functions run on one game thread; s.cs serialises seals
+// A1 pilot (NgxContractA1=1 only): once a fresh NGX scene table has declared
+// BOTH depth and MVEC in this stream, that contract owns the depth role too.
+// If a later sealed frame has no fresh NGX declaration, the ReShade depth tap
+// is not allowed to silently impersonate it. This does not choose a capture
+// timing or touch MV's existing routes: GTA6/VODKA proved NGX may be delivered
+// by evaluate copy, barrier or tail depending on what the title's bytes say.
+struct a1_ngx_contract_state
+{
+    bool seen = false;
+    bool bound = false;       // fresh NGX table with both depth+MVEC observed this stream
+    bool last_ready = false;  // this frame has a fresh NGX table after binding
+    unsigned long long last_new_fi = 0ull;
+    unsigned long long prev_frame = 0ull, prev_evals = 0ull;
+    unsigned int prev_have = 0u;
+    unsigned long long prev_color = 0ull, prev_depth = 0ull, prev_mvec = 0ull;
+    unsigned char prev_src = 0u, prev_evidence = 0u;
+};
+static a1_ngx_contract_state g_a1_ngx;
+bool a1_ngx_contract_tick(bool have, const mgpu::calibrator::table &at, unsigned long long fi)
+{
+    if (fi == 1ull) g_a1_ngx = a1_ngx_contract_state{};
+    if (have)
+    {
+        const bool changed = !g_a1_ngx.seen ||
+            at.frame != g_a1_ngx.prev_frame || at.evals != g_a1_ngx.prev_evals ||
+            at.src != g_a1_ngx.prev_src || at.evidence != g_a1_ngx.prev_evidence ||
+            at.have != g_a1_ngx.prev_have || at.color != g_a1_ngx.prev_color ||
+            at.depth != g_a1_ngx.prev_depth || at.mvec != g_a1_ngx.prev_mvec;
+        if (changed)
+        {
+            g_a1_ngx.prev_frame = at.frame; g_a1_ngx.prev_evals = at.evals;
+            g_a1_ngx.prev_src = at.src; g_a1_ngx.prev_evidence = at.evidence;
+            g_a1_ngx.prev_have = at.have;
+            g_a1_ngx.prev_color = at.color; g_a1_ngx.prev_depth = at.depth; g_a1_ngx.prev_mvec = at.mvec;
+            g_a1_ngx.last_new_fi = fi;
+            g_a1_ngx.seen = true;
+        }
+    }
+    const bool fresh = have && g_a1_ngx.seen && g_a1_ngx.last_new_fi == fi;
+    if (fresh && at.src == 1u && at.evidence == 1u &&
+        (at.have & (mgpu::calibrator::KEY_DEPTH | mgpu::calibrator::KEY_MVEC)) ==
+            (mgpu::calibrator::KEY_DEPTH | mgpu::calibrator::KEY_MVEC))
+        g_a1_ngx.bound = true;
+    // A0 diagnostic only. A fresh NGX table that omits depth is a real "no
+    // depth this frame", not a licence to use the tap (see a1_block_depth_tap:
+    // once bound, this pilot withholds the tap regardless of ready/hold).
+    g_a1_ngx.last_ready = g_a1_ngx.bound && fresh && at.src == 1u && at.evidence == 1u &&
+        (at.have & mgpu::calibrator::KEY_DEPTH) != 0u;
+    return g_a1_ngx.last_ready;
+}
+const char *a0_src_name(unsigned char src)
+{
+    switch (src)
+    {
+    case 1: return "ngx";
+    case 2: return "ffx";
+    case 3: return "pass-hash";
+    case 4: return "fsr2-api";
+    case 5: return "re-scene";
+    case 6: return "dx11-tap";
+    default: return "none";
+    }
+}
+const char *a0_mv_origin_name(unsigned char origin)
+{
+    switch (origin)
+    {
+    case A0_MV_ORIGIN_COPY:  return "copy";
+    case A0_MV_ORIGIN_TAIL:  return "tail";
+    case A0_MV_ORIGIN_TAP:   return "tap";
+    case A0_MV_ORIGIN_CARRY: return "carry";
+    case A0_MV_ORIGIN_NONE:
+    default:                 return "none";
+    }
+}
 void r312_set_target(unsigned w, unsigned h, unsigned fmt)
 {
     g_r312_w.store(w, std::memory_order_relaxed); g_r312_h.store(h, std::memory_order_relaxed);
@@ -1925,125 +2029,245 @@ static void cam_build_view(const mgpu::calibrator::cam &c, float m[16])
     m[12] = x; m[13] = y; m[14] = z; m[15] = 1.0f;
 }
 
-// [GUIDE 2026-12-01] THE GUIDES ARE PUBLISHED ATOMICALLY NOW. This struct is written on the GAME's render thread
-// (xfg_note_depth/xfg_note_mvec, once per game frame) and read on the BRIDGE thread (the tag site in present_frame).
-// Until today nothing synchronized the two, so the pair the provider receives - a resource pointer together with the
-// extent and state that describe it - could be assembled from two different frames. For the tag that is not a
-// cosmetic race: D:89-103 makes the resource, its size and its incoming state ONE contract, and a torn triple is
-// exactly the kind of input the library answers with a negative result and no explanation.
-// The scalars, pointers and flags below are therefore atomics: the reader gets one consistent value per field and
-// the writer pays one store per field (no lock, nothing on the game thread that can block).
-// WHAT IS DELIBERATELY LEFT PLAIN, and why: the float ARRAYS (jit/mvs/proj/view/jit_decl/proj_jit_res). Copying a
-// 16-float matrix atomically needs a lock or a double buffer, and the only reader of those arrays would tear at
-// most one frame's matrix. On this title that tear cannot even be observed: every arm today logged
-// `view=identity(no-camera) proj=identity(no-camera)` - the arrays are never written with anything but identity,
-// because the title resolves Streamline dynamically ([R379] TAP INSTALLED: 0 slots). If a title ever states real
-// matrices, this struct needs a seqlock around the arrays and the note here is where that starts.
-struct xfg_guides_t
+// [MERGE 2026-12-24] THE per-frame guide record.  NR reads its raw half at
+// evaluate f; XeFG reads the same entry after seal_consume finalizes it at the
+// next poll (Pipe=2).  The historical xfg_ name is kept (log/schema stability).
+// One per frame in a small ring.  Unpack writes only raw local handles into
+// its entry; when that frame's seal arrives (at collect for Pipe=2) the seal
+// v4 payload (owner/epoch/commit/pair, optional jitter/mvscale, camera
+// snapshot) is merged into the SAME entry, and camera derivation runs there.
+// The tag reads only this record for tag_f (the delayed frame).  This
+// replaces the old g_xfg_guides / g_pipe_snap / xfg_frame_meta views.
+struct xfg_guide_record
 {
-    std::atomic<ID3D12Resource *> depth{nullptr}, mvec{nullptr};
-    std::atomic<unsigned> depth_state{(unsigned)D3D12_RESOURCE_STATE_COMMON};
-    std::atomic<unsigned> mvec_state {(unsigned)D3D12_RESOURCE_STATE_COMMON};
-    std::atomic<unsigned> dw{0}, dh{0}, mw{0}, mh{0}, reset{0};
-    // [FEED 2026-11-29] the game's own statement for THIS frame, looked up by the same frame
-    // number the seal and fg::record use. Filled only when XeFGFeed asks for a bit; a miss leaves
-    // the pointers null and the tag feeds the previous constant (see xess_fg.hpp).
-    float jit[2] = { 0.0f, 0.0f }, mvs[2] = { 0.0f, 0.0f };
-    std::atomic<bool> jit_ok{false}, mvs_ok{false};
-    std::atomic<unsigned> mv_low_res{0};
-    // [CONTRACT 2026-11-29] what the title DECLARED this frame, so the provider constant can be
-    // derived by rule instead of typed (xess_fg.hpp, bit 2). Cleared whenever the read fails.
-    std::atomic<bool> have_table{false}, mv_jittered{false}, depth_inverted{false}, is_hdr{false};
-    // [CAM 2026-11-29] the two matrices, built from the game's statement when XeFGFeed asks for them.
-    // Rebuilt or cleared EVERY frame: a matrix left over from a previous frame is worse than none.
-    float view[16] = {}, proj[16] = {};
-    std::atomic<bool> proj_stated{false};   // 1 = proj holds the title's own view->clip, 0 = our derivation
-    std::atomic<int> proj_layout{0};        // 1 = used as stored, 2 = transposed, 0 = no usable stated matrix
-    std::atomic<bool> proj_jit_match{false};// the matrix carried the jitter and it was moved out of it
-    std::atomic<bool> jit_from_matrix{false};// the jitter fed this frame came from the projection, not the declaration
-    float jit_decl[2] = { 0.0f, 0.0f };   // the DECLARED jitter (pixels), kept for the side-by-side log
-    float proj_jit_res[2] = { 0.0f, 0.0f };   // residual of that equality (NDC), for the log
-    std::atomic<bool> view_ok{false}, proj_ok{false};
-    // [SRC 2026-11-30] the reason the matrices are identity when they are: the title's block is no longer
-    // advancing (stale) or was never readable (absent). Carried to the feed line so `proj=identity` is never
-    // printed without saying WHICH identity - the 05:07 arm showed a frozen matrix reported as `stated-t`,
-    // and a label that does not come from the site that chose the value is worse than no label.
-    std::atomic<bool> cam_stale{false}, cam_absent{true};   // absent until a fill proves otherwise: the first frame has no camera and must not claim "mask"
-    // [F3 2026-12-08] A LENS-ONLY CAMERA IS A CAMERA. cam_absent above is driven by the view BASIS alone, so a
-    // provider that states near/far/fov and no basis (the FidelityFX upscale call does exactly that, and on an
-    // AMD render card it is the ONLY camera there is) read `cam=absent` while its projection was being fed.
-    // Measured 2026-12-08 01:07 on KCD2: `proj=derived | cam=absent` on every feed line. This flag separates
-    // the two states for the log; nothing downstream branches on it.
-    std::atomic<bool> cam_lens{false};
-};
-xfg_guides_t g_xfg_guides;
-// ---- [PIPE 2c 2026-12-02] A PLAIN-VALUE COPY OF THE GUIDES FOR ONE FRAME ----
-//
-// WHY. Pipe=2 defers the present by one frame, so the tag for frame f-1 is made one iteration
-// after f-1's guides were published - and by then the live g_xfg_guides belong to f. The tag
-// therefore has to read the guides of the frame it is tagging, which means a copy taken at the
-// moment those guides were still the live ones: right after the deferred wait completes, before
-// the next frame is consumed.
-//
-// WHAT IS COPIED, AND WHAT IS NOT. Only the fields the tag itself reads off the guides: the two
-// handles, their states and extents, the reset flag, the jitter / mvecScale / matrices and the
-// flags that decide which formula turns a declaration into a provider constant. `frameRenderTime`
-// stays live in present_frame (it is a pacing sanity hint, not a guide, and a one-frame difference
-// there changes nothing the provider acts on). No allocation, no lock: the same relaxed reads the
-// live path already does, taken earlier.
-struct xfg_guides_snap
-{
+    unsigned long long frame = 0ull;
+    bool raw_depth = false, raw_mvec = false, raw_ready = false;
+    bool has_seal = false, finalized = false, valid = false;
+
+    // raw, written at unpack
     ID3D12Resource *depth = nullptr, *mvec = nullptr;
     unsigned depth_state = 0u, mvec_state = 0u;
     unsigned dw = 0u, dh = 0u, mw = 0u, mh = 0u, reset = 0u;
-    float jit[2] = { 0.0f, 0.0f }, mvs[2] = { 0.0f, 0.0f };
-    bool jit_ok = false, mvs_ok = false;
-    unsigned mv_low_res = 0u;
-    bool have_table = false, mv_jittered = false, depth_inverted = false, is_hdr = false;
+
+    // seal v4 payload, decoded at seal_consume
+    bool contract = false, pair = false;
+    unsigned owner = 0u;
+    unsigned long long epoch = 0ull, commit = 0ull;
+    bool jit_ok = false, mvs_ok = false, mv_low_res = false;
+    bool mv_jittered = false, depth_inverted = false, is_hdr = false;
+    float jit[2] = {0.0f, 0.0f}, mvs[2] = {0.0f, 0.0f};
+    bool cam_ok = false;
+    mgpu::calibrator::cam cam{};
+
+    // final view used by the tag / feed
+    bool have_table = false;
     float view[16] = {}, proj[16] = {};
     bool proj_stated = false, jit_from_matrix = false, view_ok = false, proj_ok = false;
-    bool cam_stale = false, cam_absent = true, cam_lens = false;   // [F3] the last one: lens stated, no basis
-    unsigned long long f = 0ull;
-    bool valid = false;
+    bool cam_stale = false, cam_absent = true, cam_lens = false;
 };
-static xfg_guides_snap g_pipe_snap;
+static constexpr unsigned XFG_REC_RING = 16u;
+static xfg_guide_record g_xfg_records[XFG_REC_RING];
+static unsigned long long g_xfg_latest_f = 0ull;
+static unsigned long long g_xfg_pipe_ready_f = 0ull;
+// [GUIDE-NR 2026-12-24] Runtime witnesses that NR is consuming the raw half of
+// the same per-frame record.  Additive log only; no delivery decision reads
+// these counters.
+static unsigned long long g_nr_guide_lookups = 0ull, g_nr_guide_seen = 0ull;
+static unsigned long long g_nr_guide_raw_depth = 0ull, g_nr_guide_raw_mvec = 0ull;
+static unsigned long long g_nr_guide_bound_depth = 0ull, g_nr_guide_bound_mvec = 0ull;
+static unsigned long long g_nr_guide_handle_disagree = 0ull;
+// [GUIDE-LIFE 2026-12-24] Pipe=2 keeps the guide handle in GuideRecord[ready]
+// until Present/tag.  Count speculative f+1 CQ prefetches suppressed for that
+// lifetime.  Diagnostic only; never read by a delivery decision.
+static unsigned long long g_guide_prefetch_skipped = 0ull;
+
+static xfg_guide_record &xfg_rec(unsigned long long f)
+{
+    xfg_guide_record &r = g_xfg_records[f & (XFG_REC_RING - 1u)];
+    if (r.frame != f)
+    {
+        r = xfg_guide_record{};
+        r.frame = f;
+    }
+    return r;
+}
+// Read-only lookup.  Do NOT use xfg_rec here: a lookup must never create or
+// reset the slot it is asking about.  A stale slot (another frame's entry) is
+// "no record for f", never "reuse the old record".
+static const xfg_guide_record *xfg_raw_record(unsigned long long f)
+{
+    const xfg_guide_record &r = g_xfg_records[f & (XFG_REC_RING - 1u)];
+    return r.frame == f ? &r : nullptr;
+}
+
+unsigned long long g_xfg_feed_look = 0ull, g_xfg_feed_src = 0ull, g_xfg_feed_jit = 0ull;
+
+static void xfg_finalize_record(xfg_guide_record &r)
+{
+    if (r.finalized) return;
+    if (!mgpu::xess_fg::handover_live()) return;   // raw half is common to NR; final derivation is XeFG-only work
+    if (!r.has_seal || !r.raw_ready) return;
+    r.finalized = true;
+    if (mgpu::xess_fg::feed_mask() != 0u)
+    {
+        ++g_xfg_feed_look;
+        if (r.contract ? r.pair : (r.jit_ok || r.mvs_ok || r.have_table)) ++g_xfg_feed_src;
+        if (r.jit_ok) ++g_xfg_feed_jit;
+    }
+    r.have_table = r.contract ? r.pair : (r.jit_ok || r.mvs_ok || r.depth_inverted || r.is_hdr || r.mv_low_res);
+    if (r.contract && !r.pair)
+    {
+        r.valid = false;
+        r.depth = nullptr;
+        r.mvec = nullptr;
+        r.jit_ok = false;
+        r.mvs_ok = false;
+        r.have_table = false;
+        r.proj_ok = false;
+        r.view_ok = false;
+        r.cam_absent = true;
+        return;
+    }
+    if (r.contract) r.have_table = true;
+    if (r.cam_ok)
+    {
+        const unsigned fm = mgpu::xess_fg::feed_mask();
+        const mgpu::calibrator::cam &cc = r.cam;
+        bool cam_stale = false;
+        {
+            static unsigned long long sig_last = 0ull;
+            static unsigned cam_same = 0u;
+            static bool said_stale = false;
+            bool ok16 = cc.v2c_ok;
+            for (int i = 0; ok16 && i < 16; ++i)
+                if (!(cc.view_to_clip[i] == cc.view_to_clip[i]) ||
+                    cc.view_to_clip[i] > 1.0e30f || cc.view_to_clip[i] < -1.0e30f) ok16 = false;
+            r.cam_absent = !ok16;
+            r.cam_lens = cc.lens_ok && !cc.v2c_ok && !cc.basis_ok;
+            if (ok16)
+            {
+                unsigned long long h = 1469598103934665603ull;
+                for (int i = 0; i < 16; ++i)
+                {
+                    unsigned u = 0u;
+                    memcpy(&u, &cc.view_to_clip[i], 4);
+                    h = (h ^ (unsigned long long)u) * 1099511628211ull;
+                }
+                for (int i = 0; i < 3; ++i)
+                {
+                    unsigned u = 0u;
+                    memcpy(&u, &cc.pos[i], 4);
+                    h = (h ^ (unsigned long long)u) * 1099511628211ull;
+                }
+                if (h == sig_last) { if (cam_same < 1000000u) ++cam_same; }
+                else { sig_last = h; cam_same = 0u; }
+                cam_stale = (cam_same >= 8u);
+                r.cam_stale = cam_stale;
+                if (cam_stale != said_stale)
+                {
+                    said_stale = cam_stale;
+                    char lc[280];
+                    if (cam_stale)
+                        snprintf(lc, sizeof lc, "[MGPU][XFG][HO] CAMERA STALE after %u identical camera "
+                                 "frames: view/proj fall back to IDENTITY and the declared jitter is kept.", cam_same);
+                    else
+                        snprintf(lc, sizeof lc, "[MGPU][XFG][HO] CAMERA LIVE again after %u identical frame(s).", cam_same);
+                    mgpu::diag::info(lc);
+                }
+            }
+        }
+        const bool fin = [](const float *v, int n)
+        {
+            for (int i = 0; i < n; ++i)
+                if (!(v[i] == v[i]) || v[i] > 1.0e30f || v[i] < -1.0e30f) return false;
+            return true;
+        }(cc.pos, 12);
+        r.proj_stated = false;
+        r.jit_from_matrix = false;
+        if (fm & 4u)
+        {
+            if (cc.v2c_ok)
+            {
+                const float *raw = cc.view_to_clip;
+                float tra[16] = {};
+                for (int rr = 0; rr < 4; ++rr)
+                    for (int cq = 0; cq < 4; ++cq) tra[rr * 4 + cq] = raw[cq * 4 + rr];
+                const float *cand[2] = { raw, tra };
+                int layout = 0;
+                for (int k = 0; k < 2; ++k)
+                {
+                    const float *m = cand[k];
+                    const bool zrow = fabsf(m[8]) < 1e-3f && fabsf(m[9]) < 1e-3f;
+                    const bool wrow = fabsf(m[12]) < 1e-4f && fabsf(m[13]) < 1e-4f && fabsf(m[15]) < 1e-4f &&
+                                      fabsf(fabsf(m[14]) - 1.0f) < 0.05f;
+                    if (zrow && wrow) { layout = k + 1; break; }
+                }
+                if (layout != 0 && !cam_stale)
+                {
+                    memcpy(r.proj, cand[layout - 1], sizeof r.proj);
+                    const float jx = r.proj[2], jy = r.proj[6];
+                    const float jx_px = (r.dw != 0u) ? jx * (float)r.dw * 0.5f : 0.0f;
+                    const float jy_px = (r.dh != 0u) ? jy * (float)r.dh * 0.5f : 0.0f;
+                    if (r.dw != 0u && r.dh != 0u && fabsf(jx_px) <= 0.5f && fabsf(jy_px) <= 0.5f &&
+                        (jx != 0.0f || jy != 0.0f))
+                    {
+                        const float conv[2] = { jx_px, -jy_px };
+                        if (!r.jit_ok)
+                        {
+                            r.jit[0] = conv[0];
+                            r.jit[1] = conv[1];
+                            r.jit_ok = true;
+                            r.jit_from_matrix = true;
+                        }
+                        r.proj[2] = 0.0f;
+                        r.proj[6] = 0.0f;
+                    }
+                    r.proj_ok = fin;
+                    r.proj_stated = true;
+                }
+            }
+            if (!r.proj_stated && cc.lens_ok && !cam_stale)
+            {
+                cam_build_proj(cc, r.proj, mgpu::xess_fg::inverted_depth());
+                r.proj_ok = fin;
+            }
+        }
+        if ((fm & 16u) && fin && !cam_stale)
+        {
+            if (cc.w2v_ok)
+            {
+                memcpy(r.view, cc.world_to_view, sizeof r.view);
+                r.view_ok = true;
+            }
+            else if (cc.basis_ok)
+            {
+                cam_build_view(cc, r.view);
+                r.view_ok = true;
+            }
+        }
+    }
+    else
+    {
+        r.cam_absent = true;
+        r.cam_lens = false;
+        r.cam_stale = false;
+        r.proj_ok = false;
+        r.view_ok = false;
+    }
+    r.valid = r.raw_depth && r.raw_mvec && r.depth != nullptr && r.mvec != nullptr &&
+              (!r.contract || r.pair);
+    if (r.valid) g_xfg_latest_f = r.frame;
+}
 
 static void xfg_guides_capture(unsigned long long f)
 {
-    xfg_guides_snap &n = g_pipe_snap;
-    n.depth = g_xfg_guides.depth.load(std::memory_order_relaxed);
-    n.mvec  = g_xfg_guides.mvec.load(std::memory_order_relaxed);
-    n.depth_state = g_xfg_guides.depth_state.load(std::memory_order_relaxed);
-    n.mvec_state  = g_xfg_guides.mvec_state.load(std::memory_order_relaxed);
-    n.dw = g_xfg_guides.dw.load(std::memory_order_relaxed);
-    n.dh = g_xfg_guides.dh.load(std::memory_order_relaxed);
-    n.mw = g_xfg_guides.mw.load(std::memory_order_relaxed);
-    n.mh = g_xfg_guides.mh.load(std::memory_order_relaxed);
-    n.reset = g_xfg_guides.reset.load(std::memory_order_relaxed);
-    n.jit_ok = g_xfg_guides.jit_ok.load(std::memory_order_relaxed);
-    n.mvs_ok = g_xfg_guides.mvs_ok.load(std::memory_order_relaxed);
-    n.jit[0] = g_xfg_guides.jit[0]; n.jit[1] = g_xfg_guides.jit[1];
-    n.mvs[0] = g_xfg_guides.mvs[0]; n.mvs[1] = g_xfg_guides.mvs[1];
-    n.mv_low_res = g_xfg_guides.mv_low_res.load(std::memory_order_relaxed);
-    n.have_table = g_xfg_guides.have_table.load(std::memory_order_relaxed);
-    n.mv_jittered = g_xfg_guides.mv_jittered.load(std::memory_order_relaxed);
-    n.depth_inverted = g_xfg_guides.depth_inverted.load(std::memory_order_relaxed);
-    n.is_hdr = g_xfg_guides.is_hdr.load(std::memory_order_relaxed);
-    for (unsigned q = 0; q < 16u; ++q) { n.view[q] = g_xfg_guides.view[q]; n.proj[q] = g_xfg_guides.proj[q]; }
-    n.proj_stated = g_xfg_guides.proj_stated.load(std::memory_order_relaxed);
-    n.jit_from_matrix = g_xfg_guides.jit_from_matrix.load(std::memory_order_relaxed);
-    n.view_ok = g_xfg_guides.view_ok.load(std::memory_order_relaxed);
-    n.proj_ok = g_xfg_guides.proj_ok.load(std::memory_order_relaxed);
-    n.cam_stale = g_xfg_guides.cam_stale.load(std::memory_order_relaxed);
-    n.cam_absent = g_xfg_guides.cam_absent.load(std::memory_order_relaxed);
-    n.cam_lens = g_xfg_guides.cam_lens.load(std::memory_order_relaxed);   // [F3]
-    n.f = f;
-    n.valid = true;
+    // [MERGE 2026-12-24] The pending frame's seal has just been consumed;
+    // mark it so the Pipe=2 tag reads that frame's finalized GuideRecord.
+    g_xfg_pipe_ready_f = f;
 }
 // [FEED] self-certifying counters: how many looks, how many found a published calibrator table,
 // and how many of those actually carried the jitter key. A zero in the last one is the number that
 // says "this is not a test of jitter", and it is printed on its own line.
-unsigned long long g_xfg_feed_look = 0ull, g_xfg_feed_src = 0ull, g_xfg_feed_jit = 0ull;
 // TWO SETTERS, not one: depth and vectors are unpacked in different blocks (R331's
 // depth gate and the R78 vector gate), and each block only has its own handle in
 // scope. Recording at the unpack is what makes the handles non-null regardless of
@@ -2051,332 +2275,36 @@ unsigned long long g_xfg_feed_look = 0ull, g_xfg_feed_src = 0ull, g_xfg_feed_jit
 void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long long f,
                     unsigned frame_w = 0u, unsigned frame_h = 0u)
 {
-    g_xfg_guides.depth = d; g_xfg_guides.depth_state = ds;
+    xfg_guide_record &r = xfg_rec(f);
+    r.depth = d;
+    r.depth_state = (unsigned)ds;
     if (d != nullptr)
     {
-        // [P4 2026-12-02] the guide is described by the IMAGE that was copied, not by the lane's
-        // capacity: on a dynamic-resolution frame the two differ, and the tag's crop (and the provider)
-        // must be told the smaller number. Caller passes 0/0 when it has no per-frame size.
-        if (frame_w != 0u && frame_h != 0u) { g_xfg_guides.dw = frame_w; g_xfg_guides.dh = frame_h; }
-        else { const D3D12_RESOURCE_DESC q = d->GetDesc(); g_xfg_guides.dw = (unsigned)q.Width; g_xfg_guides.dh = q.Height; }
+        if (frame_w != 0u && frame_h != 0u) { r.dw = frame_w; r.dh = frame_h; }
+        else { const D3D12_RESOURCE_DESC q = d->GetDesc(); r.dw = (unsigned)q.Width; r.dh = q.Height; }
     }
-    mgpu::xess_fg::note_guide_depth();   // [S4] the turnstile: this frame's depth is in hand
-    // [SRCUP2 2026-11-30] the slot-reuse guard's witness. Depth and vectors come off the SAME ring slot
-    // (tex_depth[ii] / tex_mvec_r[ii]), so the distance measured here is the distance for both.
-    mgpu::xess_fg::note_guide_texture(d, f);
-    // [FEED] one lookup per unpacked frame, and only when a bit asks for one. THE SOURCE IS THE
-    // CALIBRATOR, not the Streamline constant tap: measured 2026-11-29 09:48, this title resolves
-    // Streamline dynamically and the import-slot tap installs 0 slots ([R379] TAP INSTALLED: 0),
-    // so slcam never had a record. The calibrator's inline hook on _nvngx.dll IS live here
-    // ([R377] mode=2 resolved=1), and it already reads Jitter_Offset_X/Y and MV_Scale_X/Y off the
-    // game's own parameter block - the same numbers sl::Constants would have carried.
-    if (mgpu::xess_fg::feed_mask() != 0u)
+    r.raw_depth = true;
+    r.finalized = false;
+    if (mgpu::xess_fg::handover_live())
     {
-        ++g_xfg_feed_look;
-        mgpu::calibrator::table ct{};
-        if (mgpu::calibrator::read(ct))
-        {
-            ++g_xfg_feed_src;
-            g_xfg_guides.jit_ok = (ct.have & mgpu::calibrator::KEY_JITTER) != 0u;
-            g_xfg_guides.mvs_ok = (ct.have & mgpu::calibrator::KEY_MV_SCALE) != 0u;
-            g_xfg_guides.jit[0] = g_xfg_guides.jit_ok ? ct.jitter_x : 0.0f;
-            g_xfg_guides.jit[1] = g_xfg_guides.jit_ok ? ct.jitter_y : 0.0f;
-            g_xfg_guides.jit_decl[0] = g_xfg_guides.jit[0]; g_xfg_guides.jit_decl[1] = g_xfg_guides.jit[1];
-            g_xfg_guides.jit_from_matrix = false;
-            g_xfg_guides.mvs[0] = g_xfg_guides.mvs_ok ? ct.mv_scale_x : 0.0f;
-            g_xfg_guides.mvs[1] = g_xfg_guides.mvs_ok ? ct.mv_scale_y : 0.0f;
-            g_xfg_guides.mv_low_res = ct.mv_low_res;
-            if (g_xfg_guides.jit_ok) ++g_xfg_feed_jit;
-            // [CONTRACT] the declared contract, for the selection rules in the tag.
-            g_xfg_guides.have_table = true;
-            g_xfg_guides.mv_jittered = ct.mv_jittered != 0u;
-            g_xfg_guides.depth_inverted = ct.depth_inverted != 0u;
-            g_xfg_guides.is_hdr = ct.is_hdr != 0u;
-        }
-        else
-        {
-            g_xfg_guides.jit_ok = false; g_xfg_guides.mvs_ok = false;
-            g_xfg_guides.have_table = false; g_xfg_guides.mv_jittered = false;
-            g_xfg_guides.depth_inverted = false; g_xfg_guides.is_hdr = false;
-        }
-
-        // [CAM] the two matrices, each under its own bit so a failure in one cannot be read as the other.
-        const unsigned fm = mgpu::xess_fg::feed_mask();
-        g_xfg_guides.proj_ok = false;
-        g_xfg_guides.view_ok = false;
-        // [SRC 2026-11-30] per-frame: absent unless this frame proves otherwise.
-        g_xfg_guides.cam_stale = false; g_xfg_guides.cam_absent = true; g_xfg_guides.cam_lens = false;   // [F3]
-        if ((fm & (4u | 16u)) != 0u)
-        {
-            mgpu::calibrator::cam cc{};
-            // [M2 2026-12-05] TWO PROVIDERS, ONE STRUCT, ONE CONSUMER. The DLSS-G block is preferred
-            // (a title that states the camera to its own frame generator); a title that states none
-            // (RE4: no Streamline, no sl.interposer.dll) falls back to the pass/SceneInfo provider.
-            // The source fields are what make the two distinguishable in the log, not a heuristic.
-            if (mgpu::calibrator::read_camera(cc) || mgpu::calibrator::read_camera_external(cc))
-            {
-                // [GUIDE 2026-12-01] the HUD-less publish that stood here is DELETED with the tag it fed: the
-                // guide pairs that optional input with UI composition ENABLED (S:490-512) and we never enable it.
-                // [STALE 2026-11-30] THE CAMERA BLOCK CAN GO STALE, AND IT GOES STALE SILENTLY.
-                //
-                // Measured 05:07-05:10 (game's own FG off): the DLSS-G constants block stops being written, but it
-                // stays readable, so this code kept handing the provider the LAST matrix it saw. Six samples across
-                // 106 s were byte-identical, and ETW showed 3,752 of 4,045 frames carrying ONE jitter value (92.7%)
-                // - while the library answered SUCCESS on 99.7% of them. Nothing complains, so nothing catches it.
-                //
-                // THE DETECTOR: the same view->clip plus camera position for STALE_RUN consecutive camera frames
-                // means the block is no longer advancing. 8 frames is 0.2-0.3 s here; a player cannot hold a camera
-                // bit-identical for that long, and if a menu does, falling back to identity costs nothing (no
-                // motion to get wrong). Threshold is a frame count, not a wall clock, so it does not depend on rate.
-                //
-                // THE FALLBACK, and why identity rather than the derived matrix: the declared jitter keeps flowing
-                // from the live lane, so we simply STOP overwriting it; the frozen matrix is not handed over at all,
-                // and the derived path is skipped too because on this title it is known-suspect (near 0.01 vs 10,
-                // FOV used as vertical - A16). Identity is the configuration Magpie ships for exactly this case,
-                // and the guide requires the matrices to be PRESENT, not to be meaningful.
-                bool cam_stale = false;
-                {
-                    static unsigned long long sig_last = 0ull;
-                    static unsigned cam_same = 0u;
-                    static bool said_stale = false;
-                    bool ok16 = cc.v2c_ok;
-                    for (int i = 0; ok16 && i < 16; ++i)
-                        if (!(cc.view_to_clip[i] == cc.view_to_clip[i]) ||
-                            cc.view_to_clip[i] > 1.0e30f || cc.view_to_clip[i] < -1.0e30f) ok16 = false;
-                    g_xfg_guides.cam_absent = !ok16;
-                    // [F3 2026-12-08] the view basis is not the only thing a camera can be: a lens-only statement
-                    // (near/far/fov, no matrix - the FidelityFX upscale call, and the only camera an AMD render
-                    // card has) is a real camera for the projection. Recorded so the feed line stops printing
-                    // `cam=absent` next to `proj=derived`.
-                    g_xfg_guides.cam_lens = cc.lens_ok && !cc.v2c_ok && !cc.basis_ok;
-                    if (ok16)
-                    {
-                        unsigned long long h = 1469598103934665603ull;
-                        for (int i = 0; i < 16; ++i)
-                        {
-                            unsigned u = 0u;
-                            memcpy(&u, &cc.view_to_clip[i], 4);
-                            h = (h ^ (unsigned long long)u) * 1099511628211ull;
-                        }
-                        for (int i = 0; i < 3; ++i)
-                        {
-                            unsigned u = 0u;
-                            memcpy(&u, &cc.pos[i], 4);
-                            h = (h ^ (unsigned long long)u) * 1099511628211ull;
-                        }
-                        if (h == sig_last)
-                        {
-                            if (cam_same < 1000000u) ++cam_same;
-                        }
-                        else
-                        {
-                            sig_last = h;
-                            cam_same = 0u;
-                        }
-                        cam_stale = (cam_same >= 8u);
-                        g_xfg_guides.cam_stale = cam_stale;
-                        if (cam_stale != said_stale)
-                        {
-                            said_stale = cam_stale;
-                            char lc4[280];
-                            if (cam_stale)
-                                snprintf(lc4, sizeof lc4, "[MGPU][XFG][HO] CAMERA STALE after %u identical camera "
-                                         "frames: the title's constants block stopped advancing (its own frame "
-                                         "generation is off). view/proj fall back to IDENTITY and the jitter that "
-                                         "is fed is the DECLARED one, which still flows from the live lane.",
-                                         cam_same);
-                            else
-                                snprintf(lc4, sizeof lc4, "[MGPU][XFG][HO] CAMERA LIVE again: the block advanced "
-                                         "after %u identical frame(s); the stated view/proj are fed once more.",
-                                         cam_same);
-                            mgpu::diag::info(lc4);
-                        }
-                    }
-                }
-                const bool fin = [](const float *v, int n)
-                {
-                    for (int i = 0; i < n; ++i)
-                        if (!(v[i] == v[i]) || v[i] > 1.0e30f || v[i] < -1.0e30f) return false;
-                    return true;
-                }(cc.pos, 12);
-                g_xfg_guides.proj_stated = false;
-                g_xfg_guides.jit_from_matrix = false;
-                if (fm & 4u)
-                {
-                    // [CONTRACT 2026-11-29 13:3x] CONTRACT FIRST, REFERENCE SECOND.
-                    // Guide: the projection must be "in a row-major order WITHOUT APPLIED JITTER", jitter is a
-                    // separate field. OptiScaler satisfies that with a derivation because its constants carry no
-                    // matrix - that is the fallback for a title stating none. THIS title states one, in a foreign
-                    // layout, with the jitter baked in (A15: the two offset terms equal the declared jitter in
-                    // 3/3 gameplay samples, x same sign, y negated). So the contract-faithful move is: normalise
-                    // the title's own projection (transpose by invariant, strip the baked jitter) and feed THAT;
-                    // derive only when no usable matrix is stated. A16 fed the derived one and was visibly worse
-                    // (near 0.01 vs the title's 10, and a 1.778x scale error) - that is why the reference path is
-                    // the fallback, not the rule.
-                    if (cc.v2c_ok)
-                    {
-                        const float *raw = cc.view_to_clip;
-                        float tra[16] = {};
-                        for (int rr = 0; rr < 4; ++rr)
-                            for (int cq = 0; cq < 4; ++cq) tra[rr * 4 + cq] = raw[cq * 4 + rr];
-                        const float *cand[2] = { raw, tra };
-                        int layout = 0;
-                        for (int k = 0; k < 2; ++k)
-                        {
-                            const float *m = cand[k];
-                            const bool zrow = fabsf(m[8]) < 1e-3f && fabsf(m[9]) < 1e-3f;
-                            const bool wrow = fabsf(m[12]) < 1e-4f && fabsf(m[13]) < 1e-4f && fabsf(m[15]) < 1e-4f &&
-                                              fabsf(fabsf(m[14]) - 1.0f) < 0.05f;
-                            if (zrow && wrow) { layout = k + 1; break; }
-                        }
-                        g_xfg_guides.proj_layout = layout;
-                        if (layout != 0 && !cam_stale)
-                        {
-                            memcpy(g_xfg_guides.proj, cand[layout - 1], sizeof g_xfg_guides.proj);
-                            const float jx = g_xfg_guides.proj[2], jy = g_xfg_guides.proj[6];
-                            const float jx_px = (g_xfg_guides.dw != 0u) ? jx * (float)g_xfg_guides.dw * 0.5f : 0.0f;
-                            const float jy_px = (g_xfg_guides.dh != 0u) ? jy * (float)g_xfg_guides.dh * 0.5f : 0.0f;
-                            // The contract bounds jitterOffset to [-0.5, 0.5]; a term inside that range IS the
-                            // jitter and is moved out. Outside it the term is not jitter (an off-centre
-                            // projection lives there) and the matrix stays untouched.
-                            //
-                            // [JITSIGN 2026-11-30] THE y SIGN, SETTLED BY INVARIANT RATHER THAN BY EYE.
-                            // 17 samples across four runs, every one in which both sources were fresh, agree:
-                            //     matrix_x == declared_x   and   matrix_y == -declared_y
-                            // (e.g. A19 @600: matrix -0.375/+0.0555555 vs declared -0.375/-0.0555555;
-                            //  0446 @600: +0.375/-0.0555556 vs +0.375/+0.0555556). The matrix carries the
-                            // offset in CLIP space, where y points up; the declared jitterOffset is in image
-                            // pixels, where y points down. So the two agree only after negating y, and this
-                            // code used to hand the provider the matrix's raw y - a flipped sign for every frame
-                            // in which the camera block was live. It is also the wrong priority: the title's own
-                            // declaration is the thing we transport (濠电姰鍨瑰﹢杈ㄦ櫠濡も偓鍗遍柟杈剧畱绾偓闂佸憡鍔栬ぐ鍐矆鐎ｎ€?, the matrix is a fallback for a
-                            // title that declares none.
-                            if (g_xfg_guides.dw != 0u && g_xfg_guides.dh != 0u &&
-                                fabsf(jx_px) <= 0.5f && fabsf(jy_px) <= 0.5f && (jx != 0.0f || jy != 0.0f))
-                            {
-                                const float conv[2] = { jx_px, -jy_px };   // clip space -> image pixels
-                                if (g_xfg_guides.jit_ok)
-                                {
-                                    // Both sources fresh: check the invariant instead of trusting it. A miss
-                                    // means this title's convention differs from the one measured, and the
-                                    // declared value is then the one kept - never silently overwritten.
-                                    static bool said_mismatch = false;
-                                    const float ex = fabsf(g_xfg_guides.jit_decl[0] - conv[0]);
-                                    const float ey = fabsf(g_xfg_guides.jit_decl[1] - conv[1]);
-                                    if (!said_mismatch && (ex > 0.01f || ey > 0.01f))
-                                    {
-                                        said_mismatch = true;
-                                        char lj[300];
-                                        snprintf(lj, sizeof lj, "[MGPU][XFG][HO] JITTER CONVENTION MISS: matrix says "
-                                                 "(%.5f, %.5f) after the clip->image y flip, the title declared "
-                                                 "(%.5f, %.5f). The DECLARED pair is kept; the matrix fallback's "
-                                                 "conversion is what this line falsifies.", (double)conv[0],
-                                                 (double)conv[1], (double)g_xfg_guides.jit_decl[0],
-                                                 (double)g_xfg_guides.jit_decl[1]);
-                                        mgpu::diag::warn(lj);
-                                    }
-                                }
-                                else
-                                {
-                                    // No declaration: use the converted matrix value, and SAY it was converted.
-                                    g_xfg_guides.jit[0] = conv[0];
-                                    g_xfg_guides.jit[1] = conv[1];
-                                    g_xfg_guides.jit_ok = true;
-                                    g_xfg_guides.jit_from_matrix = true;
-                                }
-                                g_xfg_guides.proj[2] = 0.0f;
-                                g_xfg_guides.proj[6] = 0.0f;
-                            }
-                            g_xfg_guides.proj_ok = fin && 1;
-                            g_xfg_guides.proj_stated = true;
-                            g_xfg_guides.proj_jit_res[0] = jx_px;
-                            g_xfg_guides.proj_jit_res[1] = jy_px;
-                        }
-                    }
-                    if (!g_xfg_guides.proj_stated && cc.lens_ok && !cam_stale)
-                    {
-                        cam_build_proj(cc, g_xfg_guides.proj, mgpu::xess_fg::inverted_depth());
-                        g_xfg_guides.proj_ok = fin && 1;
-                    }
-                    // [CAM] THE CHECK, NOW IN GAMEPLAY. The first version fired on the first camera frame,
-                    // which is exactly the sample this project forbids (load/menu/cutscene). It now prints
-                    // the raw matrix once, then a delta every 600 CAMERA frames, so the numbers that decide
-                    // anything are from gameplay - and it prints the jitter terms so the layout claim is
-                    // falsifiable on every sample rather than asserted once.
-                    static unsigned cam_samp = 0u;
-                    static bool full_said = false;
-                    // [M2 2026-12-05] The derived-vs-stated comparison needs a lens; a SceneInfo
-                    // camera states matrices only, so that comparison would compare the title's
-                    // matrix against a formula built from near=0. Skip it; [R381j] carries this
-                    // provider's numbers.
-                    if (cc.v2c_ok && cc.lens_ok)
-                    {
-                        ++cam_samp;
-                        if (cam_samp >= 600u && (cam_samp % 600u) == 0u)
-                        {
-                            if (!full_said)
-                            {
-                                full_said = true;
-                                char lc3[470];
-                                snprintf(lc3, sizeof lc3, "[MGPU][CAM] stated view->clip as stored (gameplay sample @%u): "
-                                         "%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g.",
-                                         cam_samp,
-                                         (double)cc.view_to_clip[0], (double)cc.view_to_clip[1], (double)cc.view_to_clip[2], (double)cc.view_to_clip[3],
-                                         (double)cc.view_to_clip[4], (double)cc.view_to_clip[5], (double)cc.view_to_clip[6], (double)cc.view_to_clip[7],
-                                         (double)cc.view_to_clip[8], (double)cc.view_to_clip[9], (double)cc.view_to_clip[10], (double)cc.view_to_clip[11],
-                                         (double)cc.view_to_clip[12], (double)cc.view_to_clip[13], (double)cc.view_to_clip[14], (double)cc.view_to_clip[15]);
-                                mgpu::diag::info(lc3);
-                            }
-                            float dproj[16] = {};
-                            cam_build_proj(cc, dproj, mgpu::xess_fg::inverted_depth());
-                            float mx = 0.0f; int worst = 0;
-                            for (int q = 0; q < 16; ++q)
-                            {
-                                const float d = fabsf(dproj[q] - g_xfg_guides.proj[q]);
-                                if (d > mx) { mx = d; worst = q; }
-                            }
-                            char lc2[560];
-                            snprintf(lc2, sizeof lc2, "[MGPU][CAM] matrix check @%u camera frames: fed=%s observed-layout=%d "
-                                     "(1 as-stored, 2 transposed, 0 none) title-jit-px %g/%g declared-jit-px %g/%g | "
-                                     "derived-vs-title max|delta|=%g at [%d][%d] | fed z row %g %g %g %g, w row %g %g %g %g.",
-                                     cam_samp, g_xfg_guides.proj_stated ? "stated" : "derived",
-                                     g_xfg_guides.proj_layout.load(),
-                                     (double)g_xfg_guides.proj_jit_res[0], (double)g_xfg_guides.proj_jit_res[1],
-                                     (double)g_xfg_guides.jit_decl[0], (double)g_xfg_guides.jit_decl[1],
-                                     (double)mx, worst / 4, worst % 4,
-                                     (double)g_xfg_guides.proj[8], (double)g_xfg_guides.proj[9],
-                                     (double)g_xfg_guides.proj[10], (double)g_xfg_guides.proj[11],
-                                     (double)g_xfg_guides.proj[12], (double)g_xfg_guides.proj[13],
-                                     (double)g_xfg_guides.proj[14], (double)g_xfg_guides.proj[15]);
-                            mgpu::diag::info(lc2);
-                        }
-                    }
-                }
-                if ((fm & 16u) && fin && !cam_stale)
-                {
-                    // [M2 2026-12-05] A provider that states the view matrix directly (the pass's
-                    // SceneInfo) is transported as-is; the basis derivation stays the fallback for a
-                    // title that states only basis + position (the DLSS-G block).
-                    if (cc.w2v_ok)
-                    {
-                        memcpy(g_xfg_guides.view, cc.world_to_view, sizeof g_xfg_guides.view);
-                        g_xfg_guides.view_ok = true;
-                    }
-                    else if (cc.basis_ok)
-                    {
-                        cam_build_view(cc, g_xfg_guides.view);
-                        g_xfg_guides.view_ok = true;
-                    }
-                }
-            }
-        }
+        mgpu::xess_fg::note_guide_depth();   // [S4] the turnstile: this frame's depth is in hand
+        mgpu::xess_fg::note_guide_texture(d, f);
     }
 }
-void xfg_note_mvec(ID3D12Resource *m, D3D12_RESOURCE_STATES ms, unsigned reset)
+void xfg_note_mvec(ID3D12Resource *m, D3D12_RESOURCE_STATES ms, unsigned reset,
+                   unsigned long long f)
 {
-    g_xfg_guides.mvec = m; g_xfg_guides.mvec_state = ms; g_xfg_guides.reset = reset;
-    if (m != nullptr) { const D3D12_RESOURCE_DESC q = m->GetDesc(); g_xfg_guides.mw = (unsigned)q.Width; g_xfg_guides.mh = q.Height; }
-    mgpu::xess_fg::note_guide_mvec();    // [S4] the turnstile: this frame's vectors are in hand
+    xfg_guide_record &r = xfg_rec(f);
+    r.mvec = m;
+    r.mvec_state = (unsigned)ms;
+    r.reset = reset;
+    if (m != nullptr) { const D3D12_RESOURCE_DESC q = m->GetDesc(); r.mw = (unsigned)q.Width; r.mh = q.Height; }
+    r.raw_mvec = true;
+    r.raw_ready = r.raw_depth && r.raw_mvec;
+    r.finalized = false;
+    if (r.raw_ready && r.has_seal) xfg_finalize_record(r);
+    if (r.raw_ready) g_xfg_latest_f = f;
+    if (mgpu::xess_fg::handover_live()) mgpu::xess_fg::note_guide_mvec();    // [S4] the turnstile: this frame's vectors are in hand
 }
 }   // namespace
 // R387 (FGPresentFree=1). The override source is a texture of the frame-generation module, alive until its release(),
@@ -3356,50 +3284,70 @@ bool present_frame(float r, float g, float b)
         // The guide puts resetHistory in the application's hands for cuts and teleports (L890-891) and gives the
         // library its own sensor with a documented threshold (S:434-446); we call that instead of inferring.
         // What still reaches tag_frame is the provider's own reset flag, which is the observable we actually have.
-        // ---- [PIPE 2c 2026-12-02] WHOSE GUIDES THIS TAG CARRIES ----
-        // Pipe=2 presents the frame from the previous poll, so the tag must carry THAT frame's
-        // guides, taken from the snapshot at the moment they were still live. Pipe=0/1 keep the
-        // live reads bit for bit.
-        const bool pipe_snap = (g_pipe_mode.load(std::memory_order_relaxed) == 2u && g_pipe_snap.valid);
-        const xfg_guides_snap &gs = g_pipe_snap;
-        const unsigned long long tag_f = pipe_snap ? gs.f : s3_f;
-        ID3D12Resource *g_depth = pipe_snap ? gs.depth : g_xfg_guides.depth.load(std::memory_order_relaxed);
-        ID3D12Resource *g_mvec  = pipe_snap ? gs.mvec  : g_xfg_guides.mvec.load(std::memory_order_relaxed);
-        const unsigned g_dstate = pipe_snap ? gs.depth_state : g_xfg_guides.depth_state.load(std::memory_order_relaxed);
-        const unsigned g_mstate = pipe_snap ? gs.mvec_state  : g_xfg_guides.mvec_state.load(std::memory_order_relaxed);
-        const unsigned g_dw = pipe_snap ? gs.dw : g_xfg_guides.dw.load(std::memory_order_relaxed);
-        const unsigned g_dh = pipe_snap ? gs.dh : g_xfg_guides.dh.load(std::memory_order_relaxed);
-        const unsigned g_mw = pipe_snap ? gs.mw : g_xfg_guides.mw.load(std::memory_order_relaxed);
-        const unsigned g_mh = pipe_snap ? gs.mh : g_xfg_guides.mh.load(std::memory_order_relaxed);
-        const unsigned g_reset = pipe_snap ? gs.reset : g_xfg_guides.reset.load(std::memory_order_relaxed);
-        mgpu::xess_fg::feed fd{};
-        fd.mask = mgpu::xess_fg::feed_mask();
-        fd.frame_ms = (float)s3_ms;
-        if (pipe_snap)
+        // ---- [MERGE 2026-12-24] WHOSE GUIDES THIS TAG CARRIES ----
+        // Pipe=2 tags the frame from the previous poll: its finalized GuideRecord is selected by
+        // g_xfg_pipe_ready_f. Pipe=0/1 use the latest finalized record. No live table/camera read
+        // happens at the tag.
+        const bool pipe_mode2 = (g_pipe_mode.load(std::memory_order_relaxed) == 2u);
+        xfg_guide_record *gr = nullptr;
+        unsigned long long tag_f = s3_f;
+        if (pipe_mode2)
         {
-            if (gs.jit_ok) { fd.jitter = gs.jit; fd.jit_from_matrix = gs.jit_from_matrix; }
-            if (gs.mvs_ok) fd.mvscale = gs.mvs;
-            fd.have_table = gs.have_table;
-            fd.mv_low_res = gs.mv_low_res != 0u;
-            fd.mv_jittered = gs.mv_jittered;
-            fd.depth_inverted = gs.depth_inverted;
-            fd.is_hdr = gs.is_hdr;
-            if (gs.proj_ok) { fd.proj = gs.proj; fd.proj_stated = gs.proj_stated; }
-            fd.cam_stale = gs.cam_stale; fd.cam_absent = gs.cam_absent; fd.cam_lens = gs.cam_lens;   // [F3]
-            if (gs.view_ok) fd.view = gs.view;
+            if (g_xfg_pipe_ready_f != 0ull)
+            {
+                xfg_guide_record &cand = g_xfg_records[g_xfg_pipe_ready_f & (XFG_REC_RING - 1u)];
+                if (cand.frame == g_xfg_pipe_ready_f)
+                {
+                    xfg_finalize_record(cand);
+                    gr = &cand;
+                    tag_f = cand.frame;
+                }
+            }
         }
         else
         {
-        if (g_xfg_guides.jit_ok) { fd.jitter = g_xfg_guides.jit; fd.jit_from_matrix = g_xfg_guides.jit_from_matrix; }
-        if (g_xfg_guides.mvs_ok) fd.mvscale = g_xfg_guides.mvs;
-        fd.have_table = g_xfg_guides.have_table;
-        fd.mv_low_res = g_xfg_guides.mv_low_res != 0u;
-        fd.mv_jittered = g_xfg_guides.mv_jittered;
-        fd.depth_inverted = g_xfg_guides.depth_inverted;
-        fd.is_hdr = g_xfg_guides.is_hdr;
-        if (g_xfg_guides.proj_ok) { fd.proj = g_xfg_guides.proj; fd.proj_stated = g_xfg_guides.proj_stated; }
-        fd.cam_stale = g_xfg_guides.cam_stale; fd.cam_absent = g_xfg_guides.cam_absent; fd.cam_lens = g_xfg_guides.cam_lens;   // [F3]
-        if (g_xfg_guides.view_ok) fd.view = g_xfg_guides.view;
+            unsigned long long lf = g_xfg_latest_f != 0ull ? g_xfg_latest_f : s3_f;
+            xfg_guide_record &cand = g_xfg_records[lf & (XFG_REC_RING - 1u)];
+            if (cand.frame == lf)
+            {
+                xfg_finalize_record(cand);
+                if (cand.finalized && cand.valid) gr = &cand;
+            }
+        }
+        ID3D12Resource *g_depth = (gr && gr->valid) ? gr->depth : nullptr;
+        ID3D12Resource *g_mvec  = (gr && gr->valid) ? gr->mvec  : nullptr;
+        const unsigned g_dstate = gr ? gr->depth_state : 0u;
+        const unsigned g_mstate = gr ? gr->mvec_state  : 0u;
+        const unsigned g_dw = gr ? gr->dw : 0u;
+        const unsigned g_dh = gr ? gr->dh : 0u;
+        const unsigned g_mw = gr ? gr->mw : 0u;
+        const unsigned g_mh = gr ? gr->mh : 0u;
+        const unsigned g_reset = gr ? gr->reset : 0u;
+        const unsigned c_active = gr ? (gr->contract ? 1u : 0u) : 0u;
+        const unsigned c_pair = gr ? (gr->pair ? 1u : 0u) : 0u;
+        const unsigned c_owner = gr ? gr->owner : 0u;
+        const unsigned long long c_epoch = gr ? gr->epoch : 0ull;
+        const unsigned long long c_commit = gr ? gr->commit : 0ull;
+        if (c_active != 0u && c_pair == 0u)
+        {
+            g_depth = nullptr;
+            g_mvec = nullptr;
+        }
+        mgpu::xess_fg::feed fd{};
+        fd.mask = mgpu::xess_fg::feed_mask();
+        fd.frame_ms = (float)s3_ms;
+        if (gr)
+        {
+            if (gr->jit_ok) { fd.jitter = gr->jit; fd.jit_from_matrix = gr->jit_from_matrix; }
+            if (gr->mvs_ok) fd.mvscale = gr->mvs;
+            fd.have_table = gr->have_table;
+            fd.mv_low_res = gr->mv_low_res;
+            fd.mv_jittered = gr->mv_jittered;
+            fd.depth_inverted = gr->depth_inverted;
+            fd.is_hdr = gr->is_hdr;
+            if (gr->proj_ok) { fd.proj = gr->proj; fd.proj_stated = gr->proj_stated; }
+            fd.cam_stale = gr->cam_stale; fd.cam_absent = gr->cam_absent; fd.cam_lens = gr->cam_lens;
+            if (gr->view_ok) fd.view = gr->view;
         }
         if ((s3_f % 600ull) == 1ull && fd.mask != 0u)
         {
@@ -3407,15 +3355,24 @@ bool present_frame(float r, float g, float b)
             snprintf(lf, sizeof lf, "[MGPU][XFG][HO] feed source: %llu lookup(s), %llu published table(s), %llu carrying "
                      "the jitter key (mv_low_res=%u). A ZERO in the last number means nothing was fed and this run does "
                      "not test jitter - look at [R101]/[R377] for whether the NGX hook is live.",
-                     g_xfg_feed_look, g_xfg_feed_src, g_xfg_feed_jit, g_xfg_guides.mv_low_res.load());
+                     g_xfg_feed_look, g_xfg_feed_src, g_xfg_feed_jit, gr ? (unsigned)gr->mv_low_res : 0u);
             mgpu::diag::info(lf);
+            if (c_active != 0u)
+            {
+                char lg[260];
+                snprintf(lg, sizeof lg,
+                         "[MGPU][XFG][GUIDE] contract owner=%u epoch=%llu commit=%llu pair=%u: "
+                         "the same seal/owner stamp NR consumes (0 = withheld from both).",
+                         c_owner, c_epoch, c_commit, c_pair);
+                mgpu::diag::info(lg);
+            }
         }
         // [RESET 2026-11-30] name the reason at the site that knows it, so the tag never has to infer one.
         // gap wins over the provider's own request: a gap is an event this frame observed, the provider flag
         // is a property of the frame's inputs, and the log needs to say which one caused the skip.
         // [GUIDE 2026-12-01] the forced-gap reset reason is gone with the heuristic; the provider's own flag is
         // the only reset source this site reports.
-        if (g_xfg_guides.reset != 0u) mgpu::xess_fg::note_reset_reason(mgpu::xess_fg::RESET_PROVIDER);
+        if (gr && gr->reset != 0u) mgpu::xess_fg::note_reset_reason(mgpu::xess_fg::RESET_PROVIDER);
         // [SYNC 2026-11-30] READ-ONLY PROBE, NO BEHAVIOUR CHANGE: HAS THE NEURAL QUEUE ALREADY RETIRED THE
         // FRAME WHOSE GUIDES WE ARE ABOUT TO TAG?
         //
@@ -10162,7 +10119,16 @@ namespace
         unsigned int  depth_valid;
 
         unsigned int  depth_mode;         // 0 off, 1 bound, 2 on the bus unbound
-        unsigned int  reserved2[6];
+        // [OWNER 2026-12-23] The 192-byte seal keeps its size: these six
+        // words were reserved2.  They now carry the frame ledger across the
+        // adapter so the consumer can tell a deliberate contract pair from a
+        // legacy best-effort frame (and so the seal/source claim is auditable).
+        unsigned int  contract_flags;     // LEDGER_* bits below
+        unsigned int  contract_owner;     // table src: 1 ngx, 2 ffx, 3 pass-hash, 4 fsr2-api
+        unsigned int  contract_epoch;     // explicit stream-arm epoch
+        unsigned int  contract_depth_origin; // 0 none, 1 owner declaration, 2 legacy tap
+        unsigned int  contract_mvec_origin;  // 0 none, 1 owner copy, 2 owner tail, 3 leg tap, 4 leg carry
+        unsigned int  contract_reserved;
 
         // ---- SEAL v3, R78: THE MOTION VECTOR REGION ----
         //
@@ -10224,12 +10190,55 @@ namespace
         unsigned int  mvec_pitch;         // FOOTPRINT pitch, not width * bpp
         unsigned int  mvec_valid;
         unsigned int  mvec_mode;          // 0 off, 1 synthetic, 2 estimated, 3 real
-        unsigned int  reserved3[6];
+        // reserved3[6] (24 bytes), now the payload of the same ledger.
+        unsigned long long contract_commit;       // accepted owner table ticket
+        unsigned long long contract_depth_handle; // actual copied source handle
+        unsigned long long contract_mvec_handle;  // actual copied source handle
+
+        // ---- SEAL v4: ONE transport record also carries the optional guides ----
+        // [UNIFY 2026-12-24] jitter/mvscale and the camera snapshot are part of
+        // the same per-frame record rather than a second producer ring.  The
+        // producer reads the camera once at this frame's seal boundary; the
+        // consumer decodes XeFG records from this seal.  Still well inside the
+        // 512-byte SEAL_STRIDE, so slot offsets and payload alignment do not move.
+        unsigned int  guide_flags;
+        float         jitter_x, jitter_y, mv_scale_x, mv_scale_y;
+        unsigned int  cam_flags;
+        unsigned int  cam_src;
+        float         cam_view_to_clip[16];
+        float         cam_world_to_view[16];
+        float         cam_pos[3], cam_up[3], cam_right[3], cam_fwd[3];
+        float         cam_near, cam_far, cam_vfov, cam_aspect;
     };
-    static_assert(sizeof(MgpuSeal) == 192, "seal v3 layout changed");
+    static_assert(sizeof(MgpuSeal) <= 512, "seal v4 must stay inside SEAL_STRIDE");
 
     const unsigned int SEAL_MAGIC   = 0x5550474Du;   // 'MGPU' little-endian
-    const unsigned int SEAL_VERSION = 3u;   // R78: 128 -> 192, MVec described
+    const unsigned int SEAL_VERSION = 4u;   // v4: optional guides/camera in the one record
+    // [OWNER] contract_flags bits.
+    enum : unsigned int
+    {
+        LEDGER_CONTRACT = 1u << 0,   // this epoch is governed by a bound/lost contract
+        LEDGER_COMPLETE = 1u << 1,   // both required guides committed from one owner/frame
+        LEDGER_LOST     = 1u << 2,   // owner/instance/geometry changed; restart required
+        LEDGER_NO_CONTRACT = 1u << 3,// explicit no-contract route (legacy tap/census allowed)
+    };
+    enum : unsigned int
+    {
+        GUIDE_JITTER       = 1u << 0,
+        GUIDE_MV_SCALE     = 1u << 1,
+        GUIDE_MV_LOW_RES   = 1u << 2,
+        GUIDE_MV_JITTERED  = 1u << 3,
+        GUIDE_DEPTH_INVERT = 1u << 4,
+        GUIDE_IS_HDR       = 1u << 5,
+        GUIDE_RESET        = 1u << 6,
+    };
+    enum : unsigned int
+    {
+        CAM_V2C   = 1u << 0,
+        CAM_BASIS = 1u << 1,
+        CAM_LENS  = 1u << 2,
+        CAM_W2V   = 1u << 3,
+    };
 
     // 512, not 64: D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT. The payload in each
     // slot must start on that boundary, so the seal lives in space that would
@@ -10267,6 +10276,12 @@ namespace
         bool requested = false, tried = false, armed = false;
         bool finished = false, summarised = false;
         bool said_other = false, said_overrun = false;
+        // [REARM 2026-12-24] Operator-requested contract re-arm, Pipe=2 only.
+        // 0 = normal, 1 = producer stopped / draining old pipeline,
+        // 2 = old epoch retired / waiting for a new owner to bind.
+        unsigned rearm_state = 0u, rearm_count = 0u;
+        bool rearm_producer_seen = false;   // one game finish-effects event observed after the pause
+        bool had_arm = false;                // process has built at least one arm (shutdown must still release NGX)
 
         // ---- D4: the fault selector, resolved ONCE at arm ----
         //
@@ -10451,6 +10466,33 @@ namespace
         // DEFECT C APPLIES. Two NGX consumers must not share one parameter
         // block. SR gets its own.
         unsigned sr_on = 0;                 // ini SRUpscale, default 0
+        unsigned ngx_contract_a1 = 0;       // ini NgxContractA1, default 0: opt-in pilot, see a1_ngx_contract_tick
+        unsigned long long depth_tap_a1_blocked = 0ull;   // A1 pilot: tap copies refused because no fresh NGX depth declaration
+        // [OWNER 2026-12-23] session/epoch guide ledger (default active; no
+        // title or hash branch).  It is the producer-side single writer for
+        // depth+MV under a recognised declaration; no-contract routes keep the
+        // legacy tap/census engines unchanged.
+        bool contract_bound = false;              // this stream ever bound an owner (sticky through loss)
+        unsigned long long contract_epoch = 0ull; // explicit stream-arm epoch
+        unsigned long long contract_last_commit = 0ull;
+        unsigned long long contract_last_change_fi = 0ull;
+        mgpu::contract::handle_set contract_depth_handles{};
+        mgpu::contract::handle_set contract_mvec_handles{};
+        mgpu::contract::handle_set contract_arm_mvec_handles{}; // handles seen during AutoArm, carried into the arm
+        // [OWNER 2026-12-23] Bounded grace while an epoch is pending.  RE4
+        // normal ini requests the arm before the first FSR2->DLSS NGX table
+        // arrives (~1 s later); the epoch must be allowed to bind that first
+        // owner before it is locked no-contract.  No contract by this cap ->
+        // explicit no-contract route, then the legacy tap/census path resumes.
+        unsigned long long contract_pending_waits = 0ull;
+        unsigned long long contract_frames = 0ull, contract_complete = 0ull, contract_incomplete = 0ull;
+        unsigned long long contract_depth_absent = 0ull, contract_mv_absent = 0ull;
+        unsigned long long contract_depth_copy_missing = 0ull, contract_mv_copy_missing = 0ull;
+        unsigned long long contract_lost_frames = 0ull, contract_no_table_frames = 0ull;
+        unsigned contract_fault = 0u;             // ContractFault=, read once at request; 0 normal
+        bool contract_log_init = false;
+        unsigned long long contract_log_epoch = 0ull;
+        unsigned char contract_log_state = 0u, contract_log_reason = 0u;
 
         // ---- R154: WHAT WAS ASKED FOR, KEPT SEPARATELY FROM WHAT IS RUNNING ----
         //
@@ -11438,6 +11480,7 @@ namespace
         // V36. The NGX SESSION's closer and the device it was opened on.
         ngx_pf_shutdown1 ngx_shutdown = nullptr;
         ID3D12Device    *ngx_dev = nullptr;
+        bool             ngx_session_ready = false;   // [ARM-MODE] process-lifetime session already initialised
         // V38. stream_shutdown() is now called from TWO places - the bridge
         // thread's ordered teardown and ReShade's destroy_device event -
         // because relying on one of them is what left the session open on any
@@ -11612,6 +11655,11 @@ namespace
         // THE SLOT'S LAST WRITER, not the calibrator's last declared handle - audit O6/V8: the old
         // reading was attached to the scene handle and certified a false verdict.
         std::atomic<unsigned long long> mvec_slot_src[RING] = {};
+        // A0 [OBSERVE ONLY]: origin category of the slot's last real writer.
+        std::atomic<unsigned char> mvec_slot_route[RING] = {};
+        // [OWNER] handles actually copied for the two guide roles.  The
+        // value is recorded by the copy path and read only at this slot's seal.
+        std::atomic<unsigned long long> depth_eval_handle[RING] = {};
         // [C2] the content sample: our own readback of the delivered region, on our own cadence.
         // Same source (s.nxfer) and same decoder as [R257], separate buffer so the author's 3-shot
         // probe keeps its semantics and the two can never overwrite each other's pending copy.
@@ -12367,7 +12415,7 @@ namespace
         // Returning null is the correct answer: nothing has completed, so nothing is shown this
         // iteration (present_frame's existing no-neural-source path draws the idle screen). From
         // the second present on, a snapshot exists and the box is presented as designed.
-        if (s.pipe_on == 2u && !g_pipe_snap.valid) return nullptr;
+        if (s.pipe_on == 2u && g_xfg_pipe_ready_f == 0ull) return nullptr;
         // [PIPE 2a] The presented pixels come from the box the frame being shown owns. Same
         // content as nr_final on this frame (the copy is a bit-exact CopyResource), so 2a changes
         // nothing visible - what it changes is that the picture survives the next evaluate, which
@@ -12377,7 +12425,8 @@ namespace
             // [PIPE 2b] Pipe=2 presents the frame the snapshot names (one iteration behind
             // `consumed`, whose evaluate has not been waited for yet); Pipe=1 presents the frame
             // just consumed. The box identity check makes a non-matching box unpresentable.
-            const unsigned long long want_f = (s.pipe_on == 2u && g_pipe_snap.valid) ? g_pipe_snap.f : s.consumed;
+            const unsigned long long want_f = (s.pipe_on == 2u && g_xfg_pipe_ready_f != 0ull)
+                                               ? g_xfg_pipe_ready_f : s.consumed;
             if (want_f != 0ull)
             {
                 const unsigned par = (unsigned)(want_f & 1ull);
@@ -13515,12 +13564,15 @@ namespace
         if (i == 0) snprintf(out, n, "none");
     }
 
-    void stream_release();
+    // [ARM-MODE 2026-12-24] keep_xfg_handover=true is the operator-OFF unarm:
+    // release every arm-scoped resource but keep the app swapchain handover and
+    // XFG proxy context alive for a same-chain fresh arm.
+    void stream_release(bool keep_xfg_handover = false);
 }   // R311c: forward declaration for stream_release's drain call (r309 is defined after it)
 namespace r309 { namespace r311c { void drain(stream_state &s); } }
 static void r343_timer_close();   // R343: defined beside stream_cq_submit (file scope); closed in stream_release
 namespace {
-    void stream_release()
+    void stream_release(bool keep_xfg_handover)
     {
         stream_state &s = str();
         r309::r311c::drain(s);   // R311c: a probe scoring on the probe thread must leave the readbacks before they are released
@@ -13661,10 +13713,16 @@ namespace {
         // happen after this point - this is the second lock on the same door, because the first one depends on a
         // flag that a future edit could move. Ordered teardown (L1070-1074) is about not touching things you no
         // longer own; "no longer own" has to start with forgetting the handle.
-        g_xfg_guides.depth = nullptr;
-        g_xfg_guides.mvec  = nullptr;
-        g_xfg_guides.reset = 0u;
-        mgpu::xess_fg::release();   // XeSS-FG: defers the context destroy while a handover still owns the chain
+        for (unsigned q = 0; q < XFG_REC_RING; ++q) g_xfg_records[q] = xfg_guide_record{};
+        g_xfg_latest_f = 0ull;
+        g_xfg_pipe_ready_f = 0ull;
+        g_nr_guide_lookups = g_nr_guide_seen = 0ull;
+        g_nr_guide_raw_depth = g_nr_guide_raw_mvec = 0ull;
+        g_nr_guide_bound_depth = g_nr_guide_bound_mvec = 0ull;
+        g_nr_guide_handle_disagree = 0ull;
+        g_guide_prefetch_skipped = 0ull;
+        if (!keep_xfg_handover)
+            mgpu::xess_fg::release();   // XeSS-FG: defers the context destroy while a handover still owns the chain
         if (s.nr_read != nullptr) { s.nr_read->Release(); s.nr_read = nullptr; }
         if (s.sc_read != nullptr) { s.sc_read->Release(); s.sc_read = nullptr; }   // R338
         free(s.sc_prev); s.sc_prev = nullptr;
@@ -16347,10 +16405,21 @@ namespace
         NVSDK_NGX_Result r;
         char p41_which[300];
         bool p41_cb = false;
-        r = ngx_core_init_ladder(p_init_ext41, p_init, ngx_app_id(), data_path, ndev, &common, p41_which, sizeof p41_which, &p41_cb);   // R256 / R255 / R274
-        snprintf(line, sizeof line, "[MGPU][P4.1] %s: result=0x%08X (%s) app_id=0x%llX",
-                 p41_which, (unsigned)r, ngx_result_name(r), ngx_app_id());
-        mgpu::diag::info(line);
+        if (!s.ngx_session_ready)
+        {
+            r = ngx_core_init_ladder(p_init_ext41, p_init, ngx_app_id(), data_path, ndev, &common, p41_which, sizeof p41_which, &p41_cb);   // R256 / R255 / R274
+            snprintf(line, sizeof line, "[MGPU][P4.1] %s: result=0x%08X (%s) app_id=0x%llX",
+                     p41_which, (unsigned)r, ngx_result_name(r), ngx_app_id());
+            mgpu::diag::info(line);
+        }
+        else
+        {
+            // [ARM-MODE 2026-12-24] The NGX session is kept open for the whole
+            // process by design; a fresh operator arm reuses it and only creates
+            // new features/params at the new geometry.  Do not call Init twice.
+            mgpu::diag::info("[MGPU][P4.1] fresh ARM: reusing the process-lifetime NGX session; skipped a second Init. "
+                             "Creating new features for the current owner geometry.");
+        }
 
         // ---- V31: THE Init RESULT IS NOT THE ERROR. GUARD REMOVED. ----
         //
@@ -16370,6 +16439,19 @@ namespace
         // UNEXPLAINED. The arm-step markers stay, because they are what
         // localised it and they will localise it again.
 
+        // [ARM-MODE 2026-12-24] A fresh operator arm re-enters this creator after
+        // the previous arm's features were released.  The NGX session is kept
+        // for the process lifetime, but the old capability parameter block is
+        // replaced here; destroy it explicitly instead of leaking it.
+        if (s.nr_params != nullptr && s.ngx_destroy_params != nullptr)
+        {
+            const NVSDK_NGX_Result old_dr = s.ngx_destroy_params(s.nr_params);
+            char oldp[260];
+            snprintf(oldp, sizeof oldp, "[MGPU][ARM] fresh arm: DestroyParameters(previous neural) -> 0x%08X (%s)",
+                     (unsigned)old_dr, ngx_result_name(old_dr));
+            mgpu::diag::info(oldp);
+            s.nr_params = nullptr;
+        }
         r = p_caps(&s.nr_params);
         if (r != NVSDK_NGX_Result_Success || s.nr_params == nullptr)
         {
@@ -16378,6 +16460,7 @@ namespace
             mgpu::diag::error(line);
             return false;
         }
+        s.ngx_session_ready = true;
         (void)p_iext(ngx_app_id(), data_path, ndev, NVSDK_NGX_Version_API, s.nr_params);   // R255
         (void)p_pop(s.nr_params);
         s.nr_params->Set("DLSSNR.Width",  (unsigned int)s.width);
@@ -20600,6 +20683,58 @@ unsigned autoarm_frames()
     return ini_read_autoarm_frames();
 }
 
+// [ARM-MODE 2026-12-24] Operator controls.  ArmMode is a player choice:
+// absent = manual (the default after the user's design review); "auto"/1/on
+// keeps the old AutoArm fallback.  AutoArm itself is not used to lock
+// no-contract in the strict owner path.
+static bool ini_word_is(const char *v, const char *word)
+{
+    if (v == nullptr || word == nullptr) return false;
+    while (*v == ' ' || *v == '\t') ++v;
+    size_t i = 0;
+    while (v[i] != '\0' && v[i] != '\r' && v[i] != '\n' && v[i] != ' ' && v[i] != '\t')
+    {
+        char c = v[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        char w = word[i];
+        if (w >= 'A' && w <= 'Z') w = (char)(w - 'A' + 'a');
+        if (c != w) return false;
+        ++i;
+    }
+    return i != 0 && word[i] == '\0';
+}
+
+bool arm_mode_auto()
+{
+    char buf[INI_BYTES];
+    if (!ini_slurp(buf, sizeof buf)) return false;
+    const char *k = ini_find(buf, "ArmMode");
+    if (k == nullptr || *k == '\0') return false;   // default: manual-first
+    return ini_word_is(k, "auto") || ini_word_is(k, "1") || ini_word_is(k, "true") || ini_word_is(k, "on");
+}
+
+unsigned arm_key_vk()
+{
+    char buf[INI_BYTES];
+    if (!ini_slurp(buf, sizeof buf)) return (unsigned)VK_END;
+    const char *k = ini_find(buf, "ArmKey");
+    if (k == nullptr || *k == '\0') return (unsigned)VK_END;
+    while (*k == ' ' || *k == '\t') ++k;
+    if ((*k >= '0' && *k <= '9')) return (unsigned)strtoul(k, nullptr, 0);
+    if (ini_word_is(k, "none") || ini_word_is(k, "off")) return 0u;
+    struct key_name { const char *name; unsigned vk; };
+    static const key_name names[] = {
+        { "end", VK_END }, { "home", VK_HOME }, { "insert", VK_INSERT }, { "delete", VK_DELETE },
+        { "pageup", VK_PRIOR }, { "pagedown", VK_NEXT }, { "pause", VK_PAUSE },
+        { "scrolllock", VK_SCROLL },
+        { "f1", VK_F1 }, { "f2", VK_F2 }, { "f3", VK_F3 }, { "f4", VK_F4 },
+        { "f5", VK_F5 }, { "f6", VK_F6 }, { "f7", VK_F7 }, { "f8", VK_F8 },
+        { "f9", VK_F9 }, { "f10", VK_F10 }, { "f11", VK_F11 }, { "f12", VK_F12 },
+    };
+    for (const key_name &n : names) if (ini_word_is(k, n.name)) return n.vk;
+    return (unsigned)VK_END;
+}
+
 // R145. Does an mgpu.ini exist at all? ini_read_autoarm_frames returns 0 both
 // when the file is missing and when the file says AutoArm=0, and the idle
 // screen has to tell those apart: the first is an unfinished install and the
@@ -20706,7 +20841,7 @@ void stream_shutdown()
     if (s.ngx_shut_done) return;
     s.ngx_shut_done = true;
 
-    if (!s.requested && !s.armed && s.nr_handle[0] == nullptr && s.sr_handle == nullptr)
+    if (!s.requested && !s.armed && !s.had_arm && s.nr_handle[0] == nullptr && s.sr_handle == nullptr)
         return;   // nothing was ever built; say nothing
 
     char l[420];
@@ -20841,6 +20976,10 @@ void stream_shutdown()
 // the overlay with the mouse.
 static std::atomic<unsigned long long> g_panel_seen{0};
 static std::atomic<unsigned> g_arm_request{0};
+// [ARM-MODE 2026-12-24] Operator panel button, distinct from the REFramework
+// mgpu_re_arm_now() scene notification which shares ui_request_arm().
+static std::atomic<unsigned> g_panel_arm_request{0};
+static std::atomic<unsigned> g_rearm_request{0};
 
 static unsigned long long now_ms()
 {
@@ -20872,6 +21011,497 @@ void ui_request_arm()
 bool ui_take_arm_request()
 {
     return g_arm_request.exchange(0u, std::memory_order_relaxed) != 0u;
+}
+
+// Operator-panel START NOW.  Kept separate from ui_request_arm(): the external
+// REFramework notification (mgpu_re_arm_now) must never open an arm in manual
+// mode while the game is still on its menu/loading geometry.
+void ui_request_panel_arm()
+{
+    g_panel_arm_request.store(1u, std::memory_order_relaxed);
+}
+bool ui_take_panel_arm_request()
+{
+    return g_panel_arm_request.exchange(0u, std::memory_order_relaxed) != 0u;
+}
+
+// [REARM 2026-12-24] Explicit operator path.  Kept separate from ui_request_arm:
+// REFramework's automatic mgpu_re_arm_now() also calls ui_request_arm(), and a
+// late scene notification must not tear down a healthy live stream by surprise.
+void ui_request_rearm()
+{
+    g_rearm_request.store(1u, std::memory_order_relaxed);
+}
+bool ui_take_rearm_request()
+{
+    return g_rearm_request.exchange(0u, std::memory_order_relaxed) != 0u;
+}
+
+// First half of the Pipe=2, same-geometry manual re-arm.  Stop new production,
+// let the already-recorded frames drain through the normal consumer, then (in
+// stream_rearm_service) retire the owner epoch and wait for a new declaration.
+// The caller is the bridge thread.  This is deliberately not a second arm path:
+// transport/NR/NGX objects keep their existing allocation; only the epoch and
+// per-epoch guide validity are reset.  Geometry growth is refused/reported by
+// the ordinary contract checks, never accepted as a truncated or resized lane.
+bool stream_rearm_begin()
+{
+    stream_state &s = str();
+    std::lock_guard<std::mutex> lk(s.cs);
+    if (s.rearm_state != 0u)
+    {
+        mgpu::diag::info("[MGPU][REARM] ignored: a manual re-arm is already in progress.");
+        return false;
+    }
+    if (!s.requested || !s.armed || s.finished)
+    {
+        char l[280];
+        snprintf(l, sizeof l,
+                 "[MGPU][ARM] OFF not started: no live armed stream (requested=%d armed=%d finished=%d).",
+                 s.requested ? 1 : 0, s.armed ? 1 : 0, s.finished ? 1 : 0);
+        mgpu::diag::warn(l);
+        return false;
+    }
+    if (s.pipe_on != 2u || !s.neural)
+    {
+        char l[320];
+        snprintf(l, sizeof l,
+                 "[MGPU][ARM] OFF not started: only an armed Pipe=2 neural stream can be toggled OFF "
+                 "(pipe=%u neural=%d). No state was changed.",
+                 (unsigned)s.pipe_on, s.neural ? 1 : 0);
+        mgpu::diag::warn(l);
+        return false;
+    }
+    if (!mgpu::xess_fg::suspend_generation_for_rearm("manual End"))
+    {
+        mgpu::diag::warn("[MGPU][REARM] aborted: XeFG could not be disabled before the guide gap. Stream left running.");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> mlk(s.mvec_cs);
+        s.mvec_live.store(false, std::memory_order_release);
+    }
+    s.rearm_producer_seen = false;
+    s.rearm_state = 1u;
+    ++s.rearm_count;
+    char l[420];
+    snprintf(l, sizeof l,
+             "[MGPU][REARM] OFF BEGIN #%u (End): producer gated; draining old pipeline before unarming epoch=%llu "
+             "(produced=%llu consumed=%llu).",
+             s.rearm_count, s.contract_epoch, s.produced, s.consumed);
+    mgpu::diag::info(l);
+    return true;
+}
+
+// Bridge thread, after stream_poll (and once before it in the worker loop).
+// State 1 -> 2: all recorded old-epoch frames have drained; force a FRESH owner
+// epoch (a still-bound old instance is not carried over); invalidate every
+// buffered guide view so nothing from the old upstream can be tagged again.
+// State 2 -> 0: a new owner bound this epoch; arm NR history reset and re-enable
+// XFG only through the normal first-taggable-present path.
+void stream_rearm_service()
+{
+    stream_state &s = str();
+    std::lock_guard<std::mutex> lk(s.cs);
+    if (s.rearm_state == 1u)
+    {
+        if (!s.rearm_producer_seen || s.pipe_pending || s.consumed != s.produced) return;
+        mgpu::contract::owner_epoch ne{};
+        if (!mgpu::calibrator::reset_contract_epoch(ne))
+        {
+            mgpu::diag::error("[MGPU][REARM] reset_contract_epoch failed; remains draining.");
+            return;
+        }
+        s.contract_epoch = ne.epoch;
+        s.contract_bound = false;
+        s.contract_last_commit = 0ull;
+        s.contract_last_change_fi = 0ull;
+        s.contract_depth_handles.clear();
+        s.contract_mvec_handles.clear();
+        s.contract_arm_mvec_handles.clear();
+        s.contract_pending_waits = 0ull;
+        s.contract_frames = s.contract_complete = s.contract_incomplete = 0ull;
+        s.contract_depth_absent = s.contract_mv_absent = 0ull;
+        s.contract_depth_copy_missing = s.contract_mv_copy_missing = 0ull;
+        s.contract_lost_frames = s.contract_no_table_frames = 0ull;
+        s.contract_log_init = false;
+        s.contract_log_epoch = ne.epoch;
+        s.mvec_stable = 0ull;
+        s.mvec_seen_handle = 0ull;
+        for (unsigned q = 0; q < stream_state::RING; ++q)
+        {
+            s.mvec_slot_valid[q].store(0u, std::memory_order_release);
+            s.depth_eval_valid[q].store(0u, std::memory_order_relaxed);
+            s.depth_eval_handle[q].store(0ull, std::memory_order_relaxed);
+            s.depth_slot_valid[q] = 0u;
+            s.depth_slot_w[q] = s.depth_slot_h[q] = 0u;
+        }
+        for (unsigned q = 0; q < stream_state::TAG_RING; ++q)
+        {
+            s.mvec_slot_frame[q].store(0ull, std::memory_order_relaxed);
+            s.depth_slot_frame[q].store(0ull, std::memory_order_relaxed);
+        }
+        s.cq_mvec_ok[0] = s.cq_mvec_ok[1] = s.cq_depth_ok[0] = s.cq_depth_ok[1] = 0u;
+        for (unsigned q = 0; q < XFG_REC_RING; ++q) g_xfg_records[q] = xfg_guide_record{};
+        g_xfg_latest_f = 0ull;
+        g_xfg_pipe_ready_f = 0ull;
+        // Per-epoch guide telemetry restarts with the new owner, so its
+        // lookups/raw/bound counts cannot be inherited by the new source.
+        g_nr_guide_lookups = g_nr_guide_seen = 0ull;
+        g_nr_guide_raw_depth = g_nr_guide_raw_mvec = 0ull;
+        g_nr_guide_bound_depth = g_nr_guide_bound_mvec = 0ull;
+        g_nr_guide_handle_disagree = 0ull;
+        g_guide_prefetch_skipped = 0ull;
+        s.rearm_state = 2u;
+        char l[460];
+        snprintf(l, sizeof l,
+                 "[MGPU][REARM] DRAINED #%u: old pipeline idle at produced=consumed=%llu; new OWNER epoch=%llu pending, "
+                 "owner/table/handles invalidated, all GuideRecord entries cleared, XFG guides held off until a new owner binds.",
+                 s.rearm_count, s.produced, s.contract_epoch);
+        mgpu::diag::info(l);
+        return;
+    }
+    if (s.rearm_state == 2u)
+    {
+        mgpu::contract::owner_epoch now{};
+        (void)mgpu::calibrator::contract_owner_read(now);
+        if (now.epoch != s.contract_epoch || now.state != mgpu::contract::owner_state::bound) return;
+        const unsigned n = (s.nr_built > 0u) ? ((s.nr_built <= stream_state::MAX_PASSES) ? s.nr_built : stream_state::MAX_PASSES) : 0u;
+        if (s.nr_ok && n != 0u) s.nr_reset_mask |= ((1u << n) - 1u);
+        const bool lane_exceeds =
+            (now.display_w != 0u && (now.display_w > s.width || now.display_h > s.height)) ||
+            (now.render_w != 0u && (now.render_w > s.depth_w || now.render_h > s.depth_h)) ||
+            (now.render_w != 0u && (now.render_w > s.mvec_w || now.render_h > s.mvec_h));
+        s.contract_bound = true;
+        s.contract_log_init = false;
+        s.rearm_state = 0u;
+        s.mvec_live.store(s.mvec_mode == 3u && s.mvec_bytes2 != 0u, std::memory_order_release);
+        mgpu::xess_fg::resume_generation_after_rearm();
+        char l[460];
+        snprintf(l, sizeof l,
+                 "[MGPU][REARM] ARMED #%u: epoch=%llu owner_src=%u instance=0x%llx render=%ux%u display=%ux%u. "
+                 "Kept lane capacity color=%ux%u depth=%ux%u mvec=%ux%u. Guide validity starts from a new accepted owner; "
+                 "NR history reset bits=0x%X; XFG re-arms on its first new-guide present.",
+                 s.rearm_count, s.contract_epoch, (unsigned)now.src, (unsigned long long)now.instance,
+                 now.render_w, now.render_h, now.display_w, now.display_h,
+                 s.width, s.height, s.depth_w, s.depth_h, s.mvec_w, s.mvec_h, s.nr_reset_mask);
+        mgpu::diag::info(l);
+        if (lane_exceeds)
+        {
+            mgpu::diag::warn("[MGPU][REARM] OWNER GEOMETRY EXCEEDS THIS STREAM'S EXISTING LANE CAPACITY: this first cut "
+                             "does not rebuild transport/NR allocations. Existing size guards will withhold the "
+                             "oversized guide copy; a new setting that needs a larger lane still requires restart. "
+                             "Do not treat this ARMED line as a successful resize.");
+        }
+    }
+}
+
+// ---- [ARM-MODE 2026-12-24] OFF/ON toggle + fresh arm ---------------------
+// The state machine here is deliberately event driven: no timeout or frame
+// counter changes state.  OFF (2) keeps the XFG handover alive but has released
+// every arm-scoped resource; ON (3 during request setup, then 0 while the
+// ordinary arm-hold waits for a declared owner/depth/MVec) rebuilds from
+// scratch.  Epoch/guide clearing is shared by both paths.
+static bool stream_arm_force_fresh_epoch_locked(stream_state &s)
+{
+    mgpu::contract::owner_epoch ne{};
+    if (!mgpu::calibrator::reset_contract_epoch(ne)) return false;
+    s.contract_epoch = ne.epoch;
+    s.contract_bound = false;
+    s.contract_last_commit = 0ull;
+    s.contract_last_change_fi = 0ull;
+    s.contract_depth_handles.clear();
+    s.contract_mvec_handles.clear();
+    s.contract_arm_mvec_handles.clear();
+    s.contract_pending_waits = 0ull;
+    s.contract_frames = s.contract_complete = s.contract_incomplete = 0ull;
+    s.contract_depth_absent = s.contract_mv_absent = 0ull;
+    s.contract_depth_copy_missing = s.contract_mv_copy_missing = 0ull;
+    s.contract_lost_frames = s.contract_no_table_frames = 0ull;
+    s.contract_log_init = false;
+    s.contract_log_epoch = ne.epoch;
+    s.mvec_stable = 0ull;
+    s.mvec_seen_handle = 0ull;
+    for (unsigned q = 0; q < stream_state::RING; ++q)
+    {
+        s.mvec_slot_valid[q].store(0u, std::memory_order_release);
+        s.mvec_slot_src[q].store(0ull, std::memory_order_relaxed);
+        s.mvec_slot_route[q].store(A0_MV_ORIGIN_NONE, std::memory_order_relaxed);
+        s.depth_eval_valid[q].store(0u, std::memory_order_relaxed);
+        s.depth_eval_handle[q].store(0ull, std::memory_order_relaxed);
+        s.depth_slot_valid[q] = 0u;
+        s.depth_slot_w[q] = s.depth_slot_h[q] = 0u;
+        s.slot_game_frame[q] = 0ull;
+    }
+    for (unsigned q = 0; q < stream_state::TAG_RING; ++q)
+    {
+        s.mvec_slot_frame[q].store(0ull, std::memory_order_relaxed);
+        s.depth_slot_frame[q].store(0ull, std::memory_order_relaxed);
+    }
+    s.cq_mvec_ok[0] = s.cq_mvec_ok[1] = s.cq_depth_ok[0] = s.cq_depth_ok[1] = 0u;
+    for (unsigned q = 0; q < XFG_REC_RING; ++q) g_xfg_records[q] = xfg_guide_record{};
+    g_xfg_latest_f = 0ull;
+    g_xfg_pipe_ready_f = 0ull;
+    g_nr_guide_lookups = g_nr_guide_seen = 0ull;
+    g_nr_guide_raw_depth = g_nr_guide_raw_mvec = 0ull;
+    g_nr_guide_bound_depth = g_nr_guide_bound_mvec = 0ull;
+    g_nr_guide_handle_disagree = 0ull;
+    g_guide_prefetch_skipped = 0ull;
+    return true;
+}
+
+static void stream_arm_reset_runtime_locked(stream_state &s)
+{
+    s.requested = false;
+    s.tried = false;
+    s.armed = false;
+    s.finished = false;
+    s.summarised = false;
+    s.said_other = false;
+    s.said_overrun = false;
+    s.produced = 0ull;
+    s.produced_a.store(0ull, std::memory_order_release);
+    s.consumed = 0ull;
+    s.last_seen = 0ull;
+    s.presented = 0ull;
+    s.gate_waits = s.gate_presents = s.gate_idle = 0ull;
+    s.nf_value = 0ull;
+    s.cq_issued = 0ull;
+    s.cq_ahead = 0ull;
+    s.cq_spec = 0ull;
+    s.cq_fails = 0ull;
+    s.iq_first_done = false;
+    s.gsignaled = 0ull;
+    s.sig_gsignaled.store(0ull, std::memory_order_relaxed);
+    s.sig_inflight.store(0u, std::memory_order_relaxed);
+    s.sig_fence.store(nullptr, std::memory_order_relaxed);
+    s.pipe_pending = false;
+    s.pipe_pend_f = 0ull;
+    s.pipe_pend_val = 0ull;
+    s.nr_tried = false;
+    s.nr_ok = false;
+    s.nrs_live = false;
+    s.nrs_ready = false;
+    s.nrs_pass_mask = 0u;
+    s.nr_attempts = 0u;
+    s.nr_reset_mask = 0u;
+    s.nr_recreate_mask = 0u;
+    s.nr_res_req_mask = 0u;
+    s.nr_res_want_mask = 0u;
+    s.nr_p1_recreate_req = false;
+    s.nr_p1_reset_next = false;
+    s.sr_rebuild_req = 0u;
+    s.sr_rebuild_last_ok = -1;
+    s.sr_first = true;
+    s.sr_evals = 0ull;
+    s.sr_fails = 0ull;
+    s.auto_rung = 0u;
+    s.auto_win_sum = 0.0;
+    s.auto_win_n = 0u;
+    s.auto_hold_until = 0ull;
+    s.auto_changes = 0u;
+    s.auto_last_mean = 0.0;
+    s.game_frames = 0ull;
+    s.win_frames_at = 0ull;
+    s.win_evals_at = 0ull;
+    s.stride_skipped = 0ull;
+    s.hold_lane = 0;
+    s.mvec_arm_waits = 0ull;
+    s.mvec_arm_logged = false;
+    s.mvec_hold_said = 0ull;
+    s.mvec_hold_scene_f = 0ull;
+    s.mvec_hold_from_scene = 0ull;
+    s.mvec_auto_armed = false;
+    s.mvec_stable = 0ull;
+    s.mvec_seen_handle = 0ull;
+    s.mvec_fresh_slot.store(0u, std::memory_order_relaxed);
+    s.mvec_fresh_f.store(0ull, std::memory_order_relaxed);
+    s.depth_arm_waits = 0ull;
+    s.depth_arm_logged = false;
+    s.r315_judge_handle = 0ull;
+    s.r315_judged = s.r315_same = 0u;
+    s.r315_window_at = 0ull;
+    s.r315_prev_bits.clear();
+    s.r315_prev_diff = 0ull;
+    s.r315_flat = 0ull;
+    s.vr_was_on = false;
+    for (unsigned q = 0; q < stream_state::RING; ++q)
+    {
+        s.mvec_slot_valid[q].store(0u, std::memory_order_release);
+        s.mvec_slot_src[q].store(0ull, std::memory_order_relaxed);
+        s.mvec_slot_route[q].store(A0_MV_ORIGIN_NONE, std::memory_order_relaxed);
+        s.depth_eval_valid[q].store(0u, std::memory_order_relaxed);
+        s.depth_eval_handle[q].store(0ull, std::memory_order_relaxed);
+        s.depth_slot_valid[q] = 0u;
+        s.depth_slot_w[q] = s.depth_slot_h[q] = 0u;
+    }
+    for (unsigned q = 0; q < stream_state::TAG_RING; ++q)
+    {
+        s.mvec_slot_frame[q].store(0ull, std::memory_order_relaxed);
+        s.depth_slot_frame[q].store(0ull, std::memory_order_relaxed);
+    }
+    s.cq_mvec_ok[0] = s.cq_mvec_ok[1] = s.cq_depth_ok[0] = s.cq_depth_ok[1] = 0u;
+    for (unsigned q = 0; q < XFG_REC_RING; ++q) g_xfg_records[q] = xfg_guide_record{};
+    g_xfg_latest_f = 0ull;
+    g_xfg_pipe_ready_f = 0ull;
+    g_nr_guide_lookups = g_nr_guide_seen = 0ull;
+    g_nr_guide_raw_depth = g_nr_guide_raw_mvec = 0ull;
+    g_nr_guide_bound_depth = g_nr_guide_bound_mvec = 0ull;
+    g_nr_guide_handle_disagree = 0ull;
+    g_guide_prefetch_skipped = 0ull;
+    s.rearm_producer_seen = false;
+}
+
+static void stream_arm_reset_neural_shown()
+{
+    auto &S = st();
+    std::lock_guard<std::mutex> lk(S.cs);
+    S.neural_shown = false;
+}
+
+void stream_arm_off_init()
+{
+    stream_state &s = str();
+    std::lock_guard<std::mutex> lk(s.cs);
+    if (s.requested || s.armed)
+    {
+        mgpu::diag::info("[MGPU][ARM] initial OFF skipped: a stream already exists.");
+        return;
+    }
+    s.rearm_state = 2u;
+    s.rearm_producer_seen = false;
+    mgpu::diag::info("[MGPU][ARM] initial OFF (ArmMode=manual): no stream is requested; the player sees the "
+                     "game and presses End in gameplay to start a fresh arm. No timeout is armed.");
+}
+
+void stream_arm_resume_xfg()
+{
+    mgpu::xess_fg::resume_generation_after_rearm();
+}
+
+bool stream_arm_can_start_now()
+{
+    stream_state &s = str();
+    std::lock_guard<std::mutex> lk(s.cs);
+    return s.rearm_state == 2u ||
+           (s.rearm_state == 0u && !s.requested && !s.armed && !s.finished);
+}
+
+// Bridge thread.  Returns 0 = ignored, 1 = OFF requested (hide the bridge to
+// show native game), 2 = ON/fresh-arm requested (stay hidden until first frame).
+int stream_arm_toggle()
+{
+    stream_state &s = str();
+    bool turn_on = false, turn_off = false;
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        if (s.rearm_state == 1u || s.rearm_state == 3u)
+        {
+            mgpu::diag::info("[MGPU][ARM] End ignored: an OFF drain or ON request is already in progress.");
+            return 0;
+        }
+        if (s.rearm_state == 2u)
+        {
+            if (s.requested || s.armed) { mgpu::diag::warn("[MGPU][ARM] OFF state is inconsistent; refusing ON."); return 0; }
+            s.rearm_state = 3u;
+            s.requested = false;
+            s.tried = false;
+            s.armed = false;
+            s.finished = false;
+            s.summarised = false;
+            turn_on = true;
+        }
+        else if (!s.requested && !s.armed && !s.finished)
+        {
+            // Auto mode, before AutoArm fired: End starts the same fresh arm.
+            s.rearm_state = 3u;
+            s.tried = false;
+            s.armed = false;
+            s.finished = false;
+            s.summarised = false;
+            turn_on = true;
+        }
+        else if (s.requested && s.armed && !s.finished)
+        {
+            turn_off = true;
+        }
+        else if (s.rearm_state == 0u && s.requested && !s.armed && !s.tried && !s.finished)
+        {
+            // ON was waiting for an owner/declaration; no frame was sealed and
+            // no allocation was attempted.  End cancels back to OFF, still
+            // without any timeout or guessed no-contract route.
+            s.requested = false;
+            s.rearm_state = 2u;
+            s.rearm_producer_seen = false;
+            mgpu::diag::info("[MGPU][ARM] ON cancelled while waiting for owner/views: back to OFF; no frame was "
+                             "consumed and no resource was allocated.");
+            return 1;
+        }
+        else
+        {
+            mgpu::diag::info("[MGPU][ARM] End ignored: an arm request is still waiting for its owner/views "
+                             "(no frames consumed; no timeout; press End after it arms or wait).");
+            return 0;
+        }
+    }
+    if (turn_off)
+    {
+        if (!stream_rearm_begin()) return 0;
+        mgpu::diag::info("[MGPU][ARM] OFF requested: hiding bridge/native view, draining in-flight pipeline, then "
+                         "releasing arm-scoped resources; device/present/XFG handover are kept.");
+        return 1;
+    }
+    mgpu::diag::info("[MGPU][ARM] ON requested: opening a fresh epoch and waiting WITHOUT TIMEOUT for the first "
+                     "declared owner/depth/MVec; no frame is sealed or consumed before the arm succeeds.");
+    stream_request();
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        if (!s.requested)
+        {
+            s.rearm_state = 2u;
+            mgpu::diag::error("[MGPU][ARM] ON failed: stream_request refused (see line above); staying OFF.");
+            return 0;
+        }
+        if (!stream_arm_force_fresh_epoch_locked(s))
+        {
+            s.rearm_state = 2u;
+            mgpu::diag::error("[MGPU][ARM] ON failed: reset_contract_epoch refused; staying OFF.");
+            return 0;
+        }
+        s.rearm_state = 0u;
+        s.rearm_producer_seen = false;
+        char l[460];
+        snprintf(l, sizeof l,
+                 "[MGPU][ARM] WAIT_OWNER epoch=%llu: requested fresh arm; no frames sealed/consumed; waiting for a declared "
+                 "owner and its depth/MVec without any time or frame limit. Press End to cancel only once this arm has completed.",
+                 s.contract_epoch);
+        mgpu::diag::info(l);
+    }
+    return 2;
+}
+
+// Bridge thread, after stream_poll.  State 1 -> 2: drain complete, unarm all
+// arm-scoped resources, keep device/present/XFG handover, and wait for End ON.
+void stream_arm_service()
+{
+    stream_state &s = str();
+    std::lock_guard<std::mutex> lk(s.cs);
+    if (s.rearm_state != 1u) return;
+    if (!s.rearm_producer_seen || s.pipe_pending || s.consumed != s.produced) return;
+    mgpu::diag::info("[MGPU][ARM] DRAINED: old pipeline idle; releasing arm-scoped transport/NR resources now "
+                     "(XFG handover and device are kept).");
+    stream_release(true);   // keep XFG handover; releases features/textures/heaps/staging etc.
+    stream_arm_reset_neural_shown();
+    stream_arm_reset_runtime_locked(s);
+    (void)stream_arm_force_fresh_epoch_locked(s);
+    s.mvec_live.store(false, std::memory_order_release);
+    s.rearm_state = 2u;
+    char l[460];
+    snprintf(l, sizeof l,
+             "[MGPU][ARM] OFF: arm resources released, owner epoch=%llu pending, all GuideRecord views cleared, XFG "
+             "generation off. Bridge is hidden / game is visible. Press End to request a fresh owner-driven arm (no timeout).",
+             s.contract_epoch);
+    mgpu::diag::info(l);
 }
 
 void ui_set_sr_request(int quality, int preset, int scale)
@@ -22246,6 +22876,39 @@ void stream_request()
     }
     if (s.requested) return;
     s.requested = true;
+    // [OWNER 2026-12-23] The explicit epoch boundary belongs to the arm
+    // REQUEST, before any arm-hold frame or resource sizing.  If startup
+    // feature/context/resolution churn already marked the owner lost, this
+    // opens a fresh pending epoch here; arm then waits for one bound owner and
+    // its declared MV handle before touching a device resource.  A bound
+    // owner is carried into the new epoch (same route), but the first table
+    // publication in it must stamp the new epoch.
+    {
+        mgpu::contract::owner_epoch cv{};
+        mgpu::calibrator::begin_contract_epoch(cv);
+        s.contract_epoch = cv.epoch;
+        s.contract_bound = (cv.state == mgpu::contract::owner_state::bound);
+        s.contract_last_commit = 0ull;
+        s.contract_last_change_fi = 0ull;
+        s.contract_depth_handles.clear();
+        s.contract_mvec_handles.clear();
+        s.contract_arm_mvec_handles.clear();
+        s.contract_pending_waits = 0ull;
+        s.mvec_stable = 0ull;
+        s.mvec_seen_handle = 0ull;
+        s.contract_frames = s.contract_complete = s.contract_incomplete = 0ull;
+        s.contract_depth_absent = s.contract_mv_absent = 0ull;
+        s.contract_depth_copy_missing = s.contract_mv_copy_missing = 0ull;
+        s.contract_lost_frames = s.contract_no_table_frames = 0ull;
+        s.contract_log_init = false;
+        s.contract_log_epoch = cv.epoch;
+        char rq[340];
+        snprintf(rq, sizeof rq,
+                 "[MGPU][OWNER] REQUEST epoch=%llu state=%s owner=%u: epoch starts before consumption; "
+                 "arm will wait for a bound owner and its declared handle, never a stale table handle.",
+                 cv.epoch, mgpu::contract::owner_state_name(cv.state), (unsigned)cv.src);
+        mgpu::diag::info(rq);
+    }
     stream_read_fault(s.fault, sizeof s.fault);
     s.neural = stream_read_neural();
     s.max_frames = stream_read_frames();
@@ -22411,6 +23074,35 @@ void stream_request()
             s.rw_on         = (unsigned)ini_read_sr_int("RingWindow", 0, 0, 1);
             s.sr_mv_mode    = (unsigned)ini_read_sr_int("SRMvLowRes", 0, 0, 2);
             s.seal_valid_on = (unsigned)ini_read_sr_int("MVecSealValid", 0, 0, 1);   // R331
+            s.ngx_contract_a1 = (unsigned)ini_read_sr_int("NgxContractA1", 0, 0, 1);
+            s.depth_tap_a1_blocked = 0ull;
+            if (s.ngx_contract_a1 != 0u)
+                mgpu::diag::info("[MGPU][A1] NgxContractA1=1 PILOT: after a fresh NGX scene table declares depth+MVEC, "
+                                 "the depth tap is never an alternate supplier for that bound stream - only a landed "
+                                 "NGX declaration satisfies depth; "
+                                 "MV capture timing/source routes are not changed");
+            // [OWNER] Fault-injection key, read once when the arm request is
+            // accepted.  "depth" omits the declared depth key before the
+            // accepted table is stored; "mv" omits MVEC.  Both are deliberate
+            // failure inputs: the ledger must withhold the WHOLE guide pair.
+            {
+                char cf[32];
+                ini_read_word("ContractFault", cf, sizeof cf);
+                unsigned fm = 0u;
+                if (strstr(cf, "depth") != nullptr) fm |= 1u;
+                if (strstr(cf, "mv") != nullptr || strstr(cf, "mvec") != nullptr) fm |= 2u;
+                s.contract_fault = fm;
+                mgpu::calibrator::set_contract_fault(fm);
+                if (fm != 0u)
+                {
+                    char fl[260];
+                    snprintf(fl, sizeof fl,
+                             "[MGPU][OWNER] FAULT INJECTION ContractFault=depth+mv mask=%u: the owner publication "
+                             "will omit that required field; both guide halves must become absent. Debug key; remove it for normal runs.",
+                             fm);
+                    mgpu::diag::warn(fl);
+                }
+            }
             // [R141g 2026-11-23] StopReset=1: one DLSSNR.Reset on the first NR evaluate after the C2
             // sample sees the lane go still. Diagnostic for the history-accumulation reading; absent/0
             // leaves every path byte-identical.
@@ -23731,6 +24423,10 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // comment being needed: locals unwind in reverse, so this timer stops
     // before lk releases the mutex.
     sfdiag::hold_timer r168_game(sfdiag::SITE_GAME);
+    // [REARM 2026-12-24] State 2 waits for the new owner; no frame is sealed.
+    // State 1 is handled below, AFTER the game-adapter LUID filter, so that
+    // exactly one already-started game frame can be closed cleanly (see there).
+    if (s.rearm_state == 2u || s.rearm_state == 3u) return;
 
     // R169. The handle the probe published this frame, whatever the rest of
     // this function does with it. One relaxed store; it is what lets the
@@ -23793,12 +24489,41 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         }
     }
 
+    // [REARM 2026-12-24] The pause can land between stream_mvec_copy (which
+    // records in the game list mid-frame, under mvec_cs) and this finish event.
+    // Dropping that frame would leave an unsignalled orphan vector copy racing
+    // the next producer into the same ring slot.  If this next slot already has
+    // its pre-copy flag, let THAT already-started frame seal normally; set
+    // rearm_producer_seen in either case so the service only retires the epoch
+    // after a real game frame has passed the pause point.
+    if (s.rearm_state == 1u)
+    {
+        const unsigned next_slot = (unsigned)(s.produced % stream_state::RING);
+        const bool had_precopy =
+            s.mvec_mode == 3u && s.mvec_slot_valid[next_slot].load(std::memory_order_acquire) != 0u;
+        s.rearm_producer_seen = true;
+        if (!had_precopy) return;
+        char l[280];
+        snprintf(l, sizeof l,
+                 "[MGPU][REARM] draining: one already-started frame f=%llu is allowed to seal because its "
+                 "mid-frame MVec copy is already recorded (slot %u); no later frame is admitted.",
+                 s.produced + 1ull, next_slot);
+        mgpu::diag::info(l);
+    }
+
     char line[900];
 
     // ---- arm on the first game-adapter event, record nothing ----
     if (!s.armed)
     {
         if (s.tried) return;
+        // [ARM-MODE 2026-12-24] Declared-owner strict route.  In this route no
+        // clock/frame count may silently change the required inputs or route:
+        // a missing owner/depth/MVec is waited for indefinitely (operator End
+        // may cancel/off once armed).  The legacy/no-contract route keeps its
+        // existing safety holds.
+        const bool strict_owner = s.contract_epoch != 0ull &&
+            (mgpu::depthsrc::wants_dlss() || mgpu::depthsrc::wants_fsr());
 
         // R61/R63: THE ARM WAITS FOR DEPTH.
         //
@@ -23877,7 +24602,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
         }
         if (depth_handle != 0) s.depth_hold_saw_depth = true;
-        if (s.depth_mode != 0 && depth_handle == 0 && s.depth_hold_max_ms != 0ull && !s.depth_hold_saw_depth)
+        if (!strict_owner && s.depth_mode != 0 && depth_handle == 0 && s.depth_hold_max_ms != 0ull && !s.depth_hold_saw_depth)
         {
             const ULONGLONG now = GetTickCount64();
             if (s.depth_hold_first == 0) s.depth_hold_first = now;
@@ -23952,12 +24677,126 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // R99: same handle for STABLE_NEED consecutive frames before we size
         // anything from it. The probe republishes on its own dump cadence, so
         // this costs a second or two and nothing else.
+        // [OWNER 2026-12-23] AutoArm is also an owner consumer, not just the
+        // seal.  It must not count or size from a handle left in the old table
+        // after the owner was marked lost/pending.  Only one bound owner's
+        // current accepted table may nominate a handle; a legal A<->B change
+        // within that owner's declared set keeps counting, while lost/pending/
+        // stale/foreign handles hold the arm.  The no-contract route keeps the
+        // old strict rule below unchanged.
+        mgpu::contract::owner_epoch arm_owner{};
+        const bool arm_owner_read = mgpu::calibrator::contract_owner_read(arm_owner);
+        const bool ledger_expected = s.contract_epoch != 0ull &&
+            (mgpu::depthsrc::wants_dlss() || mgpu::depthsrc::wants_fsr());
+        const bool arm_legacy_route = !ledger_expected ||
+            (arm_owner_read && arm_owner.epoch == s.contract_epoch &&
+             arm_owner.state == mgpu::contract::owner_state::no_contract);
+        bool declared_current = false;
         if (s.mvec_mode == 3 && mvec_handle != 0)
         {
-            if (mvec_handle == s.mvec_seen_handle) ++s.mvec_stable;
-            else { s.mvec_seen_handle = mvec_handle; s.mvec_stable = 1; }
+            mgpu::calibrator::table arm_tbl{};
+            declared_current =
+                arm_owner_read &&
+                arm_owner.state == mgpu::contract::owner_state::bound &&
+                mgpu::calibrator::read(arm_tbl) &&
+                arm_tbl.epoch == arm_owner.epoch && arm_tbl.src == arm_owner.src &&
+                arm_tbl.evidence == 1u && (arm_tbl.have & mgpu::calibrator::KEY_MVEC) != 0u &&
+                arm_tbl.mvec == mvec_handle;
+            if (arm_legacy_route)
+            {
+                if (mvec_handle == s.mvec_seen_handle) ++s.mvec_stable;
+                else { s.mvec_seen_handle = mvec_handle; s.mvec_stable = 1; }
+            }
+            else if (declared_current)
+            {
+                if (!s.contract_arm_mvec_handles.add(mvec_handle))
+                {
+                    // The bounded set is full and this is a new handle: do not
+                    // bless unbounded churn. Fall back to the old strict gate.
+                    s.contract_arm_mvec_handles.clear();
+                    s.mvec_seen_handle = mvec_handle;
+                    s.mvec_stable = 1;
+                }
+                else if (mvec_handle == s.mvec_seen_handle) ++s.mvec_stable;
+                else if (s.contract_arm_mvec_handles.contains(s.mvec_seen_handle))
+                {
+                    // A -> B within the declared set: do not reset the count.
+                    s.mvec_seen_handle = mvec_handle;
+                    ++s.mvec_stable;
+                }
+                else
+                {
+                    s.mvec_seen_handle = mvec_handle;
+                    s.mvec_stable = 1;
+                }
+            }
         }
-        const unsigned long long STABLE_NEED = 240ull;   // ~4 s at 60 fps
+        bool contract_wait = false;
+        if (ledger_expected)
+        {
+            if (!arm_owner_read || arm_owner.epoch != s.contract_epoch)
+                contract_wait = true;
+            else if (arm_owner.state == mgpu::contract::owner_state::lost)
+            {
+                // The stream has not consumed a frame yet; this arm may open
+                // one fresh epoch after startup churn.  Nothing from the lost
+                // epoch survives into sizing or the first sealed frame.
+                mgpu::contract::owner_epoch ne{};
+                mgpu::calibrator::begin_contract_epoch(ne);
+                s.contract_epoch = ne.epoch;
+                s.contract_bound = false;
+                s.contract_last_commit = 0ull; s.contract_last_change_fi = 0ull;
+                s.contract_depth_handles.clear(); s.contract_mvec_handles.clear();
+                s.contract_arm_mvec_handles.clear();
+                s.contract_pending_waits = 0ull;
+                s.mvec_seen_handle = 0ull; s.mvec_stable = 0ull;
+                contract_wait = true;
+                char al[360];
+                snprintf(al, sizeof al,
+                         "[MGPU][OWNER] ARM RE-EPOCH epoch=%llu: owner lost before the first sealed frame; "
+                         "old handle and geometry discarded, arm held for a new bound owner.", ne.epoch);
+                mgpu::diag::warn(al);
+            }
+            else if (arm_owner.state == mgpu::contract::owner_state::pending)
+            {
+                // [ARM-MODE 2026-12-24] No clock/frame cap: a strict declared-
+                // owner epoch waits for a real declaration indefinitely.  A
+                // "no-contract" route is an explicit configuration choice, not
+                // something guessed after 240 held frames.  The counter is kept
+                // for diagnostics only and never changes state.
+                ++s.contract_pending_waits;
+                contract_wait = true;
+            }
+            else if (arm_owner.state == mgpu::contract::owner_state::bound && !declared_current)
+            {
+                s.contract_arm_mvec_handles.clear();
+                s.contract_pending_waits = 0ull;
+                s.mvec_seen_handle = 0ull; s.mvec_stable = 0ull;
+                contract_wait = true;
+            }
+        }
+        if (contract_wait)
+        {
+            static unsigned long long said_wait_epoch = 0ull;
+            if (said_wait_epoch != s.contract_epoch)
+            {
+                said_wait_epoch = s.contract_epoch;
+                char wl[420];
+                snprintf(wl, sizeof wl,
+                         "[MGPU][OWNER] ARM HELD epoch=%llu state=%s: waiting for a bound owner and its current "
+                         "declared MV handle before sizing; stale handle/geometry cannot arm.",
+                         s.contract_epoch,
+                         arm_owner_read && arm_owner.epoch == s.contract_epoch
+                             ? mgpu::contract::owner_state_name(arm_owner.state) : "epoch-mismatch");
+                mgpu::diag::info(wl);
+            }
+            return;
+        }
+        // [ARM-MODE 2026-12-24] Strict declared-owner route needs no 240-frame
+        // stability guess: the owner's accepted current table already names
+        // the legal MV handle and every frame landing is an event.  The legacy
+        // no-contract route keeps its old stability window.
+        const unsigned long long STABLE_NEED = ledger_expected ? 1ull : 240ull;
         // R256: with the tap on (MVecTap=1, R254) a no-contract title CAN deliver
         // real vectors, so the arm holds for them exactly as it does on a
         // contract title, bounded by MVecHold. "Synthetic at once" is only for
@@ -24776,7 +25615,39 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             stream_release();
             return;
         }
+        // [OWNER 2026-12-23] The epoch was opened at stream_request.  Here we
+        // only snapshot the owner that the arm-hold gate verified; no late
+        // epoch change may silently rescue a stale handle/geometry.
+        {
+            mgpu::contract::owner_epoch cv{};
+            (void)mgpu::calibrator::contract_owner_read(cv);
+            s.contract_bound = (cv.state == mgpu::contract::owner_state::bound);
+            s.contract_last_commit = 0ull;
+            s.contract_last_change_fi = 0ull;
+            s.contract_depth_handles.clear();
+            // A bound owner's legal handle set survives its explicit epoch
+            // boundary; everything else starts empty.
+            if (cv.state == mgpu::contract::owner_state::bound)
+                s.contract_mvec_handles = s.contract_arm_mvec_handles;
+            else
+                s.contract_mvec_handles.clear();
+            s.contract_arm_mvec_handles.clear();
+            s.contract_frames = s.contract_complete = s.contract_incomplete = 0ull;
+            s.contract_depth_absent = s.contract_mv_absent = 0ull;
+            s.contract_depth_copy_missing = s.contract_mv_copy_missing = 0ull;
+            s.contract_lost_frames = s.contract_no_table_frames = 0ull;
+            s.contract_log_init = false;
+            s.contract_log_epoch = cv.epoch;
+            char ol[320];
+            snprintf(ol, sizeof ol,
+                     "[MGPU][OWNER] ARM epoch=%llu route=%s: contract owner is decided before "
+                     "consumption and cannot be switched per frame.", cv.epoch,
+                     (cv.state == mgpu::contract::owner_state::bound) ? "bound-contract" :
+                     ((cv.state == mgpu::contract::owner_state::no_contract) ? "no-contract" : "pending"));
+            mgpu::diag::info(ol);
+        }
         s.armed = true;
+        s.had_arm = true;   // [ARM-MODE] a later operator OFF still leaves session cleanup to shutdown
         if ((s.signal_at == 2u || s.signal_at == 3u) && s.gfence != nullptr) s.sig_fence.store(s.gfence, std::memory_order_seq_cst);   // R409: open the gate
         // R270b. Off unless mgpu.ini says LaunchRecord=1 (the launcher writes it).
         QueryPerformanceCounter(&s.ll_t0); s.ll_p0 = s.produced; s.ll_c0 = s.consumed;
@@ -24952,7 +25823,10 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         for (unsigned q = 0; q < stream_state::RING; ++q)
             s.mvec_slot_valid[q].store(0u, std::memory_order_relaxed);
         for (unsigned q = 0; q < stream_state::RING; ++q)   // R376
+        {
             s.depth_eval_valid[q].store(0u, std::memory_order_relaxed);
+            s.depth_eval_handle[q].store(0ull, std::memory_order_relaxed);
+        }
         for (unsigned q = 0; q < stream_state::TAG_RING; ++q)   // R331 / R331b
         {
             s.mvec_slot_frame[q].store(0ull, std::memory_order_relaxed);
@@ -25324,6 +26198,89 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     seal.mvec_pitch  = s.mvec_fp2.Footprint.RowPitch;
     seal.mvec_mode   = (unsigned)s.mvec_mode;
     seal.mvec_valid  = 0u;
+
+    // ---- [OWNER 2026-12-23] ONE FRAME, ONE OWNER, ONE PAIR ----
+    //
+    // Read the explicit epoch record and the latest accepted owner table at
+    // THIS seal.  A declared owner does not fall back to the tap/census/carry
+    // machinery; anything missing on either half makes the whole guide pair
+    // absent below.  No-contract epochs (owner unbound/locked) keep the old
+    // acquisition intact.
+    mgpu::calibrator::table contract_tbl{};
+    mgpu::contract::owner_epoch contract_owner{};
+    mgpu::contract::guide_decision contract_decision{};
+    bool contract_route = false;
+    bool contract_table_read = false;
+    bool contract_depth_landed = false, contract_depth_owned = false;
+    bool contract_mv_landed = false, contract_mv_owned = false;
+    bool contract_mv_route_contract = false;
+    {
+        const bool have_owner = mgpu::calibrator::contract_owner_read(contract_owner);
+        const bool owner_current = have_owner && contract_owner.epoch == s.contract_epoch;
+        // [ARM-MODE 2026-12-24] The declared-owner route is chosen by explicit
+        // configuration (DepthContract/DepthSource adapter), never by a timeout
+        // and never abandoned mid-epoch because a table is absent/pending.  An
+        // absent, pending or epoch-mismatched owner simply withholds the guide
+        // pair; it does NOT fall through to tap/census/carry.  Only an
+        // explicitly legacy configuration (contract_expected=false) uses the
+        // old acquisition routes.
+        const bool contract_expected = s.contract_epoch != 0ull &&
+            (mgpu::depthsrc::wants_dlss() || mgpu::depthsrc::wants_fsr());
+        contract_route = contract_expected;
+        if (contract_route) s.contract_bound = true;
+        contract_table_read = mgpu::calibrator::read(contract_tbl);
+        if (contract_route)
+        {
+            const bool table_owned = contract_owner.state == mgpu::contract::owner_state::bound &&
+                contract_table_read &&
+                contract_tbl.epoch == s.contract_epoch &&
+                contract_tbl.src == contract_owner.src &&
+                contract_tbl.evidence == 1u;
+            if (table_owned && contract_tbl.commit != s.contract_last_commit)
+            {
+                s.contract_last_commit = contract_tbl.commit;
+                s.contract_last_change_fi = fi;
+                // Legal handle-set growth is internal to one owner+epoch+
+                // instance+geometry.  A different geometry never reaches
+                // here because offer_publication() already marked it lost.
+                if ((contract_tbl.have & mgpu::calibrator::KEY_DEPTH) != 0u && contract_tbl.depth != 0ull)
+                    (void)s.contract_depth_handles.add(contract_tbl.depth);
+                if ((contract_tbl.have & mgpu::calibrator::KEY_MVEC) != 0u && contract_tbl.mvec != 0ull)
+                    (void)s.contract_mvec_handles.add(contract_tbl.mvec);
+            }
+            const bool fresh = table_owned && s.contract_last_change_fi == fi;
+            const unsigned long long dh =
+                s.depth_eval_handle[slot].load(std::memory_order_acquire);
+            const unsigned long long mh =
+                s.mvec_slot_src[slot].load(std::memory_order_relaxed);
+            const unsigned char mroute =
+                s.mvec_slot_route[slot].load(std::memory_order_acquire);
+            contract_depth_landed = s.depth_bytes != 0ull &&
+                s.depth_eval_valid[slot].load(std::memory_order_acquire) != 0u;
+            contract_depth_owned = s.contract_depth_handles.contains(dh);
+            contract_mv_landed = s.mvec_mode == 3 && s.mvec_bytes2 != 0 &&
+                s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u;
+            contract_mv_route_contract =
+                mroute == A0_MV_ORIGIN_COPY || mroute == A0_MV_ORIGIN_TAIL;
+            contract_mv_owned = s.contract_mvec_handles.contains(mh);
+
+            mgpu::contract::guide_inputs gi{};
+            gi.contract_route = true;
+            gi.owner_bound = owner_current &&
+                contract_owner.state == mgpu::contract::owner_state::bound;
+            gi.fresh_table = fresh;
+            gi.have_depth = fresh && (contract_tbl.have & mgpu::calibrator::KEY_DEPTH) != 0u &&
+                            contract_tbl.depth != 0ull;
+            gi.have_mvec = fresh && (contract_tbl.have & mgpu::calibrator::KEY_MVEC) != 0u &&
+                           contract_tbl.mvec != 0ull;
+            gi.depth_copy_landed = contract_depth_landed;
+            gi.depth_handle_owned = contract_depth_owned;
+            gi.mv_copy_landed = contract_mv_landed;
+            gi.mv_route_contract = contract_mv_route_contract;
+            gi.mv_handle_owned = contract_mv_owned;
+            contract_decision = mgpu::contract::decide_guides(gi);
+        }
+    }
     // [C3a] THE CARRY DECISION, MADE WHERE THE SEAL ASKS THE QUESTION.
     //
     // The GPU copy that makes it true is issued further down, on the same list and before the
@@ -25333,7 +26290,18 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     bool mvec_carry = false;
     if (s.mvec_mode == 3)
     {
-        if (s.mvec_bytes2 != 0 && s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u) seal.mvec_valid = 1u;
+        if (contract_route)
+        {
+            // A complete pair needs the owner-declared MV, landed via a
+            // contract route and inside the owner's declared handle set.
+            // Anything else makes the entire pair absent; no C3a carry.
+            if (contract_decision.complete && contract_mv_landed && contract_mv_owned &&
+                contract_mv_route_contract)
+                seal.mvec_valid = 1u;
+            else
+                ++s.mvec_missing;
+        }
+        else if (s.mvec_bytes2 != 0 && s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u) seal.mvec_valid = 1u;
         else if (mgpu::mvecsel::mode() >= 2 && s.mvec_bytes2 != 0)
         {
             const unsigned long long lf = s.mvec_fresh_f.load(std::memory_order_relaxed);
@@ -25357,6 +26325,21 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     if (mgpu::fgmap::on()) mgpu::fgmap::on_seal(fi, slot, seal.mvec_valid, rtv_handle);
     if (mgpu::slcam::on()) mgpu::slcam::on_seal(fi);   // R379: FGCamera absent = one relaxed load. A try-lock; this thread never waits
 
+    // A1 pilot read-only membership tick for THIS sealed frame. The flag is
+    // default off; when enabled it can only withhold the ReShade tap fallback
+    // below, never select/write/scale anything or change an MV capture route.
+    bool a1_contract_ready = false;
+    if (s.ngx_contract_a1 != 0u)
+    {
+        mgpu::calibrator::table a1t{};
+        a1_contract_ready = a1_ngx_contract_tick(mgpu::calibrator::read(a1t), a1t, fi);
+    }
+    // Once the NGX contract owns depth for this stream, the tap is never an
+    // alternate supplier for that role - including a fresh NGX table that
+    // omits depth or a declaration whose copy is refused this frame. Only an
+    // actually landed declared copy above can satisfy the role.
+    const bool a1_block_depth_tap = s.ngx_contract_a1 != 0u && g_a1_ngx.bound;
+
     // ---- THE DEPTH DECISION IS MADE HERE, BEFORE THE SEAL IS STAGED ----
     //
     // It is a pure CPU decision - a handle test and a GetDesc - so it can be
@@ -25372,13 +26355,14 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     {
         // R376: the game's own depth already landed in this slot (DepthSource; with the key absent the flag is
         // never set and this is one load). Sealed with it; the tap's copy below is skipped for this frame.
-        if (s.depth_bytes != 0 && s.depth_eval_valid[slot].load(std::memory_order_acquire) != 0u)
+        if (s.depth_bytes != 0 && s.depth_eval_valid[slot].load(std::memory_order_acquire) != 0u &&
+            (!contract_route || (contract_decision.complete && contract_depth_landed && contract_depth_owned)))
         {
             depth_ok = true;
             s.depth_route_kind[slot] = 2u;   // [DF-11] the game's own declaration
             mgpu::depthsrc::note_sealed();
         }
-        else if (depth_handle != 0 && s.depth_bytes != 0)
+        else if (!contract_route && !a1_block_depth_tap && depth_handle != 0 && s.depth_bytes != 0)
         {
             dsrc = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)depth_handle);
             const D3D12_RESOURCE_DESC dd = dsrc->GetDesc();
@@ -25441,6 +26425,14 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
 
         }
+        else if (contract_route)
+        {
+            // The owner contract owns depth. Missing/refused/stale/foreign
+            // depth is absent for this frame; the ReShade tap cannot fill it
+            // and the other guide half is withheld with it.
+        }
+        else if (a1_block_depth_tap)
+            ++s.depth_tap_a1_blocked;
 
         if (depth_ok)
         {
@@ -25468,6 +26460,126 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // consumer at most one frame behind, so the slot cannot have been
         // rewritten under it.
         s.depth_slot_valid[slot] = depth_ok ? 1u : 0u;
+    }
+
+    // [OWNER 2026-12-23] Publish the frame ledger in the seal's reserved
+    // words.  It is the cross-adapter proof of WHY both guide halves are
+    // present or absent; a contract frame never carries only one half.
+    seal.contract_epoch = (unsigned)s.contract_epoch;
+    seal.contract_owner = contract_route ? (unsigned)contract_owner.src : 0u;
+    seal.contract_flags = 0u;
+    const bool contract_pair_valid = contract_route && contract_decision.complete &&
+                                     depth_ok && seal.mvec_valid != 0u;
+    if (contract_route && !contract_pair_valid)
+    {
+        // MVecSealValid=0 (the default) makes the consumer read the live
+        // process-local slot flag, not seal.mvec_valid.  Withhold that flag
+        // too: an incomplete contract frame must be absent to BOTH paths.
+        s.mvec_slot_valid[slot].store(0u, std::memory_order_release);
+    }
+    if (contract_route)
+    {
+        seal.contract_flags |= LEDGER_CONTRACT;
+        if (contract_owner.state == mgpu::contract::owner_state::lost)
+            seal.contract_flags |= LEDGER_LOST;
+        if (contract_pair_valid)
+            seal.contract_flags |= LEDGER_COMPLETE;
+        ++s.contract_frames;
+        if (contract_pair_valid)
+            ++s.contract_complete;
+        else
+        {
+            ++s.contract_incomplete;
+            switch (contract_decision.reason)
+            {
+            case mgpu::contract::guide_reason::owner_lost:
+                ++s.contract_lost_frames; break;
+            case mgpu::contract::guide_reason::no_fresh_owner_table:
+                ++s.contract_no_table_frames; break;
+            case mgpu::contract::guide_reason::depth_absent:
+                ++s.contract_depth_absent; break;
+            case mgpu::contract::guide_reason::mv_absent:
+                ++s.contract_mv_absent; break;
+            case mgpu::contract::guide_reason::depth_copy_missing:
+            case mgpu::contract::guide_reason::depth_handle_not_owned:
+                ++s.contract_depth_copy_missing; break;
+            case mgpu::contract::guide_reason::mv_copy_missing:
+            case mgpu::contract::guide_reason::mv_route_not_contract:
+            case mgpu::contract::guide_reason::mv_handle_not_owned:
+                ++s.contract_mv_copy_missing; break;
+            default: break;
+            }
+        }
+    }
+    else if (contract_owner.epoch == s.contract_epoch &&
+             contract_owner.state == mgpu::contract::owner_state::no_contract)
+        seal.contract_flags |= LEDGER_NO_CONTRACT;
+    seal.contract_commit = contract_pair_valid ? contract_tbl.commit : 0ull;
+    seal.contract_depth_handle = contract_route
+        ? (depth_ok ? s.depth_eval_handle[slot].load(std::memory_order_relaxed) : 0ull)
+        : 0ull;
+    seal.contract_mvec_handle = contract_route && seal.mvec_valid != 0u
+        ? s.mvec_slot_src[slot].load(std::memory_order_relaxed) : 0ull;
+    seal.contract_depth_origin = depth_ok
+        ? (contract_route ? 1u : (s.depth_route_kind[slot] == 1u ? 2u : 1u)) : 0u;
+    {
+        const unsigned char mr = s.mvec_slot_route[slot].load(std::memory_order_acquire);
+        if (seal.mvec_valid == 0u) seal.contract_mvec_origin = 0u;
+        else if (mr == A0_MV_ORIGIN_TAP) seal.contract_mvec_origin = 3u;
+        else if (mr == A0_MV_ORIGIN_CARRY) seal.contract_mvec_origin = 4u;
+        else if (mr == A0_MV_ORIGIN_TAIL) seal.contract_mvec_origin = 2u;
+        else seal.contract_mvec_origin = 1u;
+    }
+    // [UNIFY 2026-12-24] SEAL v4: the ONE transport record also carries the
+    // optional guide fields and the camera snapshot.  XeFG decodes them from
+    // this seal after it crosses the adapter; there is no second producer ring.
+    const bool xfg_feed_on = mgpu::xess_fg::feed_mask() != 0u;
+    if (contract_route || xfg_feed_on)
+    {
+        if (contract_table_read && (contract_pair_valid || !contract_route))
+        {
+            if ((contract_tbl.have & mgpu::calibrator::KEY_JITTER) != 0u)
+            {
+                seal.guide_flags |= GUIDE_JITTER;
+                seal.jitter_x = contract_tbl.jitter_x;
+                seal.jitter_y = contract_tbl.jitter_y;
+            }
+            if ((contract_tbl.have & mgpu::calibrator::KEY_MV_SCALE) != 0u)
+            {
+                seal.guide_flags |= GUIDE_MV_SCALE;
+                seal.mv_scale_x = contract_tbl.mv_scale_x;
+                seal.mv_scale_y = contract_tbl.mv_scale_y;
+            }
+            if (contract_tbl.mv_low_res != 0u) seal.guide_flags |= GUIDE_MV_LOW_RES;
+            if (contract_tbl.mv_jittered != 0u) seal.guide_flags |= GUIDE_MV_JITTERED;
+            if (contract_tbl.depth_inverted != 0u) seal.guide_flags |= GUIDE_DEPTH_INVERT;
+            if (contract_tbl.is_hdr != 0u) seal.guide_flags |= GUIDE_IS_HDR;
+            if (contract_tbl.reset != 0u) seal.guide_flags |= GUIDE_RESET;
+        }
+        if (xfg_feed_on)
+        {
+            mgpu::calibrator::cam cc{};
+            if (mgpu::calibrator::read_camera(cc) || mgpu::calibrator::read_camera_external(cc))
+            {
+                unsigned cf = 0u;
+                if (cc.v2c_ok) cf |= CAM_V2C;
+                if (cc.basis_ok) cf |= CAM_BASIS;
+                if (cc.lens_ok) cf |= CAM_LENS;
+                if (cc.w2v_ok) cf |= CAM_W2V;
+                seal.cam_flags = cf;
+                seal.cam_src = cc.src;
+                memcpy(seal.cam_view_to_clip, cc.view_to_clip, sizeof seal.cam_view_to_clip);
+                memcpy(seal.cam_world_to_view, cc.world_to_view, sizeof seal.cam_world_to_view);
+                memcpy(seal.cam_pos, cc.pos, sizeof seal.cam_pos);
+                memcpy(seal.cam_up, cc.up, sizeof seal.cam_up);
+                memcpy(seal.cam_right, cc.right, sizeof seal.cam_right);
+                memcpy(seal.cam_fwd, cc.fwd, sizeof seal.cam_fwd);
+                seal.cam_near = cc.near_v;
+                seal.cam_far = cc.far_v;
+                seal.cam_vfov = cc.vfov;
+                seal.cam_aspect = cc.aspect;
+            }
+        }
     }
 
     // B1. Same mechanism, same reasoning, for the game-frame number. R87's
@@ -25512,6 +26624,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         const UINT64 src_off = (UINT64)prev * s.slot_bytes + s.mvec_off;
         gl->CopyBufferRegion(xdst, dst_off, xdst, src_off, s.mvec_bytes2);
         s.mvec_slot_src[slot].store(s.mvec_slot_src[prev].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        s.mvec_slot_route[slot].store(A0_MV_ORIGIN_CARRY, std::memory_order_relaxed);
         s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
     }
     gl->CopyBufferRegion(xdst, slot_off, s.gup, (UINT64)slot * SEAL_STRIDE, sizeof(MgpuSeal));
@@ -25575,6 +26688,206 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     }
     s.produced = fi;
     s.produced_a.store(fi, std::memory_order_release);   // R88: the lock-free mirror
+
+    // A0 [OBSERVE ONLY] - one additive line, sampled and on state changes.
+    // It reads the calibrator's latest declaration and the slot-origin marks;
+    // it writes no seal/resource/counter used by delivery and changes no choice.
+    // Existing R63/R78/R811b/R139b remain their own gauges. This line answers:
+    // at THIS sealed frame, how old was the latest contract table, which core
+    // fields did it have, and what actually landed in the two slot regions?
+    // Scheduling a log while holding s.cs is already the norm (the R63/R78
+    // lines above do it); cadence 120 produced frames plus transitions.
+    {
+        if (fi == 1ull)
+            g_a0_trace = a0_trace_state{};   // fresh stream arm: observation state only
+
+        mgpu::calibrator::table at{};
+        const bool have_table = mgpu::calibrator::read(at);
+        bool table_new = false;
+        if (have_table)
+        {
+            table_new = !g_a0_trace.seen_table ||
+                        at.frame != g_a0_trace.prev_table_frame ||
+                        at.evals != g_a0_trace.prev_table_evals ||
+                        at.src != g_a0_trace.prev_table_src ||
+                        at.evidence != g_a0_trace.prev_table_evidence ||
+                        at.have != g_a0_trace.prev_table_have ||
+                        at.color != g_a0_trace.prev_color ||
+                        at.depth != g_a0_trace.prev_depth ||
+                        at.mvec != g_a0_trace.prev_mvec;
+            if (table_new)
+            {
+                g_a0_trace.prev_table_frame = at.frame;
+                g_a0_trace.prev_table_evals = at.evals;
+                g_a0_trace.prev_table_src = at.src;
+                g_a0_trace.prev_table_evidence = at.evidence;
+                g_a0_trace.prev_table_have = at.have;
+                g_a0_trace.prev_color = at.color;
+                g_a0_trace.prev_depth = at.depth;
+                g_a0_trace.prev_mvec = at.mvec;
+                g_a0_trace.last_new_fi = fi;
+                g_a0_trace.seen_table = true;
+            }
+        }
+        const bool age_known = g_a0_trace.seen_table && fi >= g_a0_trace.last_new_fi;
+        const unsigned long long age = age_known ? (fi - g_a0_trace.last_new_fi) : ~0ull;
+        const bool fresh = have_table && age_known && age == 0ull;
+
+        const unsigned char d_origin = (seal.depth_valid == 0u) ? 0u :
+            (s.depth_route_kind[slot] == 2u ? 2u : (s.depth_route_kind[slot] == 1u ? 1u : 3u));
+        const char *depth_origin = (d_origin == 0u) ? "none" :
+                                   (d_origin == 2u) ? "declared" :
+                                   (d_origin == 1u) ? "tap" : "unknown";
+
+        unsigned char mv_code = A0_MV_ORIGIN_NONE;
+        const unsigned char mv_route = s.mvec_slot_route[slot].load(std::memory_order_acquire);
+        const char *mv_origin = "none";
+        if (seal.mvec_valid != 0u)
+        {
+            if (s.mvec_mode != 3u)
+            {
+                mv_code = 5u;   // observe-only: not a real guide; not a0_mv_origin_name input
+                mv_origin = "synthetic";
+            }
+            else
+            {
+                mv_code = mv_route == A0_MV_ORIGIN_NONE ? 6u : mv_route;
+                mv_origin = (mv_code == 6u) ? "unknown" : a0_mv_origin_name(mv_route);
+            }
+        }
+        const char *mv_match = "na";
+        if (seal.mvec_valid != 0u && (at.have & mgpu::calibrator::KEY_MVEC) != 0u && s.mvec_mode == 3u)
+            mv_match = (s.mvec_slot_src[slot].load(std::memory_order_relaxed) == at.mvec) ? "same" : "diff";
+        else if ((at.have & mgpu::calibrator::KEY_MVEC) == 0u)
+            mv_match = "no-decl";
+
+        char present[128] = {};
+        size_t pp = 0;
+        if (have_table)
+        {
+            auto add = [&](unsigned bit, const char *name) {
+                if ((at.have & bit) == 0u || pp >= sizeof present) return;
+                pp += (size_t)snprintf(present + pp, sizeof present - pp, "%s%s", pp ? "," : "", name);
+            };
+            add(mgpu::calibrator::KEY_COLOR, "color-in");
+            add(mgpu::calibrator::KEY_DEPTH, "depth");
+            add(mgpu::calibrator::KEY_MVEC, "mv");
+            add(mgpu::calibrator::KEY_JITTER, "jitter");
+            add(mgpu::calibrator::KEY_MV_SCALE, "mvscale");
+            add(mgpu::calibrator::KEY_RESET, "reset");
+            add(mgpu::calibrator::KEY_FLAGS, "flags");
+            if (pp == 0) snprintf(present, sizeof present, "none");
+        }
+        else snprintf(present, sizeof present, "none");
+
+        const bool state_changed = !g_a0_trace.emitted || fresh != g_a0_trace.emit_fresh ||
+            at.src != g_a0_trace.emit_src || at.evidence != g_a0_trace.emit_evidence ||
+            at.have != g_a0_trace.emit_have || at.depth != g_a0_trace.emit_depth ||
+            at.mvec != g_a0_trace.emit_mvec || d_origin != g_a0_trace.emit_depth_origin ||
+            mv_code != g_a0_trace.emit_mv_origin;
+        if (state_changed || (fi % 120ull) == 0ull)
+        {
+            char line[720];
+            const char *a1_state = (s.ngx_contract_a1 == 0u) ? "off" :
+                (!g_a1_ngx.bound ? "unbound" : (a1_contract_ready ? "ready" : "hold"));
+            if (age_known)
+                snprintf(line, sizeof line,
+                    "[MGPU][A0] FIELD TRACE f=%llu game=%llu table_src=%s table_evidence=%u "
+                    "table_fresh=%s table_age_frames=%llu table_evals=%llu present=%s | "
+                    "seal_depth=%s seal_mv=%s mv_src_matches_table=%s a1=%s "
+                    "(observe-only; R63/R78/R811b/R139b own binding/content)",
+                    fi, (unsigned long long)s.game_frames,
+                    have_table ? a0_src_name(at.src) : "none",
+                    have_table ? (unsigned)at.evidence : 0u,
+                    fresh ? "yes" : "no", age,
+                    have_table ? at.evals : 0ull, present,
+                    depth_origin, mv_origin, mv_match, a1_state);
+            else
+                snprintf(line, sizeof line,
+                    "[MGPU][A0] FIELD TRACE f=%llu game=%llu table_src=none table_evidence=0 "
+                    "table_fresh=no table_age_frames=unknown table_evals=0 present=none | "
+                    "seal_depth=%s seal_mv=%s mv_src_matches_table=no-decl a1=%s "
+                    "(observe-only; R63/R78/R811b/R139b own binding/content)",
+                    fi, (unsigned long long)s.game_frames, depth_origin, mv_origin, a1_state);
+            mgpu::diag::info(line);
+            g_a0_trace.emitted = true;
+            g_a0_trace.emit_src = at.src;
+            g_a0_trace.emit_evidence = at.evidence;
+            g_a0_trace.emit_have = at.have;
+            g_a0_trace.emit_depth = at.depth;
+            g_a0_trace.emit_mvec = at.mvec;
+            g_a0_trace.emit_depth_origin = d_origin;
+            g_a0_trace.emit_mv_origin = mv_code;
+            g_a0_trace.emit_fresh = fresh;
+        }
+        (void)table_new;
+    }
+
+    // [OWNER 2026-12-23] Per-frame ledger line (transitions + every 120
+    // seals).  A0 remains untouched as the old observe-only instrument; this
+    // line names the route, the owner, the accepted table ticket, why the
+    // pair committed or was withheld, and the per-field provenance committed
+    // with that table.  It prints for both routes, so no-contract frames are
+    // visibly marked and never read as a contract pair.
+    {
+        const unsigned char log_state = (unsigned char)contract_owner.state;
+        const unsigned char log_reason = contract_route ? (unsigned char)contract_decision.reason : 0u;
+        const bool log_now = !s.contract_log_init ||
+            s.contract_log_epoch != s.contract_epoch ||
+            s.contract_log_state != log_state || s.contract_log_reason != log_reason ||
+            (fi % 120ull) == 0ull;
+        if (log_now)
+        {
+            auto src_or_absent = [](unsigned char src) -> const char * {
+                return src == 0u ? "absent" : a0_src_name(src);
+            };
+            const char *route_name = contract_route
+                ? (contract_owner.state == mgpu::contract::owner_state::lost ? "contract-lost" : "contract")
+                : "no-contract";
+            const char *owner_name = contract_route ? a0_src_name(contract_owner.src) : "none";
+            const bool seal_pair = seal.depth_valid != 0u && seal.mvec_valid != 0u;
+            const bool logged_fresh = contract_table_read &&
+                contract_owner.epoch == s.contract_epoch && s.contract_last_change_fi == fi;
+            const mgpu::calibrator::field_provenance *pf = contract_tbl.field;
+            char ol[1500];
+            snprintf(ol, sizeof ol,
+                     "[MGPU][OWNER] FRAME f=%llu epoch=%llu route=%s state=%s owner=%s "
+                     "table_src=%s evidence=%u commit=%llu fresh=%s table_commit=%llu complete=%s reason=%s | "
+                     "seal_depth=%s(0x%llx) seal_mv=%s(0x%llx) seal_mv_route=%s pair=%s | "
+                     "fields=color:%s#%llu,depth:%s#%llu,mvec:%s#%llu,jitter:%s#%llu,mvscale:%s#%llu,"
+                     "output:%s#%llu,reactive:%s#%llu,transparency:%s#%llu | jitter_optional=%s@%llu "
+                     "camera=separate-optional-account",
+                     fi, s.contract_epoch, route_name,
+                     contract_route ? mgpu::contract::owner_state_name(contract_owner.state) : "no-contract",
+                     owner_name,
+                     contract_table_read ? a0_src_name(contract_tbl.src) : "none",
+                     contract_table_read ? (unsigned)contract_tbl.evidence : 0u,
+                     contract_table_read ? contract_tbl.commit : 0ull,
+                     logged_fresh ? "yes" : "no",
+                     contract_table_read ? contract_tbl.commit : 0ull,
+                     contract_pair_valid ? "yes" : "no",
+                     contract_route ? mgpu::contract::guide_reason_name(contract_decision.reason) : "no-contract-route",
+                     seal.depth_valid ? "valid" : "absent", (unsigned long long)seal.contract_depth_handle,
+                     seal.mvec_valid ? "valid" : "absent", (unsigned long long)seal.contract_mvec_handle,
+                     a0_mv_origin_name(s.mvec_slot_route[slot].load(std::memory_order_acquire)),
+                     seal_pair ? "both" : "withheld",
+                     src_or_absent(pf[mgpu::calibrator::TF_COLOR].origin), (unsigned long long)pf[mgpu::calibrator::TF_COLOR].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_DEPTH].origin), (unsigned long long)pf[mgpu::calibrator::TF_DEPTH].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_MVEC].origin), (unsigned long long)pf[mgpu::calibrator::TF_MVEC].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_JITTER].origin), (unsigned long long)pf[mgpu::calibrator::TF_JITTER].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_MV_SCALE].origin), (unsigned long long)pf[mgpu::calibrator::TF_MV_SCALE].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_OUTPUT].origin), (unsigned long long)pf[mgpu::calibrator::TF_OUTPUT].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_REACTIVE].origin), (unsigned long long)pf[mgpu::calibrator::TF_REACTIVE].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_TRANSPARENCY].origin), (unsigned long long)pf[mgpu::calibrator::TF_TRANSPARENCY].commit,
+                     src_or_absent(pf[mgpu::calibrator::TF_JITTER].origin), (unsigned long long)pf[mgpu::calibrator::TF_JITTER].commit);
+            mgpu::diag::info(ol);
+            s.contract_log_init = true;
+            s.contract_log_epoch = s.contract_epoch;
+            s.contract_log_state = log_state;
+            s.contract_log_reason = log_reason;
+        }
+    }
+
     // [SRCUP 2026-11-30] THE UPSTREAM TICK, AT THE SEAL AND NOWHERE ELSE.
     //
     // Measured 2026-11-30 06:57 (arm B): the tick placed at the TOP of stream_on_finish_effects read 5.10 ms
@@ -25602,7 +26915,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // Frame fi used slot (fi-1) % RING, so frame fi+1 uses fi % RING. Cleared
     // here, under this mutex, BEFORE the next frame's scene can be drawn.
     s.mvec_slot_valid[(unsigned)(fi % stream_state::RING)].store(0u, std::memory_order_release);
+    s.mvec_slot_route[(unsigned)(fi % stream_state::RING)].store(A0_MV_ORIGIN_NONE, std::memory_order_release);
     s.depth_eval_valid[(unsigned)(fi % stream_state::RING)].store(0u, std::memory_order_release);   // R376: the same rule for the game's depth
+    s.depth_eval_handle[(unsigned)(fi % stream_state::RING)].store(0ull, std::memory_order_release);
     if (s.mvec2_off != 0) s.r315_both[(unsigned)(fi % stream_state::RING)].store(0u, std::memory_order_release);   // R315b
 }
 
@@ -25678,11 +26993,20 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
             unsigned dw = s.mvec_w, dh = s.mvec_h, df = s.mvec_format;
             const bool desc_ok = mgpu::probe::describe_mvec(mvec_handle, dw, dh, df);
             mgpu::mvecsel::note_declared(mvec_handle, dw, dh, df, vf, desc_ok);
+            // R486d label fix (2026-12-23): stream_mvec_copy is shared by the contract
+            // copy and the barrier/candidate copy. The handle being copied is NOT proof
+            // that the game declared it. Ask the calibrator's latest table independently;
+            // this flag feeds only the R486d label, never a ranking or delivery decision.
+            mgpu::calibrator::table mct{};
+            const bool copy_is_contract = mgpu::calibrator::read(mct) &&
+                (mct.have & mgpu::calibrator::KEY_MVEC) != 0u &&
+                mct.evidence == 1u && mct.mvec == mvec_handle;
             const unsigned long long pick =
                 mgpu::mvecsel::evaluate(vf, mvec_handle, s.mvec_w, s.mvec_h,
                                         s.mvec_bound_a.load(std::memory_order_relaxed) != 0ull,
                                         mgpu::fgmap::reuse_window(),
-                                        s.mvec_scale_x, s.mvec_scale_y);   // [DF-17] unit is relative to the bound scale
+                                        s.mvec_scale_x, s.mvec_scale_y,    // [DF-17] unit is relative to the bound scale
+                                        copy_is_contract);
             (void)pick;
         }
     }
@@ -25858,6 +27182,9 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         if (t_tap_copy_scope) ++s.mvec_copies_tap;   // R280o: same point, same condition, so tap <= copies
         else ++s.mvec_copies_own;                     // R289: counted directly - no subtraction, no fake delivery
     }
+    s.mvec_slot_route[slot].store(r315_tail ? A0_MV_ORIGIN_TAIL :
+                                  (t_tap_copy_scope ? A0_MV_ORIGIN_TAP : A0_MV_ORIGIN_COPY),
+                                  std::memory_order_relaxed);
     s.mvec_slot_src[slot].store(mvec_handle, std::memory_order_relaxed);   // [C2/O6] the slot's writer
     s.mvec_fresh_slot.store(slot, std::memory_order_relaxed);            // [C3a] the carry anchor
     s.mvec_fresh_f.store(s.produced_a.load(std::memory_order_acquire) + 1ull, std::memory_order_relaxed);
@@ -25922,6 +27249,13 @@ bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), voi
     if (!fn(ctx, ln)) { if (why) *why = 6; return false; }
     s.depth_eval_valid[slot].store(1u, std::memory_order_release);
     return true;
+}
+
+void stream_note_depth_source(unsigned slot, unsigned long long handle)
+{
+    if (slot >= stream_state::RING) return;
+    stream_state &s = str();
+    s.depth_eval_handle[slot].store(handle, std::memory_order_release);
 }
 
 void stream_mvec_copy_tagged(void *cmd_list_v, unsigned long long mvec_handle,
@@ -26328,6 +27662,10 @@ static unsigned r343_half_of(const stream_state &s, unsigned long long f)
 static void r343_latch(stream_state &s, unsigned long long f)
 {
     if (s.nfence == nullptr || s.cq == nullptr) return;
+    // [GUIDE-LIFE 2026-12-24] Pipe=2 is still holding the previous frame's
+    // guide handles for Present/tag; a late latch into the other half would
+    // overwrite them before the tag.  Do not issue speculative copies there.
+    if (s.pipe_on == 2u) return;
     const unsigned long long arrived = (unsigned long long)s.nfence->GetCompletedValue();
     unsigned long long p = (arrived > f) ? arrived : 0ull;
     if (p == 0ull)
@@ -26610,6 +27948,89 @@ static void costcurve_solve(stream_state &s)
 // inside are gated on them, and on the bulk path they are false, so those
 // blocks cost nothing and are never fed stale marks.
 //
+// [UNIFY 2026-12-24] Publish the seal's own contract stamp to the XeFG guide
+// handoff.  This is the same rule 2RadeonNR applies to its BCompStamp
+// (uiEpoch/modeEpoch + mvOk/depOk on the frame the generator may present):
+// a present may only carry guides from a complete owner frame of the current
+// epoch.  An incomplete/lost contract frame clears the guide handles/flags
+// instead of leaving the previous frame's pair on the present.
+static void xfg_contract_note_seal(const MgpuSeal &got)
+{
+    const bool active = (got.contract_flags & LEDGER_CONTRACT) != 0u;
+    const bool pair = active && (got.contract_flags & LEDGER_COMPLETE) != 0u;
+    // [MERGE 2026-12-24] Decode the ONE seal record into the per-frame consumer
+    // GuideRecord.  The raw local handles were written by unpack; this is the
+    // later half that makes the record complete under Pipe=2.
+    xfg_guide_record &r = xfg_rec(got.frame_index);
+    r.has_seal = true;
+    r.contract = active;
+    r.pair = pair;
+    r.owner = got.contract_owner;
+    r.epoch = got.contract_epoch;
+    r.commit = got.contract_commit;
+    r.finalized = false;
+    r.jit_ok = (got.guide_flags & GUIDE_JITTER) != 0u;
+    r.mvs_ok = (got.guide_flags & GUIDE_MV_SCALE) != 0u;
+    r.mv_low_res = (got.guide_flags & GUIDE_MV_LOW_RES) != 0u;
+    r.mv_jittered = (got.guide_flags & GUIDE_MV_JITTERED) != 0u;
+    r.depth_inverted = (got.guide_flags & GUIDE_DEPTH_INVERT) != 0u;
+    r.is_hdr = (got.guide_flags & GUIDE_IS_HDR) != 0u;
+    r.jit[0] = got.jitter_x; r.jit[1] = got.jitter_y;
+    r.mvs[0] = got.mv_scale_x; r.mvs[1] = got.mv_scale_y;
+    if (got.guide_flags & GUIDE_RESET) r.reset = 1u;
+    r.cam_ok = got.cam_flags != 0u;
+    if (r.cam_ok)
+    {
+        mgpu::calibrator::cam &c = r.cam;
+        c.v2c_ok = (got.cam_flags & CAM_V2C) != 0u;
+        c.basis_ok = (got.cam_flags & CAM_BASIS) != 0u;
+        c.lens_ok = (got.cam_flags & CAM_LENS) != 0u;
+        c.w2v_ok = (got.cam_flags & CAM_W2V) != 0u;
+        c.src = (unsigned char)got.cam_src;
+        memcpy(c.view_to_clip, got.cam_view_to_clip, sizeof c.view_to_clip);
+        memcpy(c.world_to_view, got.cam_world_to_view, sizeof c.world_to_view);
+        memcpy(c.pos, got.cam_pos, sizeof c.pos);
+        memcpy(c.up, got.cam_up, sizeof c.up);
+        memcpy(c.right, got.cam_right, sizeof c.right);
+        memcpy(c.fwd, got.cam_fwd, sizeof c.fwd);
+        c.near_v = got.cam_near; c.far_v = got.cam_far;
+        c.vfov = got.cam_vfov; c.aspect = got.cam_aspect;
+    }
+    if (r.raw_ready) xfg_finalize_record(r);
+    if (active && !pair)
+    {
+        static unsigned long long said_epoch = 0ull;
+        static bool said = false;
+        if (!said || said_epoch != got.contract_epoch)
+        {
+            said = true; said_epoch = got.contract_epoch;
+            char l[360];
+            snprintf(l, sizeof l,
+                     "[MGPU][XFG][CONTRACT] guide pair withheld owner=%u epoch=%llu commit=%llu lost=%u: "
+                     "XeFG follows the same frame ledger as NR; no previous-frame guides are re-used.",
+                     got.contract_owner, (unsigned long long)got.contract_epoch,
+                     (unsigned long long)got.contract_commit,
+                     (got.contract_flags & LEDGER_LOST) ? 1u : 0u);
+            mgpu::diag::info(l);
+        }
+    }
+}
+static void xfg_contract_note_bad(unsigned long long f)
+{
+    // A rejected seal must not let a previous/staged guide pair reach the tag.
+    // The record for f is invalidated in place; tag_frame then receives no
+    // depth/mvec for it and spends no present id on a guide-less frame.
+    xfg_guide_record &r = xfg_rec(f);
+    r.has_seal = false;
+    r.finalized = true;
+    r.valid = false;
+    r.raw_ready = false;
+    r.depth = nullptr;
+    r.mvec = nullptr;
+    r.contract = false;
+    r.pair = false;
+}
+
 // CALLER CONTRACT: the caller advances s.consumed past f whether this returns
 // early or not. That is why the Map-failure path is a bare return.
 static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
@@ -26903,9 +28324,11 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
             // counted here so the suppression is visible rather than implied.
             ++s.resync;
             s.skip_next_gap = true;
+            xfg_contract_note_bad(f);
         }
         else
         {
+            xfg_contract_note_seal(got);
             if (got.slot_index != slot)
             {
                 ++s.alias;
@@ -27845,6 +29268,9 @@ void stream_poll()
     // question: is the bridge holding s.cs long enough to stall the GAME.
     sfdiag::hold_timer r168_poll(sfdiag::SITE_POLL);
     if (!s.armed || s.summarised) return;
+    // [REARM 2026-12-24] Old epoch is retired; only the service tick below may
+    // resume when the new owner binds.  State 1 still runs the ordinary drain.
+    if (s.rearm_state == 2u) return;
 
     if (mgpu::t119::producer_active() && s.gfence != nullptr)
     {   // R300g1/R300g4/R300h (ProducerDiag / Gpu0Timers only): non-blocking. GetCompletedValue() never waits.
@@ -28162,6 +29588,8 @@ void stream_poll()
             if (peek_bad || pk_here <= 5ull || ((pk_here % 60ull) == 0ull))
             {
                 const unsigned long long done_now = (s.nf != nullptr) ? (unsigned long long)s.nf->GetCompletedValue() : 0ull;
+                const xfg_guide_record &pr = g_xfg_records[s.pipe_pend_f & (XFG_REC_RING - 1u)];
+                const bool pr_ok = pr.frame == s.pipe_pend_f;
                 char pl[700];
                 snprintf(pl, sizeof pl,
                          "[MGPU][PIPE] collect f=%llu: waited nf=%llu, completed=%llu, collected=%s | "
@@ -28171,10 +29599,10 @@ void stream_poll()
                          collected ? "YES" : "NO",
                          pslot, peek_magic, peek_ver, peek_idx,
                          peek_bad ? "SEAL NOT THIS FRAME" : "seal ok",
-                         (void *)g_pipe_snap.depth, g_pipe_snap.depth_state,
-                         (void *)g_pipe_snap.mvec, g_pipe_snap.mvec_state,
-                         (void *)g_xfg_guides.depth.load(std::memory_order_relaxed),
-                         (void *)g_xfg_guides.mvec.load(std::memory_order_relaxed));
+                         pr_ok ? (void *)pr.depth : nullptr, pr_ok ? pr.depth_state : 0u,
+                         pr_ok ? (void *)pr.mvec : nullptr, pr_ok ? pr.mvec_state : 0u,
+                         pr_ok ? (void *)pr.depth : nullptr,
+                         pr_ok ? (void *)pr.mvec : nullptr);
                 if (peek_bad) mgpu::diag::warn(pl); else mgpu::diag::info(pl);
             }
         }
@@ -28183,7 +29611,7 @@ void stream_poll()
         // then returns null and this iteration shows nothing, which is the only safe answer - the
         // alternative is presenting a box the GPU is still writing (the 19:20 hang).
         if (collected) { seal_consume(s, s.pipe_pend_f, s.pipe_pend_slot, s.pipe_pend_run_nr, s.pipe_pend_use_cq, s.pipe_pend_ii); xfg_guides_capture(s.pipe_pend_f); }
-        else g_pipe_snap.valid = false;
+        else g_xfg_pipe_ready_f = 0ull;
         s.pipe_pending = false;
     }
 
@@ -28675,6 +30103,7 @@ void stream_poll()
         // are the same fact.
         unsigned ii = 0;
         bool use_cq = false;
+        const bool guide_pipe2 = (s.pipe_on == 2u);
         if (s.copy_queue && run_nr && s.cq != nullptr && s.ll_on != 0u)
         {
             // R343 (LateLatch=1, Dave's FIX6 half assignment): the half that already holds f (late-latched or
@@ -28692,10 +30121,14 @@ void stream_poll()
                 ok = stream_cq_submit(s, f, ii);
                 if (ok && f > s.cq_issued) s.cq_issued = f;
             }
-            if (ok && completed > f && r343_half_of(s, f + 1ull) == 2u && stream_cq_submit(s, f + 1ull, 1u - ii))
+            if (ok && completed > f && r343_half_of(s, f + 1ull) == 2u)
             {
-                if (f + 1ull > s.cq_issued) s.cq_issued = f + 1ull;
-                ++s.cq_ahead;
+                if (guide_pipe2) ++g_guide_prefetch_skipped;
+                else if (stream_cq_submit(s, f + 1ull, 1u - ii))
+                {
+                    if (f + 1ull > s.cq_issued) s.cq_issued = f + 1ull;
+                    ++s.cq_ahead;
+                }
             }
             use_cq = (r343_half_of(s, f) == ii);
             if (!use_cq) ++s.cq_fails;
@@ -28723,6 +30156,14 @@ void stream_poll()
             const bool pf_on = mgpu::t119::prefetch_active();
             const unsigned long long arm_n = pf_on ? mgpu::perf::arm_target(completed, f) : 0ull;
             if (pf_on && arm_n > want) want = arm_n;
+            // [GUIDE-LIFE 2026-12-24] With Pipe=2 the f+1 copy lands in the half
+            // GuideRecord[ready] is about to hand to XeFG (1-ii == (f-1)&1).
+            // Keep the CQ unpack for the CURRENT frame, but do not look ahead.
+            if (guide_pipe2)
+            {
+                if (want > f) ++g_guide_prefetch_skipped;
+                want = f;
+            }
             bool ok = true;
             while (ok && s.cq_issued < want)
             {
@@ -28816,9 +30257,10 @@ void stream_poll()
                 const bool depth_here =
                     (s.depth_mode != 0 && s.tex_depth[ii] != nullptr &&
                      s.depth_bytes != 0 && r331_depth_bound(s, slot, f, use_cq, ii));   // R331
-                // XeSS-FG: this is the always-running unpack, so the handle is real
-                // whatever generator is armed. State after the unpack is the resting one.
-                if (mgpu::xess_fg::handover_live() && depth_here)
+                // [GUIDE-NR 2026-12-24] The raw half is the shared per-frame record,
+                // independent of whether XeFG is enabled.  xfg_note_depth() gates
+                // only the XeFG turnstile/slot-watch side effects.
+                if (depth_here)
                     xfg_note_depth(s.tex_depth[ii], s.tex_in_rest, f,
                                    s.depth_slot_w[slot], s.depth_slot_h[slot]);
                 if (s.seal_valid_on != 0u) s.r331_bind_depth[ii] = depth_here ? 1u : 0u;   // R331a: what seal_consume compares
@@ -29903,17 +31345,21 @@ void stream_poll()
                 const bool mvec_here =
                     (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
                      s.mvec_bytes2 != 0 && r331_mvec_bound(s, r338_slot, r338_f, use_cq, ii));   // R331; R338 source
-                // XeSS-FG: the vector half of the same record (see the depth twin above).
-                if (mgpu::xess_fg::handover_live() && mvec_here)
+                // [GUIDE-NR 2026-12-24] The raw half is common; only the XeFG
+                // turnstile and its sync instrument stay behind handover_live().
+                if (mvec_here)
                 {
-                    xfg_note_mvec(s.tex_mvec_r[ii], s.tex_in_rest, (f < 3ull) ? 1u : 0u);
-                    // [SYNC 2026-11-30] the guides for THIS frame are now recorded; publish the neural queue's
-                    // state so present_frame can report how far behind it still was when the tag happened.
-                    if (s.nf != nullptr)
+                    xfg_note_mvec(s.tex_mvec_r[ii], s.tex_in_rest, (f < 3ull) ? 1u : 0u, f);
+                    if (mgpu::xess_fg::handover_live())
                     {
-                        g_sync_nq_done.store((long long)s.nf->GetCompletedValue(), std::memory_order_relaxed);
-                        g_sync_nq_want.store((long long)s.nf_value, std::memory_order_relaxed);
-                        g_sync_nq_stamp.fetch_add(1ull, std::memory_order_relaxed);
+                        // [SYNC 2026-11-30] the guides for THIS frame are now recorded; publish the neural queue's
+                        // state so present_frame can report how far behind it still was when the tag happened.
+                        if (s.nf != nullptr)
+                        {
+                            g_sync_nq_done.store((long long)s.nf->GetCompletedValue(), std::memory_order_relaxed);
+                            g_sync_nq_want.store((long long)s.nf_value, std::memory_order_relaxed);
+                            g_sync_nq_stamp.fetch_add(1ull, std::memory_order_relaxed);
+                        }
                     }
                 }
                 // [R141f] read-only route counters: which unpack path this evaluate frame took
@@ -30381,6 +31827,29 @@ void stream_poll()
                     }
                     s.gate_break = no_dlss;
                 }
+                // R825 freshness root fix (ported from GTA6/VODKA, clean-060
+                // 2026-12-23): a contract Reset is an edge on a COMPLETED table
+                // publication, not "the cached table still says Reset=1".
+                // s_reset_seen_write is process-wide because table_writes() is;
+                // one consumed-frame decision is shared by all NR passes.
+                // If the writer publishes again between the ticket load and
+                // read(), do not consume the newer table under the older
+                // ticket: leave it unseen and retry at the next consumed frame.
+                bool contract_reset_now = false;
+                if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
+                {
+                    static std::atomic<unsigned long long> s_reset_seen_write{0};
+                    const unsigned long long wnow = mgpu::calibrator::table_writes();
+                    if (wnow != s_reset_seen_write.load(std::memory_order_relaxed))
+                    {
+                        mgpu::calibrator::table rt{};
+                        if (mgpu::calibrator::read(rt) && mgpu::calibrator::table_writes() == wnow)
+                        {
+                            s_reset_seen_write.store(wnow, std::memory_order_relaxed);
+                            contract_reset_now = (rt.have & mgpu::calibrator::KEY_RESET) != 0u && rt.reset != 0u;
+                        }
+                    }
+                }
                 if (s.best_mode && !s.best_checked && s.nr_evals >= 1ull)
                 {   // R414: once, after the first evaluate - the file may hold the other count's pass-1 resolution
                     s.best_checked = true;
@@ -30419,6 +31888,36 @@ void stream_poll()
                         if (m & (1u << i)) r363_recreate_pass(s, i, r361_eff_preset(s, i, s.passes), "panel");
                 }
                 if (!s.nrs_live && s.nrs_park_n != 0u) nrs_tick_retired(s);   // R361: free parked handles (NRScale ticks its own)
+                // ---- [GUIDE-NR 2026-12-24] NR CONSUMES THE RAW HALF OF THE SAME RECORD ----
+                // f's raw entry was written above at unpack (before this loop), even
+                // when XeFG is off.  Its seal/final proof is not available until the
+                // next poll, so NR must read raw only; finalized is XeFG's Pipe=2 view.
+                const xfg_guide_record *nr_guide = xfg_raw_record(f);
+                const bool nr_guide_depth = nr_guide != nullptr && nr_guide->raw_depth && nr_guide->depth != nullptr;
+                const bool nr_guide_mvec = nr_guide != nullptr && nr_guide->raw_mvec && nr_guide->mvec != nullptr;
+                ++g_nr_guide_lookups;
+                if (nr_guide != nullptr) ++g_nr_guide_seen;
+                if (nr_guide_depth) ++g_nr_guide_raw_depth;
+                if (nr_guide_mvec) ++g_nr_guide_raw_mvec;
+                if (nr_guide_depth && s.tex_depth[ii] != nr_guide->depth) ++g_nr_guide_handle_disagree;
+                if (nr_guide_mvec && s.tex_mvec_r[ii] != nr_guide->mvec) ++g_nr_guide_handle_disagree;
+                if ((g_nr_guide_lookups % 300ull) == 1ull)
+                {
+                    char gnl[620];
+                    snprintf(gnl, sizeof gnl,
+                             "[MGPU][GUIDE][NR] lookups=%llu record_seen=%llu raw_depth=%llu raw_mvec=%llu | "
+                             "bound depth=%llu mvec=%llu | handle_disagree=%llu. NR reads the raw half of the "
+                             "per-frame GuideRecord; the finalized pair is XeFG's next-poll view.",
+                             g_nr_guide_lookups, g_nr_guide_seen, g_nr_guide_raw_depth, g_nr_guide_raw_mvec,
+                             g_nr_guide_bound_depth, g_nr_guide_bound_mvec, g_nr_guide_handle_disagree);
+                    mgpu::diag::info(gnl);
+                    char gll[380];
+                    snprintf(gll, sizeof gll,
+                             "[MGPU][GUIDE][LIFE] skipped_fplus1_prefetch=%llu pipe=%u. Pipe=2 keeps the two "
+                             "guide inputs stable through the next Present/tag; current-frame CQ unpack stays on.",
+                             g_guide_prefetch_skipped, s.pipe_on);
+                    mgpu::diag::info(gll);
+                }
                 for (unsigned pi = 0; pi < npass; ++pi)
                 {
                     if (s.nr_handle[pi] == nullptr) break;   // R361: only after a failed recreate (nr_ok is already false for the next frame)
@@ -30587,14 +32086,14 @@ void stream_poll()
                     // R309: stepped aside - the zero field (tex_mvec) through the synthetic branch below,
                     // fresh vectors or not. Exactly what MVec=1 with MVecDX=MVecDY=0 binds.
                     const bool r309_zero = r311e_zero && s.r309_zero_ready && s.mvec_mode == 3;   // R311e: zero until R280's verdict, or stepped aside
-                    if (!r309_zero && s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
-                        s.mvec_bytes2 != 0 && s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u &&
+                    if (!r309_zero && s.mvec_mode == 3 && s.mvec_bytes2 != 0 &&
+                        nr_guide_mvec &&
                         tdec.bind_mvec)   // R300a1: false only with TemporalRequireTuple=1 on an incoherent tuple
                     {
                         // R217: the chained field on a late frame, in place of
                         // R87's multiply - not for a strip's own count.
                         const bool cv_here = cv_nr_on && !own_el;
-                        s.nr_params->Set("DLSSNR.MVec", cv_here ? s.cv_out : s.tex_mvec_r[ii]);
+                        s.nr_params->Set("DLSSNR.MVec", cv_here ? s.cv_out : nr_guide->mvec);
                         // R87: scaled by the frames that actually elapsed. With
                         // a consumer that never falls behind this multiplies by
                         // 1.0 and the evaluate is byte-identical to R83's.
@@ -30627,13 +32126,13 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); ++s.mvec_bound_fresh; }
+                        if (pi == 0 && sk == 0) { ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed); ++s.mvec_bound_fresh; ++g_nr_guide_bound_mvec; }
                     }
                     // [R141c 2026-11-23] The SECOND keep gate, same DF-8/DF-26 class as the refresh at
                     // the NR pass: 0.5.1 is `(fg_act || fg::on() || xess tap)`, this tree had only
                     // `fg_act`. On the FgOurs path fg_act is false, so the NR never bound the keep -
                     // [R78] skipped climbed while [R341] generated from a keep the NR had not fed.
-                    else if (!r309_zero && s.mvec_mode == 3 && s.vec_keep_bind != 0u &&
+                    else if (!s.contract_bound && !r309_zero && s.mvec_mode == 3 && s.vec_keep_bind != 0u &&
                              (s.vec_carry_any != 0u || fg_act || mgpu::fg::on()) && s.tex_mvec_keep != nullptr &&
                              s.mvec_keep_f != 0ull &&
                              f - s.mvec_keep_f <= (unsigned long long)mgpu::fgmap::reuse_window())
@@ -30730,8 +32229,7 @@ void stream_poll()
                     // The condition is recomputed here rather than carried in
                     // from the unpack: it is three loads, and it cannot be
                     // wrong about a scope.
-                    if (s.depth_mode == 1 && s.tex_depth[ii] != nullptr &&
-                        r331_depth_bound(s, slot, f, use_cq, ii))   // R331
+                    if (s.depth_mode == 1 && nr_guide_depth)
                     {
                         // [DF-11 / DepthCarry=1, ported from 0.5.1 2026-11-24] ONE CONVENTION PER STREAM.
                         //
@@ -30746,7 +32244,7 @@ void stream_poll()
                         // the tap's depth is left alone exactly as before.
                         // [S1a] which of the two conventions this frame's texture ended up carrying.
                         bool dcarry_used = false;
-                        if (pi == 0u && s.depth_carry_on != 0u && s.tex_depth_keep != nullptr)
+                        if (pi == 0u && !s.contract_bound && s.depth_carry_on != 0u && s.tex_depth_keep != nullptr)
                         {
                             const unsigned dslot = (unsigned)((f - 1ull) % stream_state::RING);
                             const bool from_contract = (s.depth_route_kind[dslot] == 2u);
@@ -30844,7 +32342,7 @@ void stream_poll()
                                 ++s.dpx_n;
                             }
                         }
-                        s.nr_params->Set("DLSSNR.Depth", s.tex_depth[ii]);
+                        s.nr_params->Set("DLSSNR.Depth", nr_guide->depth);
                         // R212: the region, scaled to the depth's own size.
                         s.nr_params->Set("DLSSNR.DepthSubrectBaseX", p2r_in
                             ? (unsigned int)(((unsigned long long)rbx * s.depth_w) / s.width) : 0u);
@@ -30858,7 +32356,7 @@ void stream_poll()
                             : (unsigned int)s.depth_h);
                         s.nr_params->Set("DLSSNR.DepthInverted",
                                          (unsigned int)s.depth_inverted);
-                        if (pi == 0 && sk == 0) ++s.depth_bound;
+                        if (pi == 0 && sk == 0) { ++s.depth_bound; ++g_nr_guide_bound_depth; }
                     }
                     else if (s.depth_mode == 1)
                     {
@@ -30919,11 +32417,10 @@ void stream_poll()
                     if (p2f_here && s.p2f_fresh[fidx]) rst = 1u;           // R215
                     if (tdec.reset) rst = 1u;   // R300a1: TemporalResetK, off unless set
                     if (gate_rst) rst = 1u;     // R323: no history across frames the game's DLSS did not evaluate
-                    if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
-                    {   // R382 (N01950's [R825], on the contract path only): the provider's own "history invalid" for
-                        // this frame - a cut, a teleport, a new scene - reaches the neural pass. Not on the stock route.
-                        mgpu::calibrator::table rt{};
-                        if (mgpu::calibrator::read(rt) && (rt.have & mgpu::calibrator::KEY_RESET) != 0u && rt.reset != 0u)
+                    if (contract_reset_now)
+                    {   // R382 (N01950's [R825]) + freshness rootfix: provider's own "history invalid"
+                        // reaches the neural pass only when the table carrying Reset was newly published
+                        // for this consumed frame. All passes share the one decision computed above.
                         {
                             rst = 1u;
                             if (pi == 0u)
@@ -31808,7 +33305,8 @@ void stream_poll()
                     //   0.5.1: skipped no vectors/depth 0,    generated 3599/3600 = 99.97%   (the run that does not flicker)
                     //   0.6.0: skipped no vectors/depth 580,  generated 2116/2700 = 78%      (the run that flickers)
                     // This is 0.5.1's line, restored.
-                    const bool keep_fresh = (s.tex_mvec_keep != nullptr && s.mvec_keep_f != 0ull && f >= s.mvec_keep_f);
+                    const bool keep_fresh = (!s.contract_bound && s.tex_mvec_keep != nullptr &&
+                                             s.mvec_keep_f != 0ull && f >= s.mvec_keep_f);
     // XeSS-FG guides are recorded where they are UNPACKED (xfg_note_depth /
     // xfg_note_mvec above), not here: this block only runs when DLSS-G is armed,
     // and with FrameGen=0 the recorder would hand the tag two nulls - measured
@@ -31922,7 +33420,8 @@ void stream_poll()
                     // skipped no vectors/depth 1345, [R78] missing 1346 - the keep texture stayed
                     // NULL, so every generated frame was handed no vectors. One line, the 0.5.1
                     // condition without the XeSS arm this build does not carry.
-                    if ((s.vec_carry_any != 0u || fg_act || mgpu::fg::on()) && s.tex_mvec_keep != nullptr)
+                    if (!s.contract_bound &&
+                        (s.vec_carry_any != 0u || fg_act || mgpu::fg::on()) && s.tex_mvec_keep != nullptr)
                     {
                         // D2.0 NR2: keep this rendered frame's vectors for the
                         // generated frame(s) that follow. Same queue as the
