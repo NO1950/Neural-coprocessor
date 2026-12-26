@@ -306,6 +306,45 @@ namespace
         return pci_proof::verified;
     }
 
+    // [SELECT-ALIAS 2026-12-24] A display-attached adapter can appear twice:
+    // once as a physical row with KMTQAITYPE_ADAPTERADDRESS, and once as a
+    // display-only alias whose ADAPTERADDRESS is the all-ones sentinel.  The
+    // D3D11/D3D12 device (and a SpecificAdapter pin) may get the alias LUID.
+    // Windows' render-specific query names the physical render adapter behind
+    // that alias.  Use it only to resolve the GAME's render identity; an alias
+    // row is never admitted to the NR candidate set (the regular physical
+    // proof above still decides that), and outputs/names/SubSys do not enter
+    // the choice.  This also covers a physical non-NVIDIA renderer (A main,
+    // N secondary) because it is a kernel PCI fact, not a vendor rule.
+    pci_proof query_render_bus_address(LUID luid, pci_address &address)
+    {
+        const kmt_api &a = kmt();
+        if (a.open == nullptr || a.close == nullptr || a.query == nullptr)
+            return pci_proof::unknown;
+        kmt_open_luid o{};
+        o.AdapterLuid = luid;
+        if (a.open(&o) != 0)
+            return pci_proof::unknown;
+        kmt_address addr{};
+        kmt_query q{};
+        q.hAdapter = o.hAdapter;
+        q.type = 53u;   // KMTQAITYPE_ADAPTERADDRESS_RENDER
+        q.data = &addr;
+        q.bytes = static_cast<UINT>(sizeof addr);
+        const LONG qs = a.query(&q);
+        kmt_close_adapter c{};
+        c.hAdapter = o.hAdapter;
+        a.close(&c);
+        if (qs != 0)
+            return pci_proof::unknown;
+        if (addr.bus == 0xFFFFFFFFu && addr.device == 0xFFFFu && addr.function == 0xFFFFu)
+            return pci_proof::absent;
+        address.bus = addr.bus;
+        address.device = addr.device;
+        address.function = addr.function;
+        return pci_proof::verified;
+    }
+
     state &st()
     {
         static state s;
@@ -535,6 +574,34 @@ namespace
             mgpu::diag::info("[MGPU][T2p] launcher override DISABLED (Override=0) -> automatic selection");
         }
 
+        // Resolve the game's row first.  If it is the display-only alias of a
+        // physical GPU, the render-specific KMT address is the physical BDF
+        // that "other physical NVIDIA adapter" must exclude.  Keep the
+        // ordinary proof for every candidate row: only a real physical row
+        // may be chosen as the NR card (a display alias is never a second GPU).
+        pci_address game_render_addr{};
+        pci_proof game_render_proof = pci_proof::unknown;
+        bool game_render_alias = false;
+        for (const entry &ge : S.table)
+        {
+            if (!luid_eq(ge.luid, game)) continue;
+            const bool gs = (ge.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || ge.vendor_id == 0x1414;
+            if (!gs)
+            {
+                game_render_proof = query_bus_address(game, game_render_addr);
+                pci_address ra{};
+                const pci_proof rp = query_render_bus_address(game, ra);
+                if (rp == pci_proof::verified)
+                {
+                    if (game_render_proof != pci_proof::verified || ra != game_render_addr)
+                        game_render_alias = true;
+                    game_render_addr = ra;
+                    game_render_proof = rp;
+                }
+            }
+            break;
+        }
+
         std::vector<choice_input> policy;
         policy.reserve(S.table.size());
         for (size_t i = 0; i < S.table.size(); ++i)
@@ -543,7 +610,14 @@ namespace
             const bool is_software = (e.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || e.vendor_id == 0x1414;
             const bool neural_capable = e.vendor_id == 0x10DE;
             pci_address addr{};
-            const pci_proof proof = query_bus_address(e.luid, addr);
+            pci_proof proof = pci_proof::unknown;
+            if (luid_eq(e.luid, game) && !is_software)
+            {
+                addr = game_render_addr;
+                proof = game_render_proof;
+            }
+            else
+                proof = query_bus_address(e.luid, addr);
             policy.push_back({e.luid, is_software, neural_capable, proof, addr});
 
             char bus[32] = "none";
@@ -552,11 +626,22 @@ namespace
 
             if (luid_eq(e.luid, game))
             {
+                if (game_render_alias)
+                {
+                    char rr[32];
+                    format_bus(game_render_addr, rr, sizeof rr);
+                    snprintf(line, sizeof line,
+                             "[MGPU][T2p] render adapter[%zu] luid=0x%08X-0x%08X is a display alias; "
+                             "KMTQAITYPE_ADAPTERADDRESS_RENDER resolves the physical render card to bus=%s",
+                             i, (unsigned)e.luid.HighPart, (unsigned)e.luid.LowPart, rr);
+                    mgpu::diag::info(line);
+                }
                 snprintf(line, sizeof line,
                          "[MGPU][T2p] render adapter[%zu] luid=0x%08X-0x%08X desc=\"%s\" software=%s "
-                         "pci=%s bus=%s",
+                         "pci=%s bus=%s%s",
                          i, (unsigned)e.luid.HighPart, (unsigned)e.luid.LowPart, e.desc,
-                         is_software ? "YES" : "no", proof_name(proof), bus);
+                         is_software ? "YES" : "no", proof_name(proof), bus,
+                         game_render_alias ? " (render-specific identity)" : "");
                 mgpu::diag::info(line);
                 if (!is_software && !neural_capable)
                     mgpu::diag::info("[MGPU][T2] game render adapter is physical but not NVIDIA - "
@@ -574,13 +659,15 @@ namespace
             if (luid_eq(e.luid, game))
                 continue;
 
+            const bool same_render_bdf = proof == pci_proof::verified &&
+                game_render_proof == pci_proof::verified && addr == game_render_addr;
             snprintf(line, sizeof line,
                      "[MGPU][T2c] nr candidate adapter[%zu] luid=0x%08X-0x%08X desc=\"%s\" "
                      "vendor=0x%04X neural_capable=%s pci=%s bus=%s eligible=%s",
                      i, (unsigned)e.luid.HighPart, (unsigned)e.luid.LowPart, e.desc,
                      (unsigned)e.vendor_id, neural_capable ? "YES" : "no",
                      proof_name(proof), bus,
-                     (neural_capable && proof == pci_proof::verified) ? "YES" : "NO");
+                     (neural_capable && proof == pci_proof::verified && !same_render_bdf) ? "YES" : "NO");
             mgpu::diag::info(line);
         }
 

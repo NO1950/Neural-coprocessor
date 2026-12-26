@@ -447,6 +447,10 @@ int mvec_tap_live();   // R278b: tap mode the first-launch learning turned on (0
 void set_mvec_neighbours(int cur, int next_same, int next_class);   // R278f: from probe, via dllmain
 int mvec_candidate_request();   // R278f: the learning's live switch (-1 = none)
 bool stream_producing();   // R278f-r: the stream has sealed a frame (lock-free)
+// [ARM-PRIME 2026-12-25] Consumer readiness (lock-free): a current-epoch
+// complete guide pair has been consumed AND one real NR frame has completed.
+// Only this may uncover the bridge / resume XFG after a manual arm.
+bool stream_output_ready();
 // [P4 2026-12-02] route 2 (the game's own depth, copied by depth_src) reports the image size it copied.
 void stream_note_depth_frame_size(unsigned slot, unsigned w, unsigned h);
 bool ngx_probe_at_start();                  // NgxProbeAtStart=1 (default 0: deferred)

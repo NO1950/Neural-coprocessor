@@ -28,8 +28,12 @@
 // possible) or MVecExtract=<format> present (learned). Inert, one atomic per
 // handler, the moment the game's NGX init is seen (a contract title) or
 // MVecLearned=99 (depth only). Keys: MVecExtract (format number, written by
-// this module when its signature settles; absent = decide by signature),
-// MVecExtractOff=1 (off, always). Source signature: four-channel 16-bit
+// this module when its signature settles; absent = decide by signature).
+// [R280-RETIRED-DEFAULT 2026-12-25] MVecExtractOff defaults to 1 (OFF);
+// absent key = idle, MVecExtractOff=0 explicitly opts into the legacy extractor.
+// Kept only as opt-in until a DX12 provider (e.g. Feeder) replaces it: the
+// VODKA clean-060 TDR was tied to its post-arm inert teardown.
+// Source signature: four-channel 16-bit
 // (DXGI 10/11/13), exactly scene size, transitioned into RT or UAV about
 // once per frame, alive >= 300 frames, most active.
 //

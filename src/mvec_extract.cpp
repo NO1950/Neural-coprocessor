@@ -1086,7 +1086,39 @@ void init(void *game_device_native, unsigned screen_w, unsigned screen_h)
         if (screen_w != g_pend_w || screen_h != g_pend_h) { g_pend_w = screen_w; g_pend_h = screen_h; g_pend_since = g_frame.load(std::memory_order_relaxed); }
         return;
     }
-    if (mgpu::gpu1::ui_ini_read("MVecExtractOff", 0) == 1) return;
+    // [R280-RETIRED-DEFAULT 2026-12-25] The automatic virtual-velocity-target
+    // extractor is RETIRED as a default route.  It is a heuristic for
+    // no-contract D3D12 titles; on VODKA it stayed armed through the contract
+    // epoch and its post-arm `extraction inert` teardown was followed by the
+    // first nvlddmkm 153 within 28-40 ms in all five failed runs.  The D488
+    // isolation run (automatic extraction off) completed normally, so the
+    // default is now OFF.  This is the existing MVecExtractOff switch with
+    // its default flipped: absent key = idle; an operator must write
+    // MVecExtractOff=0 explicitly to opt back into the legacy extractor for
+    // a controlled comparison.  Future provider work (Feeder DX12 etc.) is
+    // expected to replace this route, after which the module can be removed.
+    const int r280_extract_off = mgpu::gpu1::ui_ini_read("MVecExtractOff", 1);
+    if (r280_extract_off == 1)
+    {
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            mgpu::diag::info("[MGPU][R280][RETIRED] automatic MVEC EXTRACT is OFF by default "
+                             "(legacy heuristic retired; MVecExtractOff=0 explicitly re-enables it for a controlled "
+                             "comparison). No R280 target/extract/inert teardown. mgpu.ini was not changed.");
+        }
+        return;
+    }
+    {
+        static bool legacy_said = false;
+        if (!legacy_said)
+        {
+            legacy_said = true;
+            mgpu::diag::warn("[MGPU][R280][LEGACY] MVecExtractOff=0 explicitly re-enables the retired R280 automatic "
+                             "extractor; this is opt-in legacy behaviour, not the default route.");
+        }
+    }
     char l[700];
     const int learned = mgpu::gpu1::ui_ini_read("MVecLearned", -1);
     int fmt = mgpu::gpu1::ui_ini_read("MVecExtract", 0);

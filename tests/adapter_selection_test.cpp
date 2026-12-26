@@ -192,6 +192,31 @@ int main()
                 "same BDF as render", "a second table row for the render card is not another physical GPU");
     }
     {
+        // A display-attached GPU's game LUID can be its alias row. adapter.cpp
+        // resolves that row to the physical render BDF (2:0:0) before policy;
+        // the physical row for the same BDF is the render card, not a second
+        // NR candidate. The other physical GPU (1:0:0) is the only choice.
+        const choice_input t[] = {
+            card(0x60021, false, true, pci_proof::verified, bus(2, 0, 0)),  // resolved alias
+            physical_nv(0x60022, 2),                                        // same physical GPU
+            physical_nv(0x60023, 1),                                        // other physical GPU
+        };
+        const choice_result r = mgpu::adapter::choose_adapter(t, 3, luid(0, 0x60021));
+        require(r.valid && r.selected_index == 2 && r.nr_candidates == 1,
+                "display-alias render on display GPU", "other physical GPU is selected, same-BDF row excluded");
+    }
+    {
+        // Same rule with a physical non-NVIDIA renderer (A main, N secondary).
+        const choice_input t[] = {
+            card(0x60031, false, false, pci_proof::verified, bus(2, 0, 0)),
+            card(0x60032, false, false, pci_proof::verified, bus(2, 0, 0)),
+            physical_nv(0x60033, 1),
+        };
+        const choice_result r = mgpu::adapter::choose_adapter(t, 3, luid(0, 0x60031));
+        require(r.valid && r.selected_index == 2 && r.nr_candidates == 1,
+                "non-NVIDIA display-alias render", "AMD/Intel render card is accepted; physical NVIDIA is the other card");
+    }
+    {
         const choice_input t[] = {
             physical_nv(0x60011, 1),
             card(0x60012, false, true, pci_proof::verified, bus(2, 0, 0)),

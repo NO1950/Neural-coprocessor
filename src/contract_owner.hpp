@@ -39,6 +39,7 @@ enum : u8
     SRC_FSR2_API   = 4,
     SRC_RE_SCENE   = 5,
     SRC_DX11_TAP   = 6,
+    SRC_FEEDER     = 8,   // [FEEDER 2026-12-24] synthetic guide provider (Feeder shader + generic depth); 7 is reserved by luma_provider.cpp's next-step note
 };
 
 inline bool is_guide_owner_family(u8 src)
@@ -48,7 +49,7 @@ inline bool is_guide_owner_family(u8 src)
     // submitted finish-effects list.  It is suppressed by re_provider while
     // an FSR2/NGX chain is the owner, so including it here does not create a
     // second writer.  src=6 remains description-only and never binds.
-    return src >= SRC_NGX && src <= SRC_RE_SCENE;
+    return (src >= SRC_NGX && src <= SRC_RE_SCENE) || src == SRC_FEEDER;
 }
 
 enum class owner_state : u8
@@ -67,6 +68,12 @@ struct owner_epoch
     u64 instance = 0;
     unsigned render_w = 0, render_h = 0;
     unsigned display_w = 0, display_h = 0;
+    // Source of the publication that last closed an epoch.  It deliberately
+    // survives clear_owner()/reset_epoch() until the next accepted bind: a
+    // provider whose admission is sticky (Feeder's native-owner veto) must
+    // still see that a rejected native owner tried to publish even if the
+    // operator opens a new epoch immediately.
+    u8 lost_src = 0;
 };
 
 enum class offer_result : u8
@@ -154,6 +161,7 @@ inline offer_decision offer_publication(owner_epoch &o, u8 src, u8 evidence, u64
     if (o.state == owner_state::pending)
     {
         o.state = owner_state::bound;
+        o.lost_src = 0;   // an accepted bind starts a clean owner history
         o.src = src;
         o.instance = instance;
         // First nonzero geometry is the epoch geometry.  Zero is "not stated
@@ -169,6 +177,7 @@ inline offer_decision offer_publication(owner_epoch &o, u8 src, u8 evidence, u64
     if (src != o.src)
     {
         o.state = owner_state::lost;
+        o.lost_src = src;
         d.became_lost = true;
         d.result = offer_result::rejected_owner_change;
         return d;
@@ -179,6 +188,7 @@ inline offer_decision offer_publication(owner_epoch &o, u8 src, u8 evidence, u64
         else if (o.instance != instance)
         {
             o.state = owner_state::lost;
+            o.lost_src = src;
             d.became_lost = true;
             d.result = offer_result::rejected_instance_change;
             return d;
@@ -187,6 +197,7 @@ inline offer_decision offer_publication(owner_epoch &o, u8 src, u8 evidence, u64
     if (geometry_changed(o, rw, rh, dw, dh))
     {
         o.state = owner_state::lost;
+        o.lost_src = src;
         d.became_lost = true;
         d.result = offer_result::rejected_geometry_change;
         return d;
@@ -400,6 +411,49 @@ inline guide_decision decide_guides(const guide_inputs &in)
     d.complete = true;
     d.reason = guide_reason::complete;
     return d;
+}
+
+// ARMED consumer gate (2026-12-25).  This is evaluated by the bridge thread
+// on the seal that has just crossed the adapter, BEFORE it permits any NR or
+// XFG work for this arm.  It is deliberately stricter than the producer-side
+// "an owner is bound and a handle was seen" sizing check:
+//   * the seal must belong to the current explicit epoch;
+//   * the live owner must still be bound to the same source;
+//   * the producer must have stamped LEDGER_CONTRACT|LEDGER_COMPLETE without
+//     LEDGER_LOST, with nonzero committed handles;
+//   * both required guides must be valid and came from the owner routes.
+// A first frame with a fresh table but a missing depth copy (the VODKA
+// 9C1FF f=1 shape) is therefore not arm-ready.
+struct consumer_seal_view
+{
+    bool strict_contract = false;
+    bool rearm_idle = false;
+    bool epoch_current = false;
+    bool owner_bound_current = false;
+    bool geometry_current = false;
+    bool ledger_contract = false;
+    bool ledger_complete = false;
+    bool ledger_lost = false;
+    bool depth_valid = false;
+    bool mvec_valid = false;
+    unsigned depth_origin = 0u;   // 1 = owner declaration
+    unsigned mvec_origin = 0u;    // 1 = owner copy, 2 = owner tail
+    u64 commit = 0ull;
+    u64 depth_handle = 0ull;
+    u64 mvec_handle = 0ull;
+};
+
+inline bool consumer_pair_ready(const consumer_seal_view &v)
+{
+    // The explicit legacy/no-contract route keeps its shipped gate.
+    if (!v.strict_contract) return true;
+    if (!v.rearm_idle || !v.epoch_current || !v.owner_bound_current || !v.geometry_current) return false;
+    if (!v.ledger_contract || !v.ledger_complete || v.ledger_lost) return false;
+    if (v.commit == 0ull || v.depth_handle == 0ull || v.mvec_handle == 0ull) return false;
+    if (!v.depth_valid || !v.mvec_valid) return false;
+    if (v.depth_origin != 1u) return false;
+    if (v.mvec_origin != 1u && v.mvec_origin != 2u) return false;
+    return true;
 }
 
 } // namespace contract

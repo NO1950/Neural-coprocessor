@@ -263,6 +263,9 @@ struct hstat
 {
     std::atomic<unsigned long long> h{0}, evals{0}, taken{0}, copies{0};
     std::atomic<unsigned int> w{0}, hh{0};
+    // [ARM-PRIME 2026-12-25] Feature id recorded at CreateFeature, in the
+    // same bounded slot as this handle's counters.  0 = not recorded/unknown.
+    std::atomic<unsigned int> id{0};
 };
 hstat g_hs[4];
 // Totals of handles that were released, so a freed slot can be reused without losing what it measured.
@@ -279,6 +282,7 @@ void hs_release(unsigned long long hv)
             g_hs_ret_copies.fetch_add(g_hs[i].copies.exchange(0ull, std::memory_order_relaxed), std::memory_order_relaxed);
             g_hs[i].w.store(0u, std::memory_order_relaxed);
             g_hs[i].hh.store(0u, std::memory_order_relaxed);
+            g_hs[i].id.store(0u, std::memory_order_relaxed);
             g_hs[i].h.store(0ull, std::memory_order_relaxed);   // free LAST: hs_slot may claim it from here on
             return;
         }
@@ -298,7 +302,42 @@ int hs_slot(unsigned long long hv)
     }
     return -1;                                    // a fifth distinct handle is not tracked, not an error
 }
+
+// [RR-SHADOW 2026-12-25] LMB creates BOTH a SuperSampling id=1 feature and a
+// Ray Reconstruction id=13 feature; id=1 can be re-created periodically by the
+// title while id=13 keeps owning the scene.  Both are scene features and both
+// pass the R307 latch, but only id=13 is the scene's active contract owner in
+// that case.  A publication carrying the id=1 handle was being seen as an
+// owner-instance change (EPOCH LOST -> depth/MV withheld -> flicker until
+// End).  While a latched id=13 feature has actually evaluated, id=1 evaluates
+// are observed (note_scene_evaluate/R300b) but must NOT publish a table.
+bool scene_feature_has_evaluated(unsigned int idv)
+{
+    for (int i = 0; i < 4; ++i)
+        if (g_hs[i].h.load(std::memory_order_relaxed) != 0ull &&
+            g_hs[i].id.load(std::memory_order_relaxed) == idv &&
+            g_hs[i].evals.load(std::memory_order_relaxed) != 0ull)
+            return true;
+    return false;
+}
 std::atomic<bool> g_handle_known{false};
+
+// [ARM-PRIME 2026-12-25] Observe-only active-scene-evaluate snapshot.  The
+// writer publishes handle/id/frame then a release seq; readers copy the fields
+// and retry if seq moved.  It never feeds capture, ownership, or NR/XFG.
+std::atomic<unsigned long long> g_scene_eval_seq{0};
+std::atomic<unsigned long long> g_scene_eval_handle{0};
+std::atomic<unsigned long long> g_scene_eval_frame{0};
+std::atomic<unsigned int> g_scene_eval_id{0};
+void note_scene_evaluate(unsigned long long hv, unsigned int id)
+{
+    if (hv == 0ull) return;
+    const unsigned long long seq = g_scene_eval_seq.load(std::memory_order_relaxed) + 1ull;
+    g_scene_eval_handle.store(hv, std::memory_order_relaxed);
+    g_scene_eval_frame.store(g_frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_scene_eval_id.store(id, std::memory_order_relaxed);
+    g_scene_eval_seq.store(seq, std::memory_order_release);
+}
 
 // ---- R135: A SET OF SCENE FEATURES, NOT ONE ----
 //
@@ -890,7 +929,7 @@ static void fill_field_provenance(table &t)
 // Caller holds g_pub_cs.  The ticket is assigned here, only to an accepted
 // publication; rejected attempts never advance table_writes(), so R825's
 // freshness edge cannot fire on a discarded source.
-static void store_table_locked(table t)
+static void store_table_locked(table &t)
 {
     t.commit = g_table_writes.load(std::memory_order_relaxed) + 1ull;
     fill_field_provenance(t);
@@ -938,8 +977,15 @@ static bool commit_table_locked(table &t, unsigned char src, unsigned char evide
     // legacy FSR2 need the FSR declared-depth adapter.  DepthContract=1 turns
     // both on.  A mismatched half-configured legacy run must not bind an owner
     // whose depth would never be copied.
+    // [FEEDER 2026-12-24] src=8 is a synthetic guide provider, not a game call:
+    // it declares depth through depthsrc::on_declared_external, so either strict
+    // declared-depth route (DepthContract=1 turns both on) is enough.  All
+    // existing sources keep their exact old mapping.
     const bool depth_adapter_on = (src == 1u)
-        ? mgpu::depthsrc::wants_dlss() : mgpu::depthsrc::wants_fsr();
+        ? mgpu::depthsrc::wants_dlss()
+        : (src == mgpu::contract::SRC_FEEDER
+               ? (mgpu::depthsrc::wants_dlss() || mgpu::depthsrc::wants_fsr())
+               : mgpu::depthsrc::wants_fsr());
     unsigned char offer_src = src;
     unsigned char offer_evidence = evidence;
     if (declared_guide && !depth_adapter_on)
@@ -1255,10 +1301,44 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
         const unsigned long long hvv = (unsigned long long)(uintptr_t)h;
         int hsi = -1;
         if (r307_on) { hsi = hs_slot(hvv); if (hsi >= 0) g_hs[hsi].evals.fetch_add(1, std::memory_order_relaxed); }
+        // [ARM-PRIME 2026-12-25] Observe the active scene feature even when
+        // capture/owner publication is refused.  No choice consumes this; it
+        // only feeds the new [FEAT] window diagnostics from the bridge thread.
+        if (r307_on)
+        {
+            const unsigned int fid = (hsi >= 0) ? g_hs[hsi].id.load(std::memory_order_relaxed) : 0u;
+            if (is_latched_scene_handle(hvv) && is_scene_feature(fid))
+                note_scene_evaluate(hvv, fid);
+        }
         if (g_handle_known.load(std::memory_order_relaxed))
             take = ((unsigned long long)(uintptr_t)h ==
                     g_sr_handle.load(std::memory_order_relaxed)) ||
                    (r307_on && is_latched_scene_handle(hvv));   // R300b
+        // [RR-SHADOW 2026-12-25] A SuperSampling id=1 feature that is merely
+        // latched beside an actively-evaluating Ray Reconstruction id=13 is
+        // not a second owner.  Let it be observed above, but do not let its
+        // publication carry a different owner_instance into the ledger (that
+        // turned every LMB SR idle/recreate into EPOCH LOST and forced an End).
+        if (take && r307_on && hsi >= 0)
+        {
+            const unsigned int fid = g_hs[hsi].id.load(std::memory_order_relaxed);
+            if (fid == (unsigned int)NVSDK_NGX_Feature_SuperSampling &&
+                scene_feature_has_evaluated(FEATURE_ID_RAY_RECONSTRUCTION))
+            {
+                take = false;
+                static std::atomic<unsigned int> r134b_logs{0};
+                if (r134b_logs.fetch_add(1u, std::memory_order_relaxed) < 8u)
+                {
+                    char shadow[360];
+                    snprintf(shadow, sizeof shadow,
+                             "[MGPU][R134b] SCENE OWNER PRIORITY: id=%u (SuperSampling) handle=%p is SHADOWED "
+                             "by an evaluating id=%u (Ray Reconstruction) scene feature; its evaluate does not "
+                             "publish and cannot change the owner. The RR owner keeps the epoch.",
+                             fid, (void *)(uintptr_t)hvv, FEATURE_ID_RAY_RECONSTRUCTION);
+                    mgpu::diag::info(shadow);
+                }
+            }
+        }
         if (take && hsi >= 0) g_hs[hsi].taken.fetch_add(1, std::memory_order_relaxed);
 
         // Latch mode stops reading once it has a table with the fields that
@@ -1491,6 +1571,30 @@ NVSDK_NGX_Result NVSDK_CONV hook_release(NVSDK_NGX_Handle *h)
 static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
                          NVSDK_NGX_Handle **out, NVSDK_NGX_Result r)
 {
+    // [ARM-PRIME 2026-12-25] Record handle -> feature_id at the only place
+    // that sees every successful CreateFeature.  Scene ids share the bounded
+    // R300b slots; the new line is bounded and adds no state transition.
+    if (r == NVSDK_NGX_Result_Success && out != nullptr && *out != nullptr)
+    {
+        const unsigned long long hv = (unsigned long long)(uintptr_t)*out;
+        const unsigned int idv = (unsigned int)id;
+        const bool scene = is_scene_feature(idv);
+        if (scene)
+        {
+            const int hi = hs_slot(hv);
+            if (hi >= 0) g_hs[hi].id.store(idv, std::memory_order_relaxed);
+        }
+        static std::atomic<unsigned int> map_logs{0};
+        if (map_logs.fetch_add(1u, std::memory_order_relaxed) < 64u)
+        {
+            char ml[320];
+            snprintf(ml, sizeof ml,
+                     "[MGPU][R134a] FEATURE MAP handle=%p feature_id=%u scene=%u owner_eligible=%u result=0x%08X action=record-only",
+                     (void *)(uintptr_t)hv, idv, scene ? 1u : 0u, scene ? 1u : 0u, (unsigned)r);
+            mgpu::diag::info(ml);
+        }
+    }
+
     // ---- R300f2 (T1.15, FeatureDiag=1 only): EVERY CREATE, WITH ITS PARAMETERS ----
     // R134 below names an id the FIRST time only. Measured (Dom, Starfield): the game creates and releases
     // DLSS features repeatedly, and after one burst it stopped calling Evaluate for minutes. One line per
@@ -2864,14 +2968,9 @@ void set_eval_copy(int mode)
 
 bool g_scale_said = false;
 
-void override_scale(float &sx, float &sy)
+void override_scale_values(float &sx, float &sy, float game_sx, float game_sy, unsigned mv_low_res)
 {
-    if (g_mode.load(std::memory_order_relaxed) == 0) return;
-
-    table t;
-    if (!read(t)) return;
-    if ((t.have & KEY_MV_SCALE) == 0u) return;
-    if (t.mv_scale_x == 0.0f || t.mv_scale_y == 0.0f) return;
+    if (game_sx == 0.0f || game_sy == 0.0f) return;
 
     if (!g_scale_said)
     {
@@ -2882,29 +2981,70 @@ void override_scale(float &sx, float &sy)
             "says %.4f,%.4f (MVLowRes=%u). If those differ, the ini was wrong and this "
             "is the fix; the ini value is still what gets used on any title where the "
             "calibrator does not resolve.",
-            (double)sx, (double)sy, (double)t.mv_scale_x, (double)t.mv_scale_y,
-            t.mv_low_res);
+            (double)sx, (double)sy, (double)game_sx, (double)game_sy,
+            mv_low_res);
         mgpu::diag::info(sl);
     }
 
-    sx = t.mv_scale_x;
-    sy = t.mv_scale_y;
+    sx = game_sx;
+    sy = game_sy;
+}
+
+void override_scale(float &sx, float &sy)
+{
+    if (g_mode.load(std::memory_order_relaxed) == 0) return;
+
+    table t;
+    if (!read(t)) return;
+    if ((t.have & KEY_MV_SCALE) == 0u) return;
+    override_scale_values(sx, sy, t.mv_scale_x, t.mv_scale_y, t.mv_low_res);
 }
 
 // T1.19 (Dom, T1.11 audit; JitterFallback=sync|zero only): bring R104's previous-jitter state up to date
 // when the slot path applied the offset for this evaluate instead.
+void sync_jitter_state_values(bool have_jitter, bool mv_jittered, float jitter_x, float jitter_y)
+{
+    if (!have_jitter || mv_jittered) return;   // same gates as apply_jitter_offset
+    g_jpx = jitter_x;
+    g_jpy = jitter_y;
+}
+
 void sync_jitter_state()
 {
     table t;
     if (!read(t)) return;
-    if ((t.have & KEY_JITTER) == 0u || t.mv_jittered != 0u) return;   // same gates as apply_jitter_offset
-    g_jpx = t.jitter_x;
-    g_jpy = t.jitter_y;
+    sync_jitter_state_values((t.have & KEY_JITTER) != 0u, t.mv_jittered != 0u,
+                             t.jitter_x, t.jitter_y);
 }
 
 unsigned long long feature_creates()   { return g_creates.load(std::memory_order_relaxed); }
 unsigned long long feature_releases()  { return g_releases.load(std::memory_order_relaxed); }
 unsigned long long feature_evaluates() { return g_evals.load(std::memory_order_relaxed); }   // T1.16: ALL handles
+
+unsigned int feature_id_of_handle(unsigned long long handle)
+{
+    if (handle == 0ull) return 0u;
+    for (int i = 0; i < 4; ++i)
+        if (g_hs[i].h.load(std::memory_order_relaxed) == handle)
+            return g_hs[i].id.load(std::memory_order_relaxed);
+    return 0u;
+}
+
+scene_eval_activity latest_scene_evaluate()
+{
+    scene_eval_activity out{};
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        const unsigned long long s1 = g_scene_eval_seq.load(std::memory_order_acquire);
+        out.seq = s1;
+        out.handle = g_scene_eval_handle.load(std::memory_order_relaxed);
+        out.eval_frame = g_scene_eval_frame.load(std::memory_order_relaxed);
+        out.feature_id = g_scene_eval_id.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_scene_eval_seq.load(std::memory_order_relaxed) == s1) return out;
+    }
+    return out;
+}
 
 void set_jitter_mode(int mode)
 {
@@ -2934,15 +3074,14 @@ bool sf_path_should_promote()
                                                  std::memory_order_relaxed);
 }
 
-void apply_jitter_offset(void *nr_params, float sx, float sy)
+void apply_jitter_offset_values(void *nr_params, float sx, float sy,
+                                bool have_jitter, bool mv_jittered,
+                                float jitter_x, float jitter_y)
 {
     const int m = g_jmode.load(std::memory_order_relaxed);
     if (m == 0 || nr_params == nullptr) return;
-
-    table t;
-    if (!read(t)) return;
-    if ((t.have & KEY_JITTER) == 0u) return;
-    if (t.mv_jittered != 0u) return;      // the game already baked it in
+    if (!have_jitter) return;
+    if (mv_jittered) return;      // the game already baked it in
 
     // THE DELTA, not the absolute. A motion vector describes frame N-1 -> N
     // and the two frames were jittered differently, so the correction is the
@@ -2951,10 +3090,10 @@ void apply_jitter_offset(void *nr_params, float sx, float sy)
     const float g  = (m < 0) ? -1.0f : 1.0f;
     const float ax = (sx != 0.0f) ? sx : 1.0f;
     const float ay = (sy != 0.0f) ? sy : 1.0f;
-    const float ox = g * (t.jitter_x - g_jpx) / ax;
-    const float oy = g * (t.jitter_y - g_jpy) / ay;
-    g_jpx = t.jitter_x;
-    g_jpy = t.jitter_y;
+    const float ox = g * (jitter_x - g_jpx) / ax;
+    const float oy = g * (jitter_y - g_jpy) / ay;
+    g_jpx = jitter_x;
+    g_jpy = jitter_y;
 
     NVSDK_NGX_Parameter *p = (NVSDK_NGX_Parameter *)nr_params;
 
@@ -2981,9 +3120,18 @@ void apply_jitter_offset(void *nr_params, float sx, float sy)
             "fix is LIVE and only the sign is open: if the skin looks worse, set "
             "InvertJitter=1 and run again. No rebuild for that.",
             m, (int)k1, (double)a, (int)k2, (double)b, (double)ox, (double)oy,
-            (double)ax, (double)ay, (double)t.jitter_x, (double)t.jitter_y);
+            (double)ax, (double)ay, (double)jitter_x, (double)jitter_y);
         mgpu::diag::info(jl);
     }
+}
+
+void apply_jitter_offset(void *nr_params, float sx, float sy)
+{
+    table t;
+    if (!read(t)) return;
+    apply_jitter_offset_values(nr_params, sx, sy,
+                               (t.have & KEY_JITTER) != 0u, t.mv_jittered != 0u,
+                               t.jitter_x, t.jitter_y);
 }
 
 // ---- R110: INSTALL, SAID OUT LOUD, ONE RUNG AT A TIME ----
@@ -3336,7 +3484,7 @@ void log_summary()
 
     if (mgpu::t119::scene_handle_set())
     {   // R300b: who evaluates, who is taken, who is copied. The line that says whether coverage is fixed.
-        char hl[900]; int hw = std::snprintf(hl, sizeof hl,
+        char hl[1400]; int hw = std::snprintf(hl, sizeof hl,
             "[MGPU][R300b] SCENE HANDLES SceneHandleSet=1 (evals = every NGX evaluate seen; taken = passed the filter; "
             "copies = a vector was recorded):");
         for (int i = 0; i < 4 && hw > 0 && (size_t)hw < sizeof hl; ++i)
@@ -3344,13 +3492,15 @@ void log_summary()
             const unsigned long long hv = g_hs[i].h.load(std::memory_order_relaxed);
             if (hv == 0ull) continue;
             hw += std::snprintf(hl + hw, sizeof hl - (size_t)hw,
-                " | h=%p evals=%llu taken=%llu copies=%llu extent=%ux%u latched=%d sr=%d",
+                " | h=%p feature_id=%u evals=%llu taken=%llu copies=%llu extent=%ux%u latched=%d sr=%d sr_last_created=%d",
                 (void *)(uintptr_t)hv,
+                g_hs[i].id.load(std::memory_order_relaxed),
                 (unsigned long long)g_hs[i].evals.load(std::memory_order_relaxed),
                 (unsigned long long)g_hs[i].taken.load(std::memory_order_relaxed),
                 (unsigned long long)g_hs[i].copies.load(std::memory_order_relaxed),
                 g_hs[i].w.load(std::memory_order_relaxed), g_hs[i].hh.load(std::memory_order_relaxed),
                 is_latched_scene_handle(hv) ? 1 : 0,
+                g_sr_handle.load(std::memory_order_relaxed) == hv ? 1 : 0,
                 g_sr_handle.load(std::memory_order_relaxed) == hv ? 1 : 0);
         }
         if (hw > 0 && (size_t)hw < sizeof hl)

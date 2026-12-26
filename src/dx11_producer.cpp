@@ -12,6 +12,8 @@
 #include "diag.hpp"
 #include "adapter.hpp"
 #include "gpu1_context.hpp"
+#include "depth_src.hpp"       // [FEEDER] declared depth copy on the producer D3D12 list
+#include "feeder_provider.hpp" // [FEEDER] synthetic depth/MV guide provider (src=8; Feeder=1 + strict route)
 #include "t119_keys.hpp"   // T1.1: the FrameCap clock, shared with the D3D12 present hook
 #include "mgpu_ini_parser.hpp"
 
@@ -632,7 +634,7 @@ void cv_release()
     rel(g_cv_rtv); rel(g_cv_srv); g_cv_src = nullptr;
 }
 
-bool ensure_mvec(ID3D11Texture2D *src)
+bool ensure_mvec(ID3D11Texture2D *src, bool provider = false)
 {
     if (g_mvec_refused) return false;
     D3D11_TEXTURE2D_DESC d{};
@@ -652,7 +654,7 @@ bool ensure_mvec(ID3D11Texture2D *src)
     // difference in shape; only the numbers become the title's pixels instead of its code.
     // The pass writes UV (pixels / extent); unit and sign stay in the ini, so no scalar
     // MVecScale has to encode a title fact.
-    if (g_mvec_decode != mvec_decode::none)
+    if (!provider && g_mvec_decode != mvec_decode::none)
     {
         if (!make_shared_tex(g_mw, g_mh, g_mfmt, &g_mvec11, &g_mvec_h, &g_mvec12, "mvec-decoded", false, &tl) || tl)
         {
@@ -673,6 +675,21 @@ bool ensure_mvec(ID3D11Texture2D *src)
     }
     if (!make_shared_tex(g_mw, g_mh, g_mfmt, &g_mvec11, &g_mvec_h, &g_mvec12, "mvec", false, &tl))
     {
+        if (provider)
+        {
+            // [FEEDER 2026-12-24] The synthetic guide already writes pixel-
+            // space RG16F.  The legacy fall-through below converts a game
+            // vector format to a different carrier; the Feeder caller cannot
+            // use that result (it intentionally never runs cv_run), so taking
+            // that path only marked g_mvec_converted and then refused every
+            // copy forever.  Require the direct RG16F share instead; absence
+            // is counted/held rather than silently leaving a converted carrier.
+            mgpu::diag::warn("[MGPU][DX11P] FEEDER vectors: direct RG16F shared texture could not be made on "
+                             "this device pair; Feeder vectors are ABSENT for this session. The generic "
+                             "mvec conversion carrier is not used for synthetic guides.");
+            g_mvec_refused = true;
+            return false;
+        }
         // R237: the game's format will not share here. The carrier the census
         // chose, if any, and the pass. Same size; the format is the carrier's.
         if (g_carrier_fmt == 0u)
@@ -703,9 +720,11 @@ bool ensure_mvec(ID3D11Texture2D *src)
         g_mvec_refused = true; return false;
     }
     char l[260];
-    snprintf(l, sizeof l, "[MGPU][DX11P] vectors: DIRECT copy - shared texture %ux%u fmt=%u follows the game's DLSS MotionVectors "
+    snprintf(l, sizeof l, "[MGPU][DX11P] vectors: DIRECT copy - shared texture %ux%u fmt=%u follows %s "
                           "(remakes so far %llu). The arm sizes the MVec region from this.",
-             g_mw, g_mh, g_mfmt, g_mvec_remakes);
+             g_mw, g_mh, g_mfmt,
+             provider ? "the Feeder RG16F guide (DLSS5_MV)" : "the game's DLSS MotionVectors",
+             g_mvec_remakes);
     mgpu::diag::info(l);
     return true;
 }
@@ -820,6 +839,7 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(context);
     ID3D11Texture2D *bb = reinterpret_cast<ID3D11Texture2D *>(back_buffer);
     ID3D11Texture2D *tap = reinterpret_cast<ID3D11Texture2D *>(depth);
+    const bool feeder_mode = mgpu::feeder::active();
 
     // ---- D3D11: the copies and the signal, on the game's own context ----
     const long long block0 = qpc_now();
@@ -836,6 +856,26 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
         cc_add(1, d0, qpc_now());
         have_depth = true;
         ++g_depth_frames;
+    }
+    // [FEEDER 2026-12-24] The D3D11 guide texture comes from the Feeder-style
+    // shader, not from a game evaluate/census. It is the one vector writer in
+    // this mode; dllmain has already skipped on_mvec/census. Copy it into the
+    // shared D3D11 mirror before the fence Signal (same hop as colour/depth).
+    if (feeder_mode)
+    {
+        g_mvec_fresh = false;
+        if (mgpu::feeder::dx11_valid())
+        {
+            ID3D11Texture2D *pm = reinterpret_cast<ID3D11Texture2D *>(mgpu::feeder::dx11_mvec_texture());
+            if (pm != nullptr && ensure_mvec(pm, true) && !g_mvec_converted)
+            {
+                const long long m0 = qpc_now();
+                ctx->CopyResource(g_mvec11, pm);
+                cc_add(2, m0, qpc_now());
+                g_mvec_fresh = true;
+                ++g_mvec_frames;
+            }
+        }
     }
     // R232: a vector copy from this frame's evaluate, if one landed. The
     // CopyResource preceded this Signal on the same context, so the hop
@@ -880,8 +920,18 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     // rest in COMMON (the state sharing hands them over in), so this list
     // puts them where the producer expects and returns them after.
     barrier(g_color12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if (have_depth) barrier(g_depth12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    if (have_mvec)
+    // [FEEDER 2026-12-24] In Feeder mode the owner/ledger gate runs BEFORE any
+    // copy into the lane: a refused synthetic owner must not overwrite a
+    // native owner's slot with its carriers. A refused publish leaves the
+    // carrier state COMMON and ships no depth/MV for this frame.
+    bool feeder_published = !feeder_mode;
+    if (feeder_mode && have_depth && have_mvec)
+        feeder_published = mgpu::feeder::publish_dx11_carriers(
+            g_color12, g_depth12, g_mvec12, g_dw, g_dh);
+    const bool take_depth = have_depth && feeder_published;
+    const bool take_mvec = have_mvec && feeder_published;
+    if (take_depth) barrier(g_depth12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (take_mvec)
     {
         // R232: the D3D12 path's own per-frame vector copy into the current
         // slot's MVec region (stream_mvec_copy: inert unless MVec=3 and armed,
@@ -890,15 +940,27 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
         mgpu::gpu1::stream_mvec_copy(g_list, (unsigned long long)(uintptr_t)g_mvec12);
     }
 
+    if (feeder_mode && take_depth && g_depth12 != nullptr)
+    {
+        // g_depth12 is already in COPY_SOURCE here (barrier above): declare
+        // that actual state so the depth copy does not insert a 0xC0->COPY
+        // transition against a resource that is not in 0xC0.
+        mgpu::depthsrc::on_declared_external(
+            (void *)g_list, (unsigned long long)(uintptr_t)g_depth12,
+            (unsigned)(D3D12_RESOURCE_STATE_COPY_SOURCE), g_dw, g_dh);
+    }
+    const unsigned long long mvec_arg = feeder_mode
+        ? (take_mvec ? (unsigned long long)(uintptr_t)g_mvec12 : 0ull)
+        : ((g_mvec12 != nullptr) ? (unsigned long long)(uintptr_t)g_mvec12 : 0ull);
     mgpu::gpu1::stream_on_finish_effects(
         g_list, g_queue,
         (unsigned long long)(uintptr_t)g_color12,
-        have_depth ? (unsigned long long)(uintptr_t)g_depth12 : 0ull,
-        (g_mvec12 != nullptr) ? (unsigned long long)(uintptr_t)g_mvec12 : 0ull);
+        take_depth ? (unsigned long long)(uintptr_t)g_depth12 : 0ull,
+        mvec_arg);
 
     barrier(g_color12, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
-    if (have_depth) barrier(g_depth12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-    if (have_mvec) barrier(g_mvec12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    if (take_depth) barrier(g_depth12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    if (take_mvec) barrier(g_mvec12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     hr = g_list->Close();
     if (FAILED(hr)) { fail("D3D12 command list Close", hr); return; }
     ID3D12CommandList *ls[1] = { g_list };

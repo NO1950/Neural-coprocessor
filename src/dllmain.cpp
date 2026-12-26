@@ -140,6 +140,7 @@
 #include "dx11_producer.hpp"  // R227: the DX11 producer, off unless DX11=1 (DX11_CONTRACT_LEDGER.md section 7)
 #include "mvec_census.hpp"
 #include "luma_provider.hpp"  // [LUMA-PUB 2026-12-12] the LUMA publisher, step 1: identification only (LumaId=1)
+#include "feeder_provider.hpp" // [FEEDER 2026-12-24] synthetic guide provider (src=8; Feeder=1, strict route only)
 #include "mvec_extract.hpp"   // R280: the virtual velocity target (D3D12, no NGX contract) - own file pair, own keys
 #include "tex_census.hpp"     // R279: TexCensus=1 instrument, off by default (removable)    // R253: what a D3D11 title exposes for vectors, off unless MVecCensus=1 (section 13)
 #include "calibrator.hpp"
@@ -3448,7 +3449,28 @@ static void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
     r334_sync_guard_once(runtime);   // R334: before the D3D12 filter - SoD2 is a D3D11 title
     r335_migoto_note_once();         // R335
     reshade::api::device *dev = runtime->get_device();
-    if (dev == nullptr || dev->get_api() != reshade::api::device_api::d3d12) return;
+    if (dev == nullptr) return;
+    // [DX11-RT 2026-12-24] A DX11 game has a D3D11 game runtime and the
+    // bridge's own D3D12 runtime.  Before this, only D3D12 runtimes entered
+    // g_rt_game/g_rt_bridge, so g_rt_game stayed NULL on every DX11 title:
+    // R158's overlay mirror refused ("neither runtime"), Home opened the
+    // overlay only on the hidden game runtime, and the bridge runtime's panel
+    // never opened (the observed "Home does nothing until Ctrl+Alt+F6").
+    // Bridge runtime is D3D12 here, so a D3D11 effect runtime is the game's.
+    if (dev->get_api() == reshade::api::device_api::d3d11)
+    {
+        g_rt_game.store(runtime, std::memory_order_relaxed);
+        mgpu::live_panel::note_runtime(runtime, true);
+        static void *said_dx11 = nullptr;
+        if (said_dx11 != (void *)runtime)
+        {
+            said_dx11 = (void *)runtime;
+            mgpu::diag::info("[MGPU][R158b] D3D11 game runtime mapped to g_rt_game for the overlay mirror; "
+                             "the bridge runtime is D3D12. Home now opens the bridge-runtime panel too.");
+        }
+        return;
+    }
+    if (dev->get_api() != reshade::api::device_api::d3d12) return;
 
     mgpu::adapter::selection_result sel;
     mgpu::adapter::get_selection(sel);
@@ -3963,6 +3985,12 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
     // resource on the bridge runtime's GPU 1 list is not a subtle error.
     bool rt_is_game = false;
     if (dev == nullptr) return;
+    // [DX11-RT 2026-12-24] Re-assert the D3D11 game-runtime identity every frame
+    // it runs effects, the same way R160 re-asserts it for D3D12.  This is what
+    // lets R158 mirror Home to the bridge runtime on DX11 titles.
+    if (dev->get_api() == reshade::api::device_api::d3d11 &&
+        g_rt_game.load(std::memory_order_relaxed) != (void *)runtime)
+        g_rt_game.store(runtime, std::memory_order_relaxed);
 
     // 2026-10-06, Rise of the Tomb Raider in DX11 (DX11_CONTRACT_LEDGER.md
     // section 6): everything below hands D3D12 natives to the capture, the
@@ -3989,38 +4017,55 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
             // every evaluate after the first was skipped (TR-14: vectors=1).
             mgpu::calibrator::note_frame();
             mgpu::mvec_census::note_frame();   // R253
-            const unsigned long long depth11 = mgpu::probe::depth_source();
             mgpu::gpu1::ui_set_tap_state(mgpu::probe::tap_state());
             mgpu::gpu1::ui_set_game_fx_absent(false);
             const reshade::api::resource res11 = dev->get_resource_from_view(rtv);
             reshade::api::command_queue *q11 = runtime->get_command_queue();
             reshade::api::command_list *icl = (q11 != nullptr) ? q11->get_immediate_command_list() : nullptr;
+            // [FEEDER 2026-12-24] Before the producer copies colour, resolve the
+            // synthetic guide textures from the game's own ReShade runtime. This
+            // is the only new source path; when Feeder is off/not strict the old
+            // tap/census code below is byte-for-byte the old route.
+            const bool feeder_on = mgpu::feeder::active();
+            unsigned long long depth11 = mgpu::probe::depth_source();
+            if (feeder_on)
+            {
+                const reshade::api::resource_desc bbd = dev->get_resource_desc(res11);
+                (void)mgpu::feeder::prepare_d3d11(
+                    runtime, bbd.texture.width, bbd.texture.height, (unsigned)bbd.texture.format);
+                depth11 = (unsigned long long)(uintptr_t)mgpu::feeder::dx11_depth_texture();
+            }
             // R254: the tap. The census's candidate for THIS frame goes to the
             // producer through the same entry the calibrator feeds on a
             // contract title; a frame with no bound target feeds nothing and
             // the producer's absent/hold logic reads it as "no vectors".
             // R278d: the learning turned the tap on at arm (D3D11: one atomic load per frame when off).
-            if (!mgpu::mvec_census::tap_on() && mgpu::gpu1::mvec_tap_live() != 0) mgpu::mvec_census::tap_enable_live();
-            if (icl != nullptr && mgpu::mvec_census::tap_on())
+            // [FEEDER] When Feeder owns the guides the tap/census must not also
+            // write the same lane: one role, one writer. No fallback to either.
+            if (!feeder_on)
             {
-                unsigned tw = 0, th = 0, tf = 0; unsigned long long fb = 0, ft = 0;
-                const unsigned long long tap = mgpu::mvec_census::tap_candidate(&tw, &th, &tf, &fb, &ft);
-                static unsigned long long s_tap_said = 0;
-                if (tap != 0)
+                if (!mgpu::mvec_census::tap_on() && mgpu::gpu1::mvec_tap_live() != 0) mgpu::mvec_census::tap_enable_live();
+                if (icl != nullptr && mgpu::mvec_census::tap_on())
                 {
-                    if (s_tap_said != tap)
+                    unsigned tw = 0, th = 0, tf = 0; unsigned long long fb = 0, ft = 0;
+                    const unsigned long long tap = mgpu::mvec_census::tap_candidate(&tw, &th, &tf, &fb, &ft);
+                    static unsigned long long s_tap_said = 0;
+                    if (tap != 0)
                     {
-                        s_tap_said = tap;
-                        char tl[300];
-                        snprintf(tl, sizeof tl,
-                                 "[MGPU][R254] MVEC TAP: feeding the game's target 0x%016llX %ux%u (format %u) to the "
-                                 "producer - bound in %llu of %llu frames so far. Vectors from here on are the game's own.",
-                                 tap, tw, th, tf, fb, ft);
-                        mgpu::diag::info(tl);
+                        if (s_tap_said != tap)
+                        {
+                            s_tap_said = tap;
+                            char tl[300];
+                            snprintf(tl, sizeof tl,
+                                     "[MGPU][R254] MVEC TAP: feeding the game's target 0x%016llX %ux%u (format %u) to the "
+                                     "producer - bound in %llu of %llu frames so far. Vectors from here on are the game's own.",
+                                     tap, tw, th, tf, fb, ft);
+                            mgpu::diag::info(tl);
+                        }
+                        mgpu::dx11producer::on_mvec(
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(icl->get_native())),
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(tap)));
                     }
-                    mgpu::dx11producer::on_mvec(
-                        reinterpret_cast<void *>(static_cast<uintptr_t>(icl->get_native())),
-                        reinterpret_cast<void *>(static_cast<uintptr_t>(tap)));
                 }
             }
             if (res11.handle != 0 && icl != nullptr)
@@ -4034,12 +4079,13 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
             // consumer read "no mvecScale stated" and fell back to the API default (1,1) on a field the
             // stream itself scales by (-1920,-1080). Description only (mv_scale + create flags), src=6,
             // evidence=3 - game_contract_seen() stays false, R311's tap hold and R280's extract keep running.
-            mgpu::gpu1::publish_tap_contract();
+            if (!feeder_on) mgpu::gpu1::publish_tap_contract();
 
             // [CAM-PUB 2026-12-11] P1a's second half: the camera this route identified ([R253][CAM])
             // now reaches the FG feed. No consumer change - the feed already reads
             // calibrator::read_camera_external() after the DLSS-G channel.
             mgpu::mvec_census::publish_camera();
+
         }
         return;
     }

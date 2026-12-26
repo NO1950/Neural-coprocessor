@@ -119,6 +119,10 @@ src/fsr2_profile.cpp          # S3: the FfxProfile selector (FfxProfile=re4|di2;
     # [LUMA-PUB 2026-12-12] the LUMA publisher, step 1: identification only (LumaId=1,
     # read-only). A peer of the five existing publishers; writes nothing yet.
     src/luma_provider.cpp
+    # [FEEDER 2026-12-24] synthetic depth/MV guide provider for no-contract old games
+    # (Feeder-style built-in optical flow + ReShade generic depth; pure guides, no NGX/DLAA).
+    # Off unless Feeder=1 and the strict declared-depth route is explicitly configured.
+    src/feeder_provider.cpp
     # R279: TexCensus=1 instrument (remove with the file pair when done)
     src/tex_census.cpp
     # R280: the virtual velocity target for D3D12 titles without an NGX contract (MVEC_D3D12_LEDGER.md)
@@ -442,4 +446,3 @@ if(MGPU_BUILD_TESTS)
     target_include_directories(mgpu_contract_owner_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_contract_owner_test COMMAND mgpu_contract_owner_test)
 endif()
-

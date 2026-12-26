@@ -388,6 +388,10 @@ void log_summary();
 // Sword 1.0/1.0 matched the ini exactly, Plague 1707/960 explained a visual
 // fault the ini's 1.0 was causing.
 void override_scale(float &sx, float &sy);
+// [PER-FRAME 2026-12-24] Apply a scale that came from the SAME frame's
+// xfg_guide_record (Seal v4 optional half), not from a fresh table read.
+// Keeps R105's one-shot evidence line; zero values are ignored as before.
+void override_scale_values(float &sx, float &sy, float game_sx, float game_sy, unsigned mv_low_res);
 
 // ---- R106: COPY FROM THE EVALUATE CALL, NOT FROM A BARRIER ----
 //
@@ -469,7 +473,21 @@ bool game_fg_active();
 unsigned long long feature_creates();
 unsigned long long feature_releases();
 unsigned long long feature_evaluates();
+// [ARM-PRIME 2026-12-25] Read-only identity diagnostics. CreateFeature records
+// handle -> NGX feature id for scene features in the same bounded slots R300b
+// already uses. latest_scene_evaluate() snapshots the newest scene evaluate
+// (handle/id/game-frame) without publishing any guide or changing any choice.
+struct scene_eval_activity
+{
+    unsigned long long seq = 0ull;
+    unsigned long long handle = 0ull;
+    unsigned long long eval_frame = 0ull;
+    unsigned int feature_id = 0u;
+};
+scene_eval_activity latest_scene_evaluate();
+unsigned int feature_id_of_handle(unsigned long long handle);
 void sync_jitter_state();
+void sync_jitter_state_values(bool have_jitter, bool mv_jittered, float jitter_x, float jitter_y);
 void set_jitter_mode(int mode);
 
 // ---- R180: the scene-latch repair, and its key ----
@@ -487,6 +505,12 @@ unsigned long long latch_refused();
 // The caller writes the key and logs it; this only decides when.
 bool sf_path_should_promote();
 void apply_jitter_offset(void *nr_params, float mvec_scale_x, float mvec_scale_y);
+// [PER-FRAME 2026-12-24] Same jitter delta/state/log as apply_jitter_offset,
+// with the optional values supplied by the caller (this frame's GuideRecord)
+// instead of reading the newest calibrator table. Gate logic is identical.
+void apply_jitter_offset_values(void *nr_params, float mvec_scale_x, float mvec_scale_y,
+                                bool have_jitter, bool mv_jittered,
+                                float jitter_x, float jitter_y);
 
 // ---- R377 (0.5.1 discovery): the doors of the alternative NGX route (alt_ngx_hook.cpp). NgxHook=1 only;
 //      with the key absent none of them is ever called. ----

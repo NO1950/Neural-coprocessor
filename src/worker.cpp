@@ -2073,15 +2073,16 @@ namespace
                 mgpu::gpu1::stream_arm_service();
                 mgpu::gpu1::stream_poll();
                 mgpu::gpu1::stream_arm_service();
-                if (manual_wait_show && mgpu::gpu1::stream_producing())
+                if (manual_wait_show && mgpu::gpu1::stream_output_ready())
                 {
-                    // Fresh arm has a real frame: restore the neural view and
-                    // arm XFG's first-taggable-present enable path.
+                    // [ARM-PRIME 2026-12-25] A complete current-owner guide
+                    // pair has been consumed and one real NR output completed.
+                    // produced_a / a merely sealed frame is NOT this signal.
                     mgpu::gpu1::stream_arm_resume_xfg();
                     set_game_visible(hwnd, false);
                     manual_wait_show = false;
-                    mgpu::diag::info("[MGPU][ARM] fresh arm has a sealed frame: bridge picture restored, XFG left "
-                                     "to enable at its first taggable present.");
+                    mgpu::diag::info("[MGPU][ARM] fresh arm has a complete guide pair and a neural output: "
+                                     "bridge picture restored, XFG left to enable at its first taggable present.");
                 }
                 const long long r440_t_poll = r440_on ? r440_qpc() : 0;
                 const bool r440_gate_ok = mgpu::gpu1::stream_present_gate(mgpu::gpu1::gate_timeout_ms());
@@ -2176,6 +2177,22 @@ namespace
                              "[MGPU][T5] present loop alive: frame %llu thread id 0x%X",
                              (unsigned long long)frame, (unsigned)tid);
                     mgpu::diag::info(line);
+                    // [GPU1MS 2026-12-24] Diagnostics only: the same four GPU 1
+                    // stage averages the MGPU panel shows, so a run with the
+                    // overlay CLOSED can still say where GPU 1 time goes
+                    // (copy/unpack = transport, EVALUATE = NR, out = output).
+                    mgpu::gpu1::ui_state g1{};
+                    mgpu::gpu1::ui_read(g1);
+                    if (g1.gpu1_ts_ok)
+                    {
+                        char gl[320];
+                        snprintf(gl, sizeof gl,
+                                 "[MGPU][GPU1MS] present-loop window n=%llu | copy=%.3f unpack=%.3f "
+                                 "EVALUATE=%.3f out=%.3f ms | passes=%u",
+                                 (unsigned long long)frame, g1.gpu1_copy_ms, g1.gpu1_unpack_ms,
+                                 g1.gpu1_eval_ms, g1.gpu1_out_ms, g1.passes);
+                        mgpu::diag::info(gl);
+                    }
                 }
 
                 // [MP-2 2026-11-27] THE PUMP'S OWN LINE. Without it the census counters cannot speak, and
