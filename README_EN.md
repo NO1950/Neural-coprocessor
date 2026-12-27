@@ -48,6 +48,12 @@ This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default br
 
 > **GTA6 LMB / vodka reminder:** when using MGPU Bridge frame generation, **do not use the launcher's built-in frame limiter — best with no cap at all** (LMB: `lmb.toml` `[display] frame_rate = 0`). A cap decouples frame cadence from the guides and produces ghosting/jelly.
 
+### Utilisation safety margin (important, especially Feeder / frame generation)
+
+- **Game / render GPU (GPU0): keep it below 90%.** Leave headroom with a frame cap / frame limiter, or by lowering graphics load. When GPU0 is saturated, Feeder's optical flow also competes on GPU0: **the source frame rate can drop to about half, and frame-generation quality becomes much worse**.
+- **Neural GPU (GPU1): keep it at 80–90%.** Do not peg it at 100%. When the neural card is saturated, NR and frame generation may not finish within the same source-frame interval; overruns cause **occasional dropped frames and stutter**.
+- **GTA6 LMB / vodka:** do not use the launcher's built-in frame limiter (known to cause ghosting / jelly). Use an in-game / other frame cap or lower graphics load to keep GPU0 below 90%.
+
 ### How to use (three steps)
 
 1. Unzip; choose a preset (`presets\`: CP empty, BO3 feed-camera, Sekiro feed, RE4/FF7 depthtap, GTA6 LMB depthtap).
