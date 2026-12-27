@@ -4,10 +4,12 @@
 //   1. the game's real render device, identified by its DXGI LUID;
 //   2. where each adapter sits in the kernel's PCI address space.
 //
-// Automatic mode accepts the game only when its adapter has a verified PCI
-// address, then selects the only other verified physical NVIDIA adapter.
-// Display wiring, output counts, names, SubSystem ids and video memory do not
-// participate. Unknown is not physical.
+// Automatic mode accepts the game only when its render row has a verified PCI
+// address (adapter.cpp resolves a display-alias row to that address through
+// KMTQAITYPE_ADAPTERADDRESS_RENDER before it reaches this policy), then selects
+// the only other verified physical NVIDIA adapter. Display wiring, output
+// counts, names, SubSystem ids and video memory do not participate. Unknown is
+// not physical.
 //
 // A launcher may opt in to a manual choice. This is deliberately a request
 // passed IN to the policy, not another decision layer inside it. The caller

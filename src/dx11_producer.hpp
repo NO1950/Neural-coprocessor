@@ -23,10 +23,9 @@
 // REAL VECTORS (MVec=3). When the producer is built, the module tells the
 // stream that no real vectors are known yet (R227): an arm that comes before
 // any vectors uses the synthetic field (MVec=1) with a warning, for that run.
-// The game's vectors reach on_mvec from the calibrator's D3D11 evaluate tap
-// (R232) and from the census tap (R254, MVecTap); the first one clears R227
-// (stream_note_real_vectors) and MVec=3 stays as requested. Own Reflex: not
-// wired to the D3D11 device yet; it does not block NR on screen.
+// The game's vectors reach on_mvec from the D3D11 evaluate path (R232), which
+// clears R227 (stream_note_real_vectors); MVec=3 then stays as requested.
+// Own Reflex: not wired to the D3D11 device yet; it does not block NR on screen.
 //
 // GATES. (1) dllmain calls in only from a D3D11 game device/swap chain
 // (get_api() == d3d11); the D3D12 path never reaches this file, and init

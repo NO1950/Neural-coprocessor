@@ -253,8 +253,8 @@ THE TWO LINES THAT ANSWER THIS, in ReShade.log:
 If the GAME line shows 0 of 0, that runtime loaded no effects at all and the
 cause is EffectSearchPaths, not a missing file. If TAP = ABSENT on the GAME
 runtime, the add-on prints an [MGPU][R142] line giving your EffectSearchPaths
-and the folder the tap actually ships in, side by side, and the bridge window
-shows ERROR 204. A BRIDGE runtime line saying TAP = OFF is normal and is not a
+and the folder the tap actually ships in, side by side. A BRIDGE runtime line
+saying TAP = OFF is normal and is not a
 fault.
 
 THREE THINGS THAT ARE NOT IN THIS DOWNLOAD, AND WHY
@@ -379,13 +379,10 @@ MvecFromEval=2 Where the motion vector lane reads the buffer. New in 0.2.2.
       1  the DLSS call from the first frame.
       0  the announced route only. Use this to rule the other one out.
 
-CalibRung=0    How the calibrator finds NVIDIA's entry points. New in 0.2.2.
-
-      0  both routes, in order. The shipped value. Leave it here.
-      1  the import table alone.
-      2  the cached-pointer scan alone.
-    These exist so that a title that faults at startup can be narrowed
-    down without a new build. Calib=0 still turns the whole tap off.
+Calib / CalibRung / CalibProbe are REMOVED (2026-12-27) and are no longer read.
+The old installer that patched import tables or scanned writable data is gone.
+The NGX parameter table is captured only by the inline NGX hook (NgxHook=1),
+always live on every evaluate; there is no mode key and no fallback installer.
 
 SRUpscale=0    DLSS Super Resolution on the second card. OFF by default.
 

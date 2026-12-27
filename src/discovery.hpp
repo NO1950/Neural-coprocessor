@@ -39,8 +39,8 @@ namespace mgpu::discovery
     // DLL_PROCESS_DETACH, before this image goes away: every word holding one
     // of our thunks, in every module of the last scan's list, is put back to
     // the real NvAPI address - the swapped slots and the pointers handed out
-    // by the QueryInterface thunk alike. Same reason as calibrator::uninstall
-    // (R101c): slots aimed at unmapped memory crash the next caller. A thunk
+    // by the QueryInterface thunk alike. Same reason as the retired calibrator
+    // uninstall: slots aimed at unmapped memory crash the next caller. A thunk
     // pointer held only in a register or on a stack cannot be reached.
     void uninstall();
 }

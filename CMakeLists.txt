@@ -29,10 +29,9 @@ add_library(mgpu_bridge SHARED
     # gpu1_context.cpp keeps its rule of holding no ReShade types and is
     # not touched by this feature at all.
     src/probe.cpp
-    # R101: the calibrator. Reads the parameter block the game already hands
-    # DLSS every frame, so acquisition stops being inferred. Self-contained
-    # like probe.cpp - it holds the import-table interception and the reader
-    # and nothing else, so neither gpu1_context nor probe gains a dependency.
+    # R101: NGX parameter-table capture and the shared publisher/owner ledger.
+    # [CALIB-PURGE 2026-12-27] No installer/IAT/data scan: the NGX inline hook
+    # arms the always-live reader; FFX/FSR2/RE/Feeder publish to the same table.
     src/calibrator.cpp
     # R108: the idle screen. Draws with scissored clears only - no shader,
     # no font file, no ImGui - so it renders in exactly the situation where
@@ -71,7 +70,7 @@ add_library(mgpu_bridge SHARED
     src/fg_gpu1.cpp
     src/fg_instr.cpp
     src/depth_src.cpp             # R376: the game's own depth as a lane source (DepthSource; off by default)
-    src/alt_ngx_hook.cpp          # R377: N01950's inline NGX hook as an alternative route (NgxHook; off by default). A stub unless SafetyHook was fetched (below)
+    src/alt_ngx_hook.cpp          # R377: N01950's inline NGX hook, the only NGX table-capture route (NgxHook=1 arms; stub unless SafetyHook was fetched below)
     src/alt_ffx_hook.cpp          # R381: N01950's FidelityFX hook as the FSR contract route (FfxHook; off by default). A stub unless SafetyHook was fetched
     src/alt_fsr2_hook.cpp         # F2 (2026-12-05): the LEGACY FSR2 API anchor (FfxFsr2Hook; off by default, UNTESTED). A stub unless SafetyHook was fetched
     src/aob_scan.cpp              # M3 (2026-12-05): the AOB rung's hex+wildcard scanner (used by alt_fsr2_hook.cpp)
@@ -113,16 +112,15 @@ src/fsr2_profile.cpp          # S3: the FfxProfile selector (FfxProfile=re4|di2;
     # and only ever called from a D3D11 game device; owns a D3D12 device on the
     # game adapter and feeds the existing stream producer. No ReShade type.
     src/dx11_producer.cpp
-    # R253: motion-vector census for D3D11 titles (DX11_CONTRACT_LEDGER.md section 13).
-    # Observe-only, OFF unless MVecCensus=1; registers its own ReShade events.
-    src/mvec_census.cpp
     # [LUMA-PUB 2026-12-12] the LUMA publisher, step 1: identification only (LumaId=1,
     # read-only). A peer of the five existing publishers; writes nothing yet.
     src/luma_provider.cpp
-    # R279: TexCensus=1 instrument (remove with the file pair when done)
-    src/tex_census.cpp
-    # R280: the virtual velocity target for D3D12 titles without an NGX contract (MVEC_D3D12_LEDGER.md)
-    src/mvec_extract.cpp
+    # [FEEDER 2026-12-24] synthetic depth/MV guide provider for no-contract old games
+    # (Feeder-style built-in optical flow + ReShade generic depth; pure guides, no NGX/DLAA).
+    # Off unless Feeder=1 and the strict declared-depth route is explicitly configured.
+    src/feeder_provider.cpp
+    # FeederObserve=1: read-only 1x1 Global + DepthOK telemetry; no guide/table writes.
+    src/feeder_observe.cpp
     # PanelOverPicture (N01950): the live panel over the neural frame. OFF unless
     # PanelOverPicture=1; registers its own ReShade event only then.
     src/live_panel.cpp
@@ -441,5 +439,9 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_contract_owner_test tests/contract_owner_test.cpp)
     target_include_directories(mgpu_contract_owner_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_contract_owner_test COMMAND mgpu_contract_owner_test)
+    # Feeder observation decoder/range checks, CPU only (the D3D11 staging path
+    # is exercised by its opt-in live run; this covers half decode and alarms).
+    add_executable(mgpu_feeder_observe_test tests/feeder_observe_test.cpp)
+    target_include_directories(mgpu_feeder_observe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_feeder_observe_test COMMAND mgpu_feeder_observe_test)
 endif()
-

@@ -242,9 +242,9 @@ std::atomic<bool> g_said_check[mgpu::altffx::dc_count];
 // [F1b 2026-12-08] THE INJECTION IS BOUNDED. `FfxDescTest=1` used to refuse EVERY upscale frame, so a test
 // arm did not merely show the alarm - it turned the session into a title that never publishes a contract.
 // That is not a neutral state: `vectors_contract()` answers "no contract", which several modules read as a
-// property of the TITLE, and on 2026-12-07 23:30 that is exactly how MVecLearned=99 got written into
-// mgpu.ini (the next four launches then armed the vector lane synthetic 30-38 s before the title's own FSR
-// context existed, and the frame generator never got a vector). The test now refuses the first
+// property of the TITLE, and on 2026-12-07 23:30 that is exactly how a bogus learned MVecScale value got
+// written into mgpu.ini (the next four launches then armed the vector lane synthetic 30-38 s before the
+// title's own FSR context existed, and the frame generator never got a vector). The test now refuses the first
 // `FfxDescTestCount` upscale frames (default 1) and passes every later one: the alarm is still seen
 // (METHOD rule 1) and the session stays an ordinary contract title.
 std::atomic<unsigned> g_desc_test_left{0u};   // frames still to refuse; 0 = not injecting
@@ -394,8 +394,8 @@ read_result read_up(const void *src, up_fields &f)
 // seen it fire, a quiet `desc-bad=0` is indistinguishable from a guard that never ran (METHOD rule 1).
 // [F1b 2026-12-08] HOW MANY, AND WHY NOT "ALL". The first version refused every frame of the session. That
 // made the alarm visible and simultaneously made the session a title with no contract - which other modules
-// then measured as a fact about the title (23:30 KCD2 wrote MVecLearned=99 out of exactly that state; see
-// g_desc_test_left's note). The count is `FfxDescTestCount` (default 1, once per process), so a test run
+// then measured as a fact about the title (23:30 KCD2 wrote a bogus learned MVecScale value out of exactly
+// that state; see g_desc_test_left's note). The count is `FfxDescTestCount` (default 1, once per process), so a test run
 // still prints `check=injected`, and every frame after the budget publishes normally.
 //
 // The nine checks, their ids and their names live in ffx_desc_guard.hpp, so they can be - and are - proven
@@ -797,7 +797,7 @@ void on_upscale(const up_fields &f)
         t.auto_exposure = (cf & UP_AUTO_EXPOSURE) ? 1u : 0u;
         t.have |= mgpu::calibrator::KEY_FLAGS;
     }
-    if (!mgpu::calibrator::publish_external(t)) return;   // Calib=0: no table in this session
+    if (!mgpu::calibrator::publish_external(t)) return;   // publish into the shared table/owner ledger
     g_expect_captures = scene_caps();
     g_n_published.fetch_add(1ull, std::memory_order_relaxed);
     g_last_up_dispatch.store(g_n_dispatch.load(std::memory_order_relaxed), std::memory_order_relaxed);   // [N1-a] "how long ago"
@@ -806,7 +806,7 @@ void on_upscale(const up_fields &f)
     //
     // Publishing the table was not enough, and this run proved it: the FSR upscale call declared
     // mvec=0x13da60ed00 every frame ([R381]), the table carried it, and the lane still copied
-    // 0x14216317e0 - the census/barrier pick - because the only thing that rewrites TRANSPORT SOURCE
+    // 0x14216317e0 - the barrier-route pick - because the only thing that rewrites TRANSPORT SOURCE
     // from a contract is R103, and R103 lives on the NGX/Streamline route. On a title whose upscaler is
     // FSR there is no NGX upscale evaluate, so nothing ever pointed the lane at the declared handle and
     // [R139b] read SAME=no for the whole run. This is the FSR equivalent of that rewrite: the same

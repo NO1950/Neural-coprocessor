@@ -1,6 +1,7 @@
 // MGPU Bridge - R377 (0.5.1 discovery): the alternative NGX route. See alt_ngx_hook.hpp.
 // Method and original code: N01950 (ngx_hook.cpp of the PR "non-native frame generation").
 #include <windows.h>
+#include <d3d11.h>
 #include <d3d12.h>
 #include <intrin.h>
 #include <atomic>
@@ -29,7 +30,10 @@ namespace
 {
 std::atomic<bool> g_want{false};
 std::atomic<bool> g_live{false};
-int g_packed = 0;
+std::atomic<bool> g_busy{false};
+std::atomic<unsigned long long> g_last_scan_ms{0};
+std::atomic<int> g_tries{0};
+thread_local bool t_own_as_game = false;
 
 bool key_is_one()
 {
@@ -57,20 +61,43 @@ bool key_is_one()
 }
 
 #if defined(MGPU_ALT_HOOKS)
-using pf_create = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D12GraphicsCommandList *, NVSDK_NGX_Feature,
-                                                  NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);
-using pf_eval = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D12GraphicsCommandList *, const NVSDK_NGX_Handle *,
-                                                const NVSDK_NGX_Parameter *, void *);
+// [NGX-TABLE 2026-12-27] The D3D11 and D3D12 entry points are separate
+// exports with the same logical shape; _C is the SDK's alternate Evaluate
+// signature (same ABI pointers, only the callback typedef differs), present
+// only in some runtimes. We hook Create/Evaluate/Release and optional _C.
+using pf_create12 = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D12GraphicsCommandList *, NVSDK_NGX_Feature,
+                                                    NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);
+using pf_eval12 = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D12GraphicsCommandList *, const NVSDK_NGX_Handle *,
+                                                  const NVSDK_NGX_Parameter *, void *);
+using pf_create11 = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D11DeviceContext *, NVSDK_NGX_Feature,
+                                                    NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);
+using pf_eval11 = NVSDK_NGX_Result (NVSDK_CONV *)(ID3D11DeviceContext *, const NVSDK_NGX_Handle *,
+                                                  const NVSDK_NGX_Parameter *, void *);
 using pf_release = NVSDK_NGX_Result (NVSDK_CONV *)(NVSDK_NGX_Handle *);
 
-safetyhook::InlineHook g_h_create{};
-safetyhook::InlineHook g_h_eval{};
-safetyhook::InlineHook g_h_release{};
-// What a detour calls for "the real function": the trampoline of a patched entry, or the entry itself when
-// that entry was not patched. Written before the hooks are enabled, never after.
-pf_create  g_t_create = nullptr;
-pf_eval    g_t_eval = nullptr;
-pf_release g_t_release = nullptr;
+// One row per official app-side NGX module, plus the driver core as fallback.
+// _nvngx.dll is last: the game usually calls the app-level nvngx_dlss*.dll
+// exports; a process may load several rows and every loaded row is hooked.
+constexpr int kMaxModules = 5;
+const wchar_t *const kWNames[kMaxModules] = {
+    L"nvngx_dlss.dll", L"nvngx_dlssg.dll", L"nvngx_dlssd.dll", L"nvngx.dll", L"_nvngx.dll"};
+const char *const kNames[kMaxModules] = {
+    "nvngx_dlss.dll", "nvngx_dlssg.dll", "nvngx_dlssd.dll", "nvngx.dll", "_nvngx.dll"};
+
+enum
+{
+    K_CREATE12 = 0, K_EVAL12, K_EVALC12, K_RELEASE12,
+    K_CREATE11, K_EVAL11, K_EVALC11, K_RELEASE11, K_COUNT
+};
+struct module_slot
+{
+    safetyhook::InlineHook h[K_COUNT];
+    void *addr[K_COUNT] = {};
+    void *tramp[K_COUNT] = {};
+    bool installed = false;
+    bool missing_said = false;
+};
+module_slot g_slots[kMaxModules];
 
 uintptr_t g_self_lo = 0, g_self_hi = 0;   // the bridge's own image: its NGX calls are not the game's
 // [ARM 2026-12-06] ONE EXCEPTION, AND IT IS THE WHOLE POINT OF THIS ARM.
@@ -79,11 +106,10 @@ uintptr_t g_self_lo = 0, g_self_hi = 0;   // the bridge's own image: its NGX cal
 // makes on the GAME's device with the GAME's four resources: that call is indistinguishable from a native
 // title's, and the capture (table + R106 vectors + R376 depth) is written for exactly it. Set around that one
 // call in fsr2_dlss.cpp; cleared immediately after. Thread-local: the detour runs on the caller's thread.
-thread_local bool t_own_as_game = false;
-std::atomic<bool> g_busy{false};
-std::atomic<int> g_tries{0};
+thread_local int t_in_original = 0;   // a hooked original is already on this thread's stack: pass nested calls through
 
 std::atomic<unsigned long long> g_n_create{0}, g_n_eval{0}, g_n_release{0}, g_n_own{0}, g_n_late_latch{0};
+std::atomic<unsigned long long> g_n_eval12{0}, g_n_eval11{0}, g_n_evalc{0};
 
 // Features whose CREATE went through the hook (N01950's registry). A handle that is not here was created
 // before the hook was live; only such a handle is a candidate for the late latch below.
@@ -121,80 +147,256 @@ inline bool own_call(void *ret)
     return ra >= g_self_lo && ra < g_self_hi;
 }
 
-NVSDK_NGX_Result NVSDK_CONV det_create(ID3D12GraphicsCommandList *cmd, NVSDK_NGX_Feature id,
-                                       NVSDK_NGX_Parameter *params, NVSDK_NGX_Handle **out)
+struct nested_guard
 {
-    if (own_call(_ReturnAddress()))
+    nested_guard() { ++t_in_original; }
+    ~nested_guard() { --t_in_original; }
+};
+
+// One detour borrows the exact trampoline of its own (module, export) slot for
+// the calibrator's forward call. This is what allows several NGX modules to be
+// hooked at once: a process-wide "the real EvaluateFeature" would send module
+// B's call into module A's trampoline.
+struct originals_guard
+{
+    explicit originals_guard(int slot, bool is11, void *eval_override)
     {
-        g_n_own.fetch_add(1ull, std::memory_order_relaxed);
-        return g_t_create(cmd, id, params, out);
+        module_slot &s = g_slots[slot];
+        mgpu::calibrator::external_originals o{
+            s.tramp[K_CREATE12], s.tramp[K_EVAL12], s.tramp[K_RELEASE12],
+            s.tramp[K_CREATE11], s.tramp[K_EVAL11], s.tramp[K_RELEASE11]};
+        if (eval_override != nullptr)
+        {
+            if (is11) o.evaluate11 = eval_override;
+            else o.evaluate12 = eval_override;
+        }
+        mgpu::calibrator::external_use_originals(o);
+        ++t_in_original;
+    }
+    ~originals_guard()
+    {
+        mgpu::calibrator::external_clear_originals();
+        --t_in_original;
+    }
+};
+
+void consider_late_latch(const NVSDK_NGX_Handle *h, const NVSDK_NGX_Parameter *p)
+{
+    const unsigned long long hv = (unsigned long long)(uintptr_t)h;
+    if (p == nullptr || hv == 0ull || reg_has(hv) || mgpu::calibrator::external_scene_known(hv)) return;
+    NVSDK_NGX_Parameter *q = const_cast<NVSDK_NGX_Parameter *>(p);
+    void *pr = nullptr;
+    const bool is_fg = q->Get("DLSSG.Backbuffer", &pr) == NVSDK_NGX_Result_Success;
+    pr = nullptr;
+    const bool has_depth = q->Get(NVSDK_NGX_Parameter_Depth, &pr) == NVSDK_NGX_Result_Success && pr != nullptr;
+    pr = nullptr;
+    const bool has_mv = q->Get(NVSDK_NGX_Parameter_MotionVectors, &pr) == NVSDK_NGX_Result_Success && pr != nullptr;
+    if (is_fg || (!has_depth && !has_mv)) return;
+    mgpu::calibrator::external_note_scene(hv);
+    if (g_n_late_latch.fetch_add(1ull, std::memory_order_relaxed) == 0ull)
+    {
+        char l[300];
+        snprintf(l, sizeof l, "[MGPU][R377] late latch: feature 0x%llx was created before the hook was live; its "
+                 "evaluate carries %s%s and is not frame generation, so it is taken as the scene feature.",
+                 hv, has_depth ? "depth " : "", has_mv ? "vectors" : "");
+        mgpu::diag::info(l);
+    }
+}
+
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_create12(ID3D12GraphicsCommandList *cmd, NVSDK_NGX_Feature id,
+                                         NVSDK_NGX_Parameter *params, NVSDK_NGX_Handle **out)
+{
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
+    {
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_create12>(g_slots[S].tramp[K_CREATE12])(cmd, id, params, out);
     }
     g_n_create.fetch_add(1ull, std::memory_order_relaxed);
-    const NVSDK_NGX_Result r = (NVSDK_NGX_Result)mgpu::calibrator::external_create((void *)cmd, (int)id, (void *)params, (void **)out);
+    originals_guard og(S, false, nullptr);
+    const NVSDK_NGX_Result r = (NVSDK_NGX_Result)mgpu::calibrator::external_create((void *)cmd, (int)id,
+                                                                                   (void *)params, (void **)out);
     if (r == NVSDK_NGX_Result_Success && out != nullptr && *out != nullptr)
         reg_add((unsigned long long)(uintptr_t)*out);
     return r;
 }
 
-NVSDK_NGX_Result NVSDK_CONV det_eval(ID3D12GraphicsCommandList *cmd, const NVSDK_NGX_Handle *h,
-                                     const NVSDK_NGX_Parameter *p, void *cb)
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_eval12(ID3D12GraphicsCommandList *cmd, const NVSDK_NGX_Handle *h,
+                                       const NVSDK_NGX_Parameter *p, void *cb)
 {
-    if (own_call(_ReturnAddress()))
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
     {
-        g_n_own.fetch_add(1ull, std::memory_order_relaxed);
-        return g_t_eval(cmd, h, p, cb);
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_eval12>(g_slots[S].tramp[K_EVAL12])(cmd, h, p, cb);
     }
     g_n_eval.fetch_add(1ull, std::memory_order_relaxed);
-    const unsigned long long hv = (unsigned long long)(uintptr_t)h;
-    // N01950's late latch: a feature created BEFORE the hook was live never passed the create, so the calibrator
-    // does not know it. If its block carries depth or vectors and is not the frame generator's, it is a scene
-    // feature: latch it, so the calibrator's own rules (copy only from an identified handle) can apply.
-    if (p != nullptr && hv != 0ull && !reg_has(hv) && !mgpu::calibrator::external_scene_known(hv))
-    {
-        NVSDK_NGX_Parameter *q = const_cast<NVSDK_NGX_Parameter *>(p);
-        ID3D12Resource *pr = nullptr;
-        const bool is_fg = q->Get("DLSSG.Backbuffer", &pr) == NVSDK_NGX_Result_Success;
-        pr = nullptr;
-        const bool has_depth = q->Get(NVSDK_NGX_Parameter_Depth, &pr) == NVSDK_NGX_Result_Success && pr != nullptr;
-        pr = nullptr;
-        const bool has_mv = q->Get(NVSDK_NGX_Parameter_MotionVectors, &pr) == NVSDK_NGX_Result_Success && pr != nullptr;
-        if (!is_fg && (has_depth || has_mv))
-        {
-            mgpu::calibrator::external_note_scene(hv);
-            if (g_n_late_latch.fetch_add(1ull, std::memory_order_relaxed) == 0ull)
-            {
-                char l[300];
-                snprintf(l, sizeof l, "[MGPU][R377] late latch: feature 0x%llx was created before the hook was live; its "
-                         "evaluate carries %s%s and is not frame generation, so it is taken as the scene feature.",
-                         hv, has_depth ? "depth " : "", has_mv ? "vectors" : "");
-                mgpu::diag::info(l);
-            }
-        }
-    }
+    g_n_eval12.fetch_add(1ull, std::memory_order_relaxed);
+    consider_late_latch(h, p);
+    originals_guard og(S, false, g_slots[S].tramp[K_EVAL12]);
     return (NVSDK_NGX_Result)mgpu::calibrator::external_evaluate((void *)cmd, (const void *)h, (const void *)p, cb);
 }
 
-NVSDK_NGX_Result NVSDK_CONV det_release(NVSDK_NGX_Handle *h)
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_evalc12(ID3D12GraphicsCommandList *cmd, const NVSDK_NGX_Handle *h,
+                                        const NVSDK_NGX_Parameter *p, void *cb)
 {
-    if (own_call(_ReturnAddress()))
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
     {
-        g_n_own.fetch_add(1ull, std::memory_order_relaxed);
-        return g_t_release(h);
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_eval12>(g_slots[S].tramp[K_EVALC12])(cmd, h, p, cb);
+    }
+    g_n_eval.fetch_add(1ull, std::memory_order_relaxed);
+    g_n_evalc.fetch_add(1ull, std::memory_order_relaxed);
+    consider_late_latch(h, p);
+    originals_guard og(S, false, g_slots[S].tramp[K_EVALC12]);
+    return (NVSDK_NGX_Result)mgpu::calibrator::external_evaluate((void *)cmd, (const void *)h, (const void *)p, cb);
+}
+
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_release12(NVSDK_NGX_Handle *h)
+{
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
+    {
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_release>(g_slots[S].tramp[K_RELEASE12])(h);
     }
     g_n_release.fetch_add(1ull, std::memory_order_relaxed);
     reg_del((unsigned long long)(uintptr_t)h);
+    originals_guard og(S, false, nullptr);
     return (NVSDK_NGX_Result)mgpu::calibrator::external_release((void *)h);
+}
+
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_create11(ID3D11DeviceContext *ctx, NVSDK_NGX_Feature id,
+                                         NVSDK_NGX_Parameter *params, NVSDK_NGX_Handle **out)
+{
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
+    {
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_create11>(g_slots[S].tramp[K_CREATE11])(ctx, id, params, out);
+    }
+    g_n_create.fetch_add(1ull, std::memory_order_relaxed);
+    originals_guard og(S, true, nullptr);
+    const NVSDK_NGX_Result r = (NVSDK_NGX_Result)mgpu::calibrator::external_create11((void *)ctx, (int)id,
+                                                                                     (void *)params, (void **)out);
+    if (r == NVSDK_NGX_Result_Success && out != nullptr && *out != nullptr)
+        reg_add((unsigned long long)(uintptr_t)*out);
+    return r;
+}
+
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_eval11(ID3D11DeviceContext *ctx, const NVSDK_NGX_Handle *h,
+                                       const NVSDK_NGX_Parameter *p, void *cb)
+{
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
+    {
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_eval11>(g_slots[S].tramp[K_EVAL11])(ctx, h, p, cb);
+    }
+    g_n_eval.fetch_add(1ull, std::memory_order_relaxed);
+    g_n_eval11.fetch_add(1ull, std::memory_order_relaxed);
+    consider_late_latch(h, p);
+    originals_guard og(S, true, g_slots[S].tramp[K_EVAL11]);
+    return (NVSDK_NGX_Result)mgpu::calibrator::external_evaluate11((void *)ctx, (const void *)h, (const void *)p, cb);
+}
+
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_evalc11(ID3D11DeviceContext *ctx, const NVSDK_NGX_Handle *h,
+                                        const NVSDK_NGX_Parameter *p, void *cb)
+{
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
+    {
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_eval11>(g_slots[S].tramp[K_EVALC11])(ctx, h, p, cb);
+    }
+    g_n_eval.fetch_add(1ull, std::memory_order_relaxed);
+    g_n_evalc.fetch_add(1ull, std::memory_order_relaxed);
+    consider_late_latch(h, p);
+    originals_guard og(S, true, g_slots[S].tramp[K_EVALC11]);
+    return (NVSDK_NGX_Result)mgpu::calibrator::external_evaluate11((void *)ctx, (const void *)h, (const void *)p, cb);
+}
+
+template<int S>
+NVSDK_NGX_Result NVSDK_CONV det_release11(NVSDK_NGX_Handle *h)
+{
+    if (t_in_original > 0 || own_call(_ReturnAddress()))
+    {
+        if (t_in_original == 0) g_n_own.fetch_add(1ull, std::memory_order_relaxed);
+        nested_guard ng;
+        return reinterpret_cast<pf_release>(g_slots[S].tramp[K_RELEASE11])(h);
+    }
+    g_n_release.fetch_add(1ull, std::memory_order_relaxed);
+    reg_del((unsigned long long)(uintptr_t)h);
+    originals_guard og(S, true, nullptr);
+    return (NVSDK_NGX_Result)mgpu::calibrator::external_release11((void *)h);
+}
+
+struct det_table_t { void *f[kMaxModules][K_COUNT]; };
+template<int S> void fill_det(det_table_t &t)
+{
+    t.f[S][K_CREATE12] = (void *)&det_create12<S>;
+    t.f[S][K_EVAL12] = (void *)&det_eval12<S>;
+    t.f[S][K_EVALC12] = (void *)&det_evalc12<S>;
+    t.f[S][K_RELEASE12] = (void *)&det_release12<S>;
+    t.f[S][K_CREATE11] = (void *)&det_create11<S>;
+    t.f[S][K_EVAL11] = (void *)&det_eval11<S>;
+    t.f[S][K_EVALC11] = (void *)&det_evalc11<S>;
+    t.f[S][K_RELEASE11] = (void *)&det_release11<S>;
+    if constexpr (S + 1 < kMaxModules) fill_det<S + 1>(t);
+}
+const det_table_t &det_table()
+{
+    static const det_table_t t = [] { det_table_t x{}; fill_det<0>(x); return x; }();
+    return t;
+}
+
+bool address_patched(void *addr)
+{
+    for (int i = 0; i < kMaxModules; ++i)
+        for (int k = 0; k < K_COUNT; ++k)
+            if (g_slots[i].addr[k] == addr && addr != nullptr) return true;
+    return false;
+}
+
+template<class PF>
+bool hook_one(int slot, int kind, void *addr)
+{
+    if (addr == nullptr || address_patched(addr)) return false;
+    auto h = safetyhook::InlineHook::create(addr, det_table().f[slot][kind], safetyhook::InlineHook::StartDisabled);
+    if (!h) return false;
+    g_slots[slot].h[kind] = std::move(*h);
+    g_slots[slot].addr[kind] = addr;
+    g_slots[slot].tramp[kind] = (void *)g_slots[slot].h[kind].original<PF>();
+    return true;
+}
+
+void reset_all_hooks()
+{
+    for (int i = 0; i < kMaxModules; ++i)
+    {
+        for (int k = 0; k < K_COUNT; ++k) g_slots[i].h[k].reset();
+        for (int k = 0; k < K_COUNT; ++k) { g_slots[i].addr[k] = nullptr; g_slots[i].tramp[k] = nullptr; }
+        g_slots[i].installed = false;
+    }
 }
 
 void refuse(const char *why)
 {
-    g_h_create.reset(); g_h_eval.reset(); g_h_release.reset();
+    reset_all_hooks();
     g_want.store(false, std::memory_order_release);   // stops the per-present attempts
-    char l[520];
-    snprintf(l, sizeof l, "[MGPU][R377] NgxHook=1 REFUSED: %s. _nvngx.dll is as it was. NO NGX ROUTE IS ACTIVE in this "
-             "session: NgxHook=1 asks for the calibrator's own install not to run, so it has not run and will not. "
-             "The game's DLSS table, the copy of the vectors at the evaluate and DepthSource=1 are not available. "
-             "Remove NgxHook from mgpu.ini to use the calibrator.", why);
+    char l[620];
+    snprintf(l, sizeof l, "[MGPU][R377] NgxHook=1 REFUSED: %s. All NGX modules are as they were. NO NGX ROUTE IS ACTIVE "
+             "in this session. The old calibrator installer is removed, so there is no fallback route. "
+             "The game's DLSS table, the evaluate-time vector copy and DepthSource=1 are not available until "
+             "the inline hook can be installed. Check the SafetyHook build and module/export availability.", why);
     mgpu::diag::error(l);
 }
 #endif   // MGPU_ALT_HOOKS
@@ -204,27 +406,21 @@ void refuse(const char *why)
 void set_own_as_game(bool on) { t_own_as_game = on; }
 
 bool wanted() { return g_want.load(std::memory_order_relaxed); }
-bool pending() { return g_want.load(std::memory_order_relaxed) && !g_live.load(std::memory_order_relaxed); }
+// [NGX-TABLE] ngx modules load at multiple times (DLSS enable, RR/FG later);
+// keep the periodic scan alive after the first module is live.
+bool pending() { return g_want.load(std::memory_order_relaxed); }
 
-void init(int calib_packed)
+void init()
 {
-    g_packed = calib_packed;
     if (!key_is_one()) return;
 #if defined(MGPU_ALT_HOOKS)
-    if ((calib_packed & 0xFF) == 0)
-    {   // R382: N01950's own instruction for this route is "when enabled, use Calib=0" (PR text, section 3): Calib=0
-        // there means "no install rungs". The rungs never run on this route anyway, so the capture is armed live (2).
-        g_packed = (calib_packed & ~0xFF) | 2;
-        mgpu::diag::info("[MGPU][R377] NgxHook=1 with Calib=0: Calib=0 keeps the calibrator's own install off, which this route "
-                         "does in any case. The capture itself is armed (live), fed by the hook.");
-    }
     static const int anchor = 0;
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(&anchor), &self) || self == nullptr)
     {
         mgpu::diag::error("[MGPU][R377] NgxHook=1: the bridge's own image could not be found, so its own NGX calls could "
-                          "not be told from the game's. Nothing is installed; the calibrator installs as usual.");
+                          "not be told from the game's. Nothing is installed; no table capture exists in this session.");
         return;
     }
     const unsigned char *base = reinterpret_cast<const unsigned char *>(self);
@@ -233,90 +429,156 @@ void init(int calib_packed)
     g_self_lo = reinterpret_cast<uintptr_t>(base);
     g_self_hi = g_self_lo + nt->OptionalHeader.SizeOfImage;
     g_want.store(true, std::memory_order_release);
-    mgpu::diag::info("[MGPU][R377] NgxHook=1: the alternative NGX route (N01950's inline hook on three exports of "
-                     "_nvngx.dll). The calibrator's import-table swap and data scan do NOT run in this session. "
-                     "The hook installs when _nvngx.dll is loaded; until then one check per present.");
+    mgpu::diag::info("[MGPU][R377] NgxHook=1: the alternative NGX route is ON. Candidate module table: "
+                     "nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll, nvngx.dll, _nvngx.dll; per module hook "
+                     "D3D12+D3D11 CreateFeature/EvaluateFeature/ReleaseFeature, plus EvaluateFeature_C if exported. "
+                     "The legacy calibrator installer is removed; table capture is always-live and fed only by these "
+                     "detours. One scan per second until wanted modules are found; later modules are picked up too.");
     try_install();
 #else
-    mgpu::diag::warn("[MGPU][R377] NgxHook=1 is in mgpu.ini but THIS BUILD DOES NOT CARRY the alternative route "
-                     "(SafetyHook was not fetched when the build was configured). The key is ignored; the calibrator "
-                     "installs as usual.");
+    mgpu::diag::warn("[MGPU][R377] NgxHook=1 is in mgpu.ini but THIS BUILD DOES NOT CARRY the inline NGX route "
+                     "(SafetyHook was not fetched when the build was configured). The key is ignored; the old "
+                     "calibrator installer is removed, so NO NGX table capture exists in this session.");
 #endif
 }
 
 void try_install()
 {
 #if defined(MGPU_ALT_HOOKS)
-    if (!pending()) return;
+    if (!g_want.load(std::memory_order_relaxed)) return;
+    const ULONGLONG now = GetTickCount64();
+    unsigned long long prev = g_last_scan_ms.load(std::memory_order_relaxed);
+    if (prev != 0ull && now - prev < 1000ull) return;
+    if (!g_last_scan_ms.compare_exchange_strong(prev, (unsigned long long)now, std::memory_order_relaxed)) return;
     if (g_busy.exchange(true, std::memory_order_acquire)) return;
     struct unbusy { ~unbusy() { g_busy.store(false, std::memory_order_release); } } ub;
 
-    HMODULE core = GetModuleHandleW(L"_nvngx.dll");
-    if (core == nullptr)
+    bool found_any = false;
+    for (int s = 0; s < kMaxModules; ++s)
     {
-        if (g_tries.fetch_add(1, std::memory_order_relaxed) == 0)
-            mgpu::diag::info("[MGPU][R377] _nvngx.dll is not loaded yet - it loads with the game's DLSS. Checked again "
-                             "on every present until it is there. Said once.");
-        return;
-    }
-    void *e_create = reinterpret_cast<void *>(GetProcAddress(core, "NVSDK_NGX_D3D12_CreateFeature"));
-    void *e_eval = reinterpret_cast<void *>(GetProcAddress(core, "NVSDK_NGX_D3D12_EvaluateFeature"));
-    void *e_release = reinterpret_cast<void *>(GetProcAddress(core, "NVSDK_NGX_D3D12_ReleaseFeature"));
-    if (e_eval == nullptr) { refuse("_nvngx.dll exports no NVSDK_NGX_D3D12_EvaluateFeature"); return; }
+        if (g_slots[s].installed) continue;
+        HMODULE hm = GetModuleHandleW(kWNames[s]);
+        if (hm == nullptr) continue;
+        found_any = true;
 
-    // Created DISABLED: the entries are patched only by enable(), after the calibrator has the trampolines.
-    auto he = safetyhook::InlineHook::create(e_eval, reinterpret_cast<void *>(&det_eval), safetyhook::InlineHook::StartDisabled);
-    if (!he) { refuse("SafetyHook could not build a trampoline for EvaluateFeature"); return; }
-    g_h_eval = std::move(*he);
-    if (e_create != nullptr)
-    {
-        auto hc = safetyhook::InlineHook::create(e_create, reinterpret_cast<void *>(&det_create), safetyhook::InlineHook::StartDisabled);
-        if (hc) g_h_create = std::move(*hc);
-    }
-    if (e_release != nullptr)
-    {
-        auto hr = safetyhook::InlineHook::create(e_release, reinterpret_cast<void *>(&det_release), safetyhook::InlineHook::StartDisabled);
-        if (hr) g_h_release = std::move(*hr);
-    }
-    g_t_eval = g_h_eval.original<pf_eval>();
-    g_t_create = g_h_create ? g_h_create.original<pf_create>() : reinterpret_cast<pf_create>(e_create);
-    g_t_release = g_h_release ? g_h_release.original<pf_release>() : reinterpret_cast<pf_release>(e_release);
+        // CreateFeature / EvaluateFeature / EvaluateFeature_C / ReleaseFeature for D3D12 and D3D11.
+        void *addr[K_COUNT] = {};
+        addr[K_CREATE12] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D12_CreateFeature");
+        addr[K_EVAL12] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D12_EvaluateFeature");
+        addr[K_EVALC12] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D12_EvaluateFeature_C");
+        addr[K_RELEASE12] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D12_ReleaseFeature");
+        addr[K_CREATE11] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D11_CreateFeature");
+        addr[K_EVAL11] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D11_EvaluateFeature");
+        addr[K_EVALC11] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D11_EvaluateFeature_C");
+        addr[K_RELEASE11] = (void *)GetProcAddress(hm, "NVSDK_NGX_D3D11_ReleaseFeature");
+        const bool has_eval = addr[K_EVAL12] || addr[K_EVALC12] || addr[K_EVAL11] || addr[K_EVALC11];
+        if (!has_eval)
+        {
+            if (!g_slots[s].missing_said)
+            {
+                g_slots[s].missing_said = true;
+                char l[300];
+                snprintf(l, sizeof l, "[MGPU][R377] %s is loaded but exports no supported D3D11/D3D12 NGX EvaluateFeature; skipped.", kNames[s]);
+                mgpu::diag::info(l);
+            }
+            continue;
+        }
 
-    if (!mgpu::calibrator::arm_external(g_packed, reinterpret_cast<void *>(g_t_create), reinterpret_cast<void *>(g_t_eval),
-                                        reinterpret_cast<void *>(g_t_release)))
-    {
-        refuse("the calibrator was already installed by its own route, or Calib=0");
-        return;
+        bool made = false;
+        made |= hook_one<pf_create12>(s, K_CREATE12, addr[K_CREATE12]);
+        made |= hook_one<pf_eval12>(s, K_EVAL12, addr[K_EVAL12]);
+        made |= hook_one<pf_eval12>(s, K_EVALC12, addr[K_EVALC12]);
+        made |= hook_one<pf_release>(s, K_RELEASE12, addr[K_RELEASE12]);
+        made |= hook_one<pf_create11>(s, K_CREATE11, addr[K_CREATE11]);
+        made |= hook_one<pf_eval11>(s, K_EVAL11, addr[K_EVAL11]);
+        made |= hook_one<pf_eval11>(s, K_EVALC11, addr[K_EVALC11]);
+        made |= hook_one<pf_release>(s, K_RELEASE11, addr[K_RELEASE11]);
+
+        const bool aliases_only = !made && (address_patched(addr[K_EVAL12]) || address_patched(addr[K_EVALC12]) ||
+                                           address_patched(addr[K_EVAL11]) || address_patched(addr[K_EVALC11]));
+        if (!made && !aliases_only)
+        {
+            char l[340];
+            snprintf(l, sizeof l, "[MGPU][R377] %s exports NGX EvaluateFeature but SafetyHook could not build any trampoline "
+                     "for it; will retry on the next scan.", kNames[s]);
+            mgpu::diag::warn(l);
+            continue;
+        }
+        if (!made) { g_slots[s].installed = true; continue; }   // all entry addresses are aliases of an already-hooked slot
+
+        // The calibrator is armed only after the trampolines exist, and before any hook is enabled.
+        const bool have_eval_tramp = g_slots[s].tramp[K_EVAL12] || g_slots[s].tramp[K_EVALC12] ||
+                                     g_slots[s].tramp[K_EVAL11] || g_slots[s].tramp[K_EVALC11];
+        if (!have_eval_tramp)
+        {
+            char l[340];
+            snprintf(l, sizeof l, "[MGPU][R377] %s: optional exports were prepared, but no EvaluateFeature trampoline "
+                     "exists yet; the calibrator is not armed and the scan will retry.", kNames[s]);
+            mgpu::diag::warn(l);
+            continue;
+        }
+        if (!mgpu::calibrator::arm_external(g_slots[s].tramp[K_CREATE12], g_slots[s].tramp[K_EVAL12], g_slots[s].tramp[K_RELEASE12],
+                                            g_slots[s].tramp[K_CREATE11], g_slots[s].tramp[K_EVAL11], g_slots[s].tramp[K_RELEASE11]))
+        {
+            refuse("no Evaluate trampoline was available for the always-live table capture");
+            return;
+        }
+
+        bool ok[K_COUNT] = {};
+        for (int k = 0; k < K_COUNT; ++k)
+        {
+            if (!g_slots[s].h[k]) continue;
+            ok[k] = g_slots[s].h[k].enable().has_value();
+            if (!ok[k])
+            {
+                char wl[300];
+                snprintf(wl, sizeof wl, "[MGPU][R377] %s: an NGX export hook could not be enabled; continuing with the rest.", kNames[s]);
+                mgpu::diag::warn(wl);
+            }
+        }
+        const bool live_e = ok[K_EVAL12] || ok[K_EVALC12] || ok[K_EVAL11] || ok[K_EVALC11];
+        if (!live_e)
+        {
+            char wl[320];
+            snprintf(wl, sizeof wl, "[MGPU][R377] %s: no EvaluateFeature entry could be enabled; this module is not live.", kNames[s]);
+            mgpu::diag::error(wl);
+            continue;
+        }
+        g_slots[s].installed = true;
+        g_live.store(true, std::memory_order_release);
+        char l[760];
+        snprintf(l, sizeof l,
+                 "[MGPU][R377] HOOK LIVE on %s %p: D3D12 Create=%s Evaluate=%s EvalC=%s Release=%s | D3D11 Create=%s Evaluate=%s EvalC=%s Release=%s. "
+                 "Calls from other modules reach the calibrator through that module's own trampolines; the bridge's own calls "
+                 "(image %p-%p) go straight to the real functions. No import slot and no data word of any module was written. Method: N01950.",
+                 kNames[s], (void *)hm,
+                 ok[K_CREATE12] ? "YES" : "no", ok[K_EVAL12] ? "YES" : "no", ok[K_EVALC12] ? "YES" : "no", ok[K_RELEASE12] ? "YES" : "no",
+                 ok[K_CREATE11] ? "YES" : "no", ok[K_EVAL11] ? "YES" : "no", ok[K_EVALC11] ? "YES" : "no", ok[K_RELEASE11] ? "YES" : "no",
+                 (void *)g_self_lo, (void *)g_self_hi);
+        mgpu::diag::info(l);
     }
-    const bool ok_e = g_h_eval.enable().has_value();
-    const bool ok_c = g_h_create ? g_h_create.enable().has_value() : false;
-    const bool ok_r = g_h_release ? g_h_release.enable().has_value() : false;
-    if (!ok_e) { refuse("EvaluateFeature's entry could not be patched"); return; }
-    g_live.store(true, std::memory_order_release);
-    char l[620];
-    snprintf(l, sizeof l,
-             "[MGPU][R377] HOOK LIVE on _nvngx.dll %p: CreateFeature=%s EvaluateFeature=YES ReleaseFeature=%s. The game's "
-             "NGX calls now reach the calibrator's own hook functions through these entries; the bridge's own calls "
-             "(image %p-%p) go straight to the real functions. No import slot and no data word of any module was "
-             "written. Method: N01950.",
-             (void *)core, ok_c ? "YES" : "no", ok_r ? "YES" : "no", (void *)g_self_lo, (void *)g_self_hi);
-    mgpu::diag::info(l);
+
+    if (!found_any && g_tries.fetch_add(1, std::memory_order_relaxed) == 0)
+        mgpu::diag::info("[MGPU][R377] no candidate NGX module loaded yet (nvngx_dlss/dlssg/dlssd/nvngx/_nvngx.dll). "
+                         "Checked once per second; this is normal before the game creates its DLSS device.");
 #endif
 }
 
 void uninstall()
 {
 #if defined(MGPU_ALT_HOOKS)
-    if (!g_live.exchange(false, std::memory_order_acq_rel)) return;
+    if (!g_want.load(std::memory_order_relaxed) && !g_live.load(std::memory_order_relaxed)) return;
     g_want.store(false, std::memory_order_release);
-    g_h_create.reset(); g_h_eval.reset(); g_h_release.reset();   // the three entries get their bytes back
-    char l[360];
-    snprintf(l, sizeof l, "[MGPU][R377] hook removed. Totals: game creates %llu, evaluates %llu, releases %llu | the bridge's "
-             "own calls passed straight through %llu | late latches %llu.",
+    reset_all_hooks();
+    char l[600];
+    snprintf(l, sizeof l, "[MGPU][R377] hook removed. Totals: game creates %llu, evaluates %llu (D3D12=%llu D3D11=%llu _C=%llu), "
+             "releases %llu | the bridge's own calls passed straight through %llu | late latches %llu.",
              g_n_create.load(std::memory_order_relaxed), g_n_eval.load(std::memory_order_relaxed),
-             g_n_release.load(std::memory_order_relaxed), g_n_own.load(std::memory_order_relaxed),
-             g_n_late_latch.load(std::memory_order_relaxed));
+             g_n_eval12.load(std::memory_order_relaxed), g_n_eval11.load(std::memory_order_relaxed),
+             g_n_evalc.load(std::memory_order_relaxed), g_n_release.load(std::memory_order_relaxed),
+             g_n_own.load(std::memory_order_relaxed), g_n_late_latch.load(std::memory_order_relaxed));
     mgpu::diag::info(l);
+    g_live.store(false, std::memory_order_release);
 #endif
 }
 }   // namespace altngx

@@ -42,6 +42,9 @@ UINT64           g_cts_freq = 0ull;
 unsigned long long g_sampled = 0ull;                  // last fence value sampled
 double   g_dma_sum = 0.0, g_dma_max = 0.0;
 unsigned g_dma_n = 0u;
+// R333b: the same samples, also accumulated per R440 present window (120 presents).
+double   g_wsum = 0.0, g_wmax = 0.0;
+unsigned g_wn = 0u;
 unsigned long long g_report_at = 1200ull;
 
 bool ini_path(wchar_t *path, size_t n)
@@ -113,6 +116,7 @@ void free_all()
     g_ring = 0u; g_slot_bytes = 0ull; g_last = 0ull;
     g_cts_freq = 0ull; g_sampled = 0ull;
     g_dma_sum = g_dma_max = 0.0; g_dma_n = 0u;
+    g_wsum = g_wmax = 0.0; g_wn = 0u;
     g_report_at = 1200ull;
 }
 
@@ -132,8 +136,19 @@ void dma_sample(ID3D12Fence *gfence)
     if (ms > 100.0) return;   // a stale or unwritten pair
     g_dma_sum += ms; ++g_dma_n;
     if (ms > g_dma_max) g_dma_max = ms;
+    g_wsum += ms; ++g_wn;
+    if (ms > g_wmax) g_wmax = ms;
 }
 } // namespace
+
+void take_dma_window(double *mean_ms, double *max_ms, unsigned *n)
+{
+    const unsigned c = g_wn;
+    if (mean_ms) *mean_ms = (c != 0u) ? g_wsum / (double)c : -1.0;
+    if (max_ms)  *max_ms  = (c != 0u) ? g_wmax : -1.0;
+    if (n)       *n       = c;
+    g_wsum = 0.0; g_wmax = 0.0; g_wn = 0u;
+}
 
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
          unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring)

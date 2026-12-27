@@ -27,7 +27,7 @@ namespace
     bool g_said = false;
 
     // [A-arm 2026-11-23] MVecContract (default 1): 1 = the game's evaluate copy may
-    // write the vector lane; 0 = it may not, so the BARRIER route's copy (the census/transport
+    // write the vector lane; 0 = it may not, so the BARRIER route's copy (the transport
     // source) is the lane's last writer - the order the verified 0.5.1 run delivered.
     std::atomic<bool> g_mvcopy{true};
 

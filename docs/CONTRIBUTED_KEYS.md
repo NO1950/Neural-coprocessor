@@ -74,17 +74,13 @@ fills it.
 | `DepthFunnel` | absent or `1`: on. `0`: off | The four-layer depth net runs at every declaring call and reports one line per change (`[R801]`). It decides which DECLARED handle is copied; it never copies, binds or rebinds anything | No (with `DepthFollowContract` at its default) |
 | `DepthFollowContract` | absent or `1`: follow. `0`: the net may hold a different handle | With `1` every branch returns this call's own declaration. With `0` a substitution is refused and counted, and the frame takes the tap | Yes |
 | `DepthCarry` | `1`: on. Absent or `0`: off | On a frame whose depth did not come from the declaration, substitutes the last DECLARED depth for the tap's, bounded by the frame-generation reuse window. `[R809c]` counts kept/used/stale | Yes: one depth convention per stream |
-| `DepthProbeEvery` | default `301`. `0`: off | Cadence of the `[R811b]` readback: 256x256 of the depth texture the consumer is about to get, bucketed by the convention that frame carried. Odd on purpose (an even period lands on the same half of a generated pair) | No |
 
 **Vector lane.** The vector table now records which provider filled it (`src=ngx` / `src=ffx`), merges
 instead of clobbering when two providers publish the same frame, and counts the two halves of the keep.
 
 | Key | Values | What it does | Changes the picture |
 |---|---|---|---|
-| `MVecFunnel` | absent or `1`: on. `0`: off | The sieve runs as a read-only classifier: every declared handle is measured and classified PIX / FRAC / DEAD / UNKNOWN, and one line per change is printed (`[R486d]`) | No |
-| `MVecFunnelPick` | `0` (default) | Would let the sieve substitute a different handle. Substitution is refused by transport-only, and the key warns when set | No: it is refused |
-| `MVecContract` | absent or `1`: on. `0`: off | Ablation. `0` disables the contract's evaluate copy, so the barrier/census route is the lane's last writer. `[R139b]` then reads `SAME=no` by design | Yes |
-| `MVecProbeEvery` | default `301`. `0`: off | Cadence of the `[R486]` 256x256 vector window | No |
+| `MVecContract` | absent or `1`: on. `0`: off | Ablation. `0` disables the contract's evaluate copy, so the barrier route is the lane's last writer. `[R139b]` then reads `SAME=no` by design | Yes |
 | `FreshFrac`, `KeepFrac` | `-2.0` to `2.0`, default `1.0` | Multiply the vector scale on a frame with a fresh field / on the kept field. `1.0` is byte-identical to the shipped path; a negative value tests the other side of the interval | Yes |
 | `KeepBind` | `1` (default). `0`: a carried frame gets no vectors | Whether the last good field is bound on a frame with no fresh one | Yes |
 | `KeepCarry` | `0` (default). `1`: on | Lets the keep fire even when our own frame generation is off, i.e. the carry is exactly "this frame has no fresh field, hand it the last good one". Diagnostic | Yes |
@@ -98,7 +94,6 @@ frame late.
 | Key | Values | What it does | Changes the picture |
 |---|---|---|---|
 | `SignalAt` | `0`: effects time. `1`: present. `2`: finish_present. `3`: conditional | `3` is new; `0`/`1`/`2` unchanged | Yes: which event carries the frame |
-| `StopReset` | `1`: on. Absent or `0`: off | Arms one `DLSSNR.Reset` on the first evaluate after the lane goes still, pass 0 only (`[R826]`). Diagnostic | Yes |
 | `NREvalAll` | `1`: on. Absent or `0`: off | Evaluates every seal, including one that is not the newest. Tests whether the newest-only gate is a path for a defect (`[R141i]`) | Yes |
 | `FgSkipTapDepth` | `1`: on. Absent or `0`: off | The frame-generation record gets depth only when it came from the game's declaration; a tap/carry frame passes nullptr and the module skips it (`[R141j]`). This is 0.5.1's rule | Yes |
 
@@ -122,7 +117,7 @@ and the live multiplier do not add a key - they use `FrameGen`, `FGMulti` and `F
 |---|---|---|---|
 | `FgHud` | absent or `1`: on. `0`: off | The during-play frame-rate readout: source hand-overs, frames presented, current hand-over interval | No |
 
-| `NgxHook` | `1` (use with `Calib=0`) | The alternative route to the game's DLSS call: an inline hook on NGX (R377). Off by default | No |
+| `NgxHook` | `1`: arm always-live NGX table capture; `0`/absent: no NGX table | The ONLY NGX table-capture route: inline hooks on NGX (R377), shipped on in `assets/mgpu.ini`. The old Calib installer and its keys are removed; there is no fallback | No |
 | `FfxHook` | `1` | The FSR contract route: an inline hook on the game's FidelityFX API (R381). Off by default | No |
 | `FGPace` | `3` | A free-running clock for frame generation, NO1950's display-paced shape (R372). For comparison | Frame timing only |
 
@@ -170,4 +165,3 @@ Written here from his designs. Absent = off, except `StageCopy`, which is on in 
 | Key | Values | What it does | Changes the picture |
 |---|---|---|---|
 | `ChainColorSpace` | `auto`, `0`, `12` (absent: never set) | The colour space of the bridge's swap chain: `auto` follows the game, `0` sRGB, `12` HDR10 (R345 / R353). The shipped `mgpu.ini` has `auto` | On HDR displays |
-

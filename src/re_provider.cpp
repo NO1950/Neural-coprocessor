@@ -147,40 +147,10 @@ extern "C" __declspec(dllexport) int __cdecl mgpu_re_provider_publish(const mgpu
                          ? mgpu::calibrator::publish_external(t, 5u)
                          : false;
 
-    // ---- WITHDRAWN 2026-12-06 20:10: THE A3 DEPTH DECLARATION IS OFF ----
-    // The declaration was right; the TRANSPORT was not. on_declared_external records its copy on
-    // the command list the A3 module hands over, and on RE2 that is REFramework's m_copiers[0] -
-    // a list whose only execute() sits behind TemporalUpscaler::on_early_present's `!m_backend_loaded`
-    // return. This title has no upscale backend ("No upscale methods are available, TemporalUpscaler
-    // will not work", framework log 19:52:01.713), so nothing ever closes or submits it and the
-    // consumer was handed an ALL-ZERO depth for every frame since 18:57:
-    //   [R811b] src=declared zero=100.0% 8/8 ([R244] UNDECIDED, uniformly cleared)
-    // The tap already delivers the game's own depth in real bytes on the proven ReShade
-    // finish-effects copy (dllmain.cpp:4421-4426 -> stream_on_finish_effects):
-    //   [R811b] src=tap zero=4.4% p50=0.001910 (18:39) / p50=0.001752 (18:55)
-    // Depth goes back to that route. Re-enable only together with a list that is actually submitted.
-#if 0
-    if (f->depth != 0ull && f->cmd_list != nullptr && f->render_w != 0u && f->render_h != 0u)
-    {
-        mgpu::depthsrc::on_declared_external(f->cmd_list, f->depth, 0xC0u, f->render_w, f->render_h);
-    }
-#endif
-
-    // [A3 2026-12-06 20:15] THE A3 MODULE'S COMMAND LIST IS NO LONGER USED FOR COPIES.
-    // The withdrawal note above covers the depth half. The vector half below had the same shape:
-    // the copy was recorded on m_copiers[0] (never submitted on this title), so it delivered no
-    // bytes - and because stream_mvec_copy marks the slot valid at RECORD time, it also claimed
-    // "vectors landed" before anything reached the GPU. The copy now happens on ReShade's
-    // finish-effects list in dllmain.cpp ([R139c]) through the same stream_mvec_copy_declared.
-    // This file is identification only: the table publish above, the camera below.
-#if 0
-    if (f->mvec != 0ull && f->cmd_list != nullptr)
-    {
-        mgpu::gpu1::stream_mvec_copy(f->cmd_list, f->mvec);
-    }
-#endif
-
-
+    // The A3 module's command list is not submitted on this title (REFramework's m_copiers[0]
+    // sits behind its !m_backend_loaded return), so no copies are recorded there. This file is
+    // identification, table publish and camera only; the vector copy runs on ReShade's
+    // finish-effects list in dllmain.cpp ([R139c]) through stream_mvec_copy_declared.
     // The camera, through the channel that already exists for a pass's SceneInfo (M2): the RE
     // Engine's own view/projection matrices are the same statement the XeFG guide asks for, so
     // publish_camera_external carries them to gpu1_context's [XFG] feed. Zero matrices = not stated.

@@ -6,10 +6,9 @@
 // publish_external() - exactly as NGX(1), FFX(2), FSR2 pass-hash(3), legacy FSR2(4) and the
 // RE Scene layer(5) do. The transport and the consumers are not touched.
 //
-// The census tap (src=6) never did that half: it GUESSES a two-channel, screen-sized target
-// by how often it is bound, then copies it every frame. That is why it needed a per-title
-// constant (-20), a decode pass and a frames-bound heuristic - all symptoms of an identifier
-// that is not identifying. This file is the identifier: Luma reads the shader.
+// A guessed source (the old src=6 heuristic) never identified the resource: it inferred a
+// two-channel, screen-sized target from bind frequency and needed a per-title constant, a
+// decode pass and a frames-bound heuristic. This file is the identifier: Luma reads the shader.
 //
 // WHAT THIS COMMIT DOES: registers ReShade's read events, hashes every pixel/compute shader's
 // bytecode the moment ReShade reports it, remembers which shader is bound at each draw or

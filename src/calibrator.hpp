@@ -1,40 +1,21 @@
 // ---------------------------------------------------------------------------
-// calibrator.hpp - R101. THE CALIBRATOR.
+// calibrator.hpp - NGX parameter-table capture and the one-publisher contract.
 //
-// WHAT THIS IS FOR, in one paragraph, because the reason matters more than the
-// mechanism. Every acquisition round from R70 to R100 asked the same question -
-// "which of these resources is the velocity buffer, and what units is it in" -
-// and answered it by inference: RTV bind counts, SRV creation counts, barrier
-// counts, size filters, uniform-fraction rules, stability gates. Four of those
-// rules shipped and three broke a working title on contact. Plague Tale's 67%
-// is the current bill for that approach. The game already knows the answer. It
-// hands the answer to NVIDIA, by name, every single frame, in a parameter block
-// with a documented vtable. This file reads that block.
+// [CALIB-PURGE 2026-12-27] The old calibrator ecosystem is RETIRED: there is
+// no IAT swap, no GetProcAddress interception, no writable-data scan, no
+// private-copy probe and no TraceNvapi. Those wrote memory of other modules and
+// caused game crashes. The ONLY NGX-capture path is now the inline hook in
+// alt_ngx_hook.cpp, through arm_external()/external_*() below; FFX/FSR2/RE/
+// Feeder publish their own tables through publish_external().
 //
-// THE COMMON DENOMINATOR, and it survived a scan that could have killed it.
-// Dragon Sword links the NGX SDK statically and resolves
-// NVSDK_NGX_D3D12_EvaluateFeature out of the driver's _nvngx.dll by name.
-// Plague Tale does not call NGX at all - it goes through Streamline, and
-// sl.common.dll is what carries the NGX symbols. Two different producers. But
-// Streamline does not reimplement DLSS; sl.dlss.dll calls the same driver
-// export. So ONE hook, on the driver-side EvaluateFeature, sees both. That is
-// the whole reason this is worth building rather than writing two readers.
-//
-// NO THIRD-PARTY CODE. An earlier note in this session said MinHook. That was
-// wrong and worse than what is here: both routes resolve through
-// GetProcAddress, so the interception point is an IMPORT TABLE ENTRY, which is
-// a pointer swap. No trampoline, no length disassembler, nothing vendored, and
-// nothing patched in the middle of anyone's code. Disabling is the same pointer
-// put back.
-//
-// THIS FILE PUBLISHES; IT DOES NOT YET STEER. read() hands out a table and
-// nothing in the bridge is required to believe it. That is deliberate: Dragon
-// Sword is a title we already drive correctly at 99.67% alignment, so it is the
-// bound match. Run it with the tap live, diff the table against what we feed
-// today, and either the reader is proven or the difference IS the drift table.
-// Only after that does MvecSource=ngx switch acquisition over. A reader that
-// cannot break a working title is a reader we can afford to be wrong about
-// once.
+// What remains here is what everyone still uses:
+//   * capture(): read the NVSDK_NGX_Parameter block handed to NGX;
+//   * store_table_locked()/read(): the snapshot used by NR/MVec/depth;
+//   * commit_table_locked(): one contract owner per epoch;
+//   * publish_external(): FFX/FSR2/RE/Feeder publish through the same owner;
+//   * create/evaluate/release callbacks reached by the NGX detours;
+//   * counters, jitter/MVec helpers and the R101 table summary.
+// Table capture is always live: no Calib/CalibRung/CalibProbe key is read.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -111,15 +92,13 @@ struct table
 
     // [PUB 2026-12-11] HOW STRONG THIS TABLE'S EVIDENCE IS - a different question from `src`.
     //
-    // Every provider that existed before this field publishes something the GAME handed over or
-    // declared: an NGX/FFX call, an FSR2 pass chain, the RE Engine's Scene layer. A route that
-    // IDENTIFIES the guides by heuristic (the DX11 census tap) can state the same description
-    // without claiming to be a declaration - and it must not claim it, because game_contract_seen()
-    // decides whether the bridge second-guesses a title's own vectors (R280/R311: on a contract
-    // title the tap and the extract route stand down).
-    //   1 = declared, or located on the game's own pipeline (every provider that predates this field)
+    // Current publishers state what the game handed over or declared: an NGX/FFX call, an FSR2
+    // pass chain, the RE Engine's Scene layer, or Feeder's explicit synthetic guide. A heuristic
+    // profile must state its weaker evidence and never claim a declaration; game_contract_seen()
+    // decides whether the bridge second-guesses a title's own vectors.
+    //   1 = declared, or located on the game's own pipeline (current native/Feeder providers)
     //   2 = a per-title profile of ours (LUMA/RE-style identification - not built yet)
-    //   3 = a runtime fallback (the DX11 tap): description only, never a contract
+    //   3 = reserved for a runtime fallback; no such route is currently published
     // publish_external() fills 1 when a caller leaves it 0, so no existing route changes behaviour.
     unsigned char evidence;   // 0 unknown
 
@@ -223,45 +202,9 @@ enum
     KEY_TRANSPARENCY = 1u << 14
 };
 
-// R110. THE ARGUMENT IS PACKED. Low byte is the capture mode, exactly as it
-// has always been; bits 8-11 are the install rung. mgpu::probe::calib_mode()
-// builds it and this is its only consumer, so dllmain's one install() line
-// needs no change and cannot disagree with the ini.
-//
-// LOW BYTE - Calib=, what the tap does once NGX is running:
-//       0 = never install (no bytes touched, no imports walked)
-//       1 = latch. Capture, then stop reading once the table is stable.
-//       2 = live. Read every evaluate, all run. The default, because a
-//           resolution or preset change replaces the resources and a latched
-//           handle is a dead pointer - which is the failure mode this whole
-//           file exists to remove.
-//
-// BITS 12-15 - CalibProbe=, how much the calibrator says about the words its
-// data scan wrote. 0 nothing beyond the count; 1 names each hit and reads the
-// same offset out of the module's own FILE, so a runtime cache can be told
-// from static data that merely matched; 2 also loads a private copy of that
-// module under mgpu\ and writes a sentinel into the same RVA. Diagnostic
-// only - it never changes what is patched in the live process.
-//
-// BITS 8-11 - CalibRung=, which install rung is allowed to run at all:
-//       0 = both, in the existing order. The default and the 0.2.1 behaviour.
-//       1 = the import-table swap alone (R101).
-//       2 = the data-section scan alone (R102).
-//
-// The rung exists because Calib never selected anything here. Install ran
-// both rungs for Calib=1 and Calib=2 alike, so the two modes installed
-// identically and a crash inside install could not be attributed. Running one
-// rung per launch attributes it in two runs.
-//
-// Safe to call before any NGX module is loaded: if none is present the import
-// hook stays armed and picks it up when it arrives.
-void install(int packed);
-
-// Puts every patched import entry back. Idempotent. After this returns no
-// pointer in the process refers to anything in this file. Not gated on the
-// rung: the reverse of a rung that never ran finds nothing to put back, and
-// an unwind that can be skipped is worse than one that does nothing.
-void uninstall();
+// [CALIB-PURGE 2026-12-27] install()/uninstall() and all Calib*/
+// CalibRung/CalibProbe modes are removed. Table capture is armed only from
+// altngx::init() through arm_external(), and is always live.
 
 // Lock-free snapshot. Returns false if nothing has ever been captured. Never
 // blocks and never allocates - it is called from finish-effects, on the frame
@@ -273,7 +216,9 @@ bool read(table &out);
 // at stream arm; readers are bounded, lock-free snapshots like read(table).
 bool contract_owner_read(mgpu::contract::owner_epoch &out);
 bool begin_contract_epoch(mgpu::contract::owner_epoch &out);
-bool reset_contract_epoch(mgpu::contract::owner_epoch &out);
+// new_provider_scope=false is the OFF-side teardown: advance the stream epoch
+// but do not open a new Feeder admission scope (only End ON does that).
+bool reset_contract_epoch(mgpu::contract::owner_epoch &out, bool new_provider_scope = true);
 void lock_no_contract_epoch(unsigned long long expected_epoch);
 
 // Fault injection only (ContractFault= in mgpu.ini, read at arm):
@@ -334,25 +279,9 @@ bool read_camera_external(cam &out);
 bool publish_camera_external(const cam &c);
 
 // Called once per frame from the same place the probe counts frames, so the
-// tap's frame column lines up with every other counter in the log. It also
-// owns the periodic R101 report and the rescan for late-loading modules, so
-// dllmain needs exactly two lines total: install() and this.
+// table's frame column lines up with every other counter in the log. It owns
+// the periodic R101 table-capture report; there is no installer/rescan.
 void note_frame();
-
-// R245 (DEBUG INSTRUMENT, not a shipping feature; TraceNvapi=1 in mgpu.ini,
-// default off, and off means not one line of this runs). Answers "what does
-// the NGX core ask nvapi for during an Init that returns OutOfDate, against
-// one that returns Success" (Skyrim SK-6/6b/8 vs SK-6c/7: identical on our
-// side up to the call, different answer). hook_gpa answers
-// "nvapi_QueryInterface" with a forwarder that logs every interface id asked
-// for (named from a table where the id is public, raw otherwise), the module
-// asking, the thread and the time, then forwards; it also logs every
-// GetProcAddress the NGX core or the NR snippet makes. rescan_now() patches
-// the import tables of modules loaded after install - the core is one, it
-// loads 200 ms before the Init - and is called right before each of our
-// Inits when the trace is on. Both are no-ops with the trace off.
-void set_trace_nvapi(bool on);
-unsigned rescan_now();
 
 // Writes the R101 line: what was hooked, what was read, what was missing, and
 // the measured per-frame cost in nanoseconds. Called on the same cadence as
@@ -388,6 +317,10 @@ void log_summary();
 // Sword 1.0/1.0 matched the ini exactly, Plague 1707/960 explained a visual
 // fault the ini's 1.0 was causing.
 void override_scale(float &sx, float &sy);
+// [PER-FRAME 2026-12-24] Apply a scale that came from the SAME frame's
+// xfg_guide_record (Seal v4 optional half), not from a fresh table read.
+// Keeps R105's one-shot evidence line; zero values are ignored as before.
+void override_scale_values(float &sx, float &sy, float game_sx, float game_sy, unsigned mv_low_res);
 
 // ---- R106: COPY FROM THE EVALUATE CALL, NOT FROM A BARRIER ----
 //
@@ -420,7 +353,7 @@ void set_eval_copy(int mode);
 // the auto-fallback can tell "the user wants auto" from "the user said on",
 // without a second parse of mgpu.ini.
 int eval_copy_mode();
-// R280o. How many motion-vector copies the evaluate route has made (the same
+// How many motion-vector copies the evaluate route has made (the same
 // counter the [R101] line prints as eval-copies). Non-zero = the evaluate
 // route has DELIVERED on this title. Lock-free.
 unsigned long long eval_copies();
@@ -434,16 +367,12 @@ unsigned long long scene_captures();// [N1-b 2026-11-25] The subset of scene_cap
 // Lock-free: one load.
 unsigned long long fg_captures();
 
-// R281. The calibrator's hooks are in (install ran, uninstall has not), so
-// scene_captures() can move. Lock-free: one load.
+// R281 (retained name). True once altngx::arm_external() has armed the always-
+// live NGX table reader, so scene_captures() can move. Lock-free: one load.
 bool installed();
-// R283. The game runs its own NGX: something other than this add-on resolved
-// NGX's evaluate entry through our GetProcAddress hook, or had cached it
-// before we installed and the data scan found it (the [R101] line's
-// resolved count, non-zero). Our own module is never patched or scanned, so
-// our own NGX never moves it: 0 for the whole session on RE4 and Skyrim, 1-3
-// from the install on Dawnwalker, Cyberpunk, Starfield and Tomb Raider.
-// own_reflex's wait reads it at its decision. Lock-free: one load.
+// R283 (retained name). True when the inline NGX capture route is armed. The
+// old GPa/data-scan provenance is removed; own_reflex's wait still reads this
+// as "this route can see game NGX". Lock-free: one load.
 bool game_ngx();
 // R283. The thread(s) the game's DLSS evaluates run on - the evaluates
 // capture() reads, the ones scene_captures() counts. first = the thread of
@@ -453,11 +382,10 @@ bool game_ngx();
 // Lock-free: three loads.
 void eval_threads(unsigned long *first, unsigned long *last, unsigned *changes);
 
-// R239 (DX11_CONTRACT section 12). The game's NGX Init observed by R236:
-// in_flight = entered and not returned yet; seen = at least one entered.
-// gpu1_context waits (bounded) before its own Init while one is in flight.
-bool game_ngx_init_in_flight();
-bool game_ngx_init_seen();// [R141o] the game's own frame-generation feature (NGX id 11): declared at CreateFeature,
+// [CALIB-PURGE 2026-12-27] The R236 game-Init observation rode on the removed
+// GPa handler; no Init counters or wait are provided any more.
+// Advances only at an explicit operator fresh arm (reset_contract_epoch).
+unsigned long long contract_reset_serial();
 // active when that handle evaluated within the last 100 ms. Independent of fgmap/NRFrameFilter.
 bool game_fg_declared();
 bool game_fg_active();
@@ -469,7 +397,21 @@ bool game_fg_active();
 unsigned long long feature_creates();
 unsigned long long feature_releases();
 unsigned long long feature_evaluates();
+// [ARM-PRIME 2026-12-25] Read-only identity diagnostics. CreateFeature records
+// handle -> NGX feature id for scene features in the same bounded slots R300b
+// already uses. latest_scene_evaluate() snapshots the newest scene evaluate
+// (handle/id/game-frame) without publishing any guide or changing any choice.
+struct scene_eval_activity
+{
+    unsigned long long seq = 0ull;
+    unsigned long long handle = 0ull;
+    unsigned long long eval_frame = 0ull;
+    unsigned int feature_id = 0u;
+};
+scene_eval_activity latest_scene_evaluate();
+unsigned int feature_id_of_handle(unsigned long long handle);
 void sync_jitter_state();
+void sync_jitter_state_values(bool have_jitter, bool mv_jittered, float jitter_x, float jitter_y);
 void set_jitter_mode(int mode);
 
 // ---- R180: the scene-latch repair, and its key ----
@@ -487,17 +429,38 @@ unsigned long long latch_refused();
 // The caller writes the key and logs it; this only decides when.
 bool sf_path_should_promote();
 void apply_jitter_offset(void *nr_params, float mvec_scale_x, float mvec_scale_y);
+// [PER-FRAME 2026-12-24] Same jitter delta/state/log as apply_jitter_offset,
+// with the optional values supplied by the caller (this frame's GuideRecord)
+// instead of reading the newest calibrator table. Gate logic is identical.
+void apply_jitter_offset_values(void *nr_params, float mvec_scale_x, float mvec_scale_y,
+                                bool have_jitter, bool mv_jittered,
+                                float jitter_x, float jitter_y);
 
-// ---- R377 (0.5.1 discovery): the doors of the alternative NGX route (alt_ngx_hook.cpp). NgxHook=1 only;
-//      with the key absent none of them is ever called. ----
-// Arms the capture WITHOUT installing either rung: no import slot and no data word is written. The three
-// pointers are what the hook functions call as "the real function" (the inline hook's trampolines). False if
-// Calib=0 or the calibrator is already installed by its own route.
-bool arm_external(int packed, void *real_create, void *real_evaluate, void *real_release);
-// The calibrator's own hook functions, the ones the import route installs. Same code on both routes.
+// ---- NGX inline-hook table capture (alt_ngx_hook.cpp). The only route. ----
+// Arms the always-live table reader with the detour trampolines as "the real
+// function". No import slot/data word/code byte is written. Either API may be
+// absent; at least one Evaluate pointer is required. A later call extends the
+// already-armed reader for another loaded NGX module.
+bool arm_external(void *real_create12, void *real_evaluate12, void *real_release12,
+                  void *real_create11, void *real_evaluate11, void *real_release11);
+// [NGX-TABLE 2026-12-27] Per-call originals for the inline-hook route. A process can load several NGX
+// modules (nvngx_dlss/dlssg/dlssd/_nvngx); one global "real" pointer cannot be right for all of them.
+// The detours set this TLS record to their own slot's trampolines before entering external_*, and clear
+// it after returning. Zero fields mean "use the calibrator's normal global pointer".
+struct external_originals
+{
+    void *create12; void *evaluate12; void *release12;
+    void *create11; void *evaluate11; void *release11;
+};
+void external_use_originals(const external_originals &o);
+void external_clear_originals();
+// Table-capture callbacks invoked by altngx detours (never installed by IAT).
 int external_create(void *cmd_list, int feature, void *params, void **out_handle);
 int external_evaluate(void *cmd_list, const void *handle, const void *params, void *cb);
 int external_release(void *handle);
+int external_create11(void *device_context, int feature, void *params, void **out_handle);
+int external_evaluate11(void *device_context, const void *handle, const void *params, void *cb);
+int external_release11(void *handle);
 // N01950's late latch (a scene feature created before the hook was live).
 bool external_scene_known(unsigned long long handle);
 void external_note_scene(unsigned long long handle);
@@ -506,7 +469,7 @@ void external_note_scene(unsigned long long handle);
 // Another upscaler's contract (the game's FSR upscale call) into the SAME table, with the same sequence lock
 // capture() uses. `frame` and `evals` are filled here. The DLSS evaluate count does not move (R382a): each publish
 // is counted in contract_frame_counter(), which HistoryGate reads beside the DLSS count.
-// Works with Calib=0 too (no install rung is needed for it). The caller keeps the one-writer rule (it stays out
+// Works independently of the NGX inline hook. The caller keeps the one-writer rule (it stays out
 // while DLSS captures). Always true.
 // F1/F3: the provider label is 2 for the FFX upscale dispatch, 3 for the RE4 pass-hash route,
 // 5 for the RE Engine Scene-layer provider (a peer of NGX/FFX/FSR2/legacy FSR2).

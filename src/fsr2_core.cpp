@@ -67,6 +67,17 @@ unsigned g_taa_tdb = 0, g_taa_decode = 0;
 unsigned long long g_taa_pub = 0;
 bool g_taa_said_missing = false;
 const profile *g_profile = nullptr;
+// [FSR2-ANCHOR-GATE 2026-12-27] The pass anchor used to run its full hot path
+// (11 ReShade events + resource catalogue) on every title merely because
+// FfxBackend=1 or FfxPassProbe=1 was set. CP2077 and BO3 have no FSR2 pass; they
+// paid the probe cost for nothing. Keep only init_pipeline hot until the first
+// pass that actually belongs to the active profile is initialized. Diagnostic
+// dump / TAA modes keep their old full path.
+std::atomic<bool> g_profile_pass_seen{false};
+inline bool anchor_hot_allowed()
+{
+    return g_profile_pass_seen.load(std::memory_order_relaxed) || g_dump_once != 0 || g_taa_active != 0;
+}
 
 int ini_int(const char *name, int dflt)
 {
@@ -252,6 +263,7 @@ void on_barrier(reshade::api::command_list *cl, uint32_t count, const reshade::a
                 const reshade::api::resource_usage *, const reshade::api::resource_usage *after)
 {
     if (!enabled() || cl == nullptr || res == nullptr || after == nullptr) return;
+    if (!anchor_hot_allowed()) return;
     list_state *s = state_of(cl);
     if (s == nullptr || s->st.depth == 0) return;
     for (uint32_t i = 0; i < count; ++i)
@@ -535,6 +547,7 @@ std::atomic<unsigned long long> g_desc_dropped{0};
 void on_init_resource(reshade::api::device *, const reshade::api::resource_desc &d,
                       const reshade::api::subresource_data *, reshade::api::resource_usage, reshade::api::resource res)
 {
+    if (!anchor_hot_allowed()) return;
     if (d.type != reshade::api::resource_type::texture_2d) return;   // this dump only ever asks about textures
     std::lock_guard<std::mutex> lock(g_desc_mutex);
     if (g_desc.size() >= 8192u) { g_desc_dropped.fetch_add(1ull, std::memory_order_relaxed); return; }
@@ -544,6 +557,7 @@ void on_init_resource(reshade::api::device *, const reshade::api::resource_desc 
 
 void on_destroy_resource(reshade::api::device *, reshade::api::resource res)
 {
+    if (!anchor_hot_allowed()) return;
     std::lock_guard<std::mutex> lock(g_desc_mutex);
     g_desc.erase(res.handle);   // a handle address is reused: a stale entry would describe the NEXT resource
 }
@@ -1080,8 +1094,6 @@ FILE *g_g1_file = nullptr;
 int g_dump_skip_ms = 3000;                 // FfxDumpSkipMs: let the game reach gameplay and the census fill
 int g_dump_for_ms = 15000;                 // FfxDumpForMs: the capture window
 unsigned long long g_g1_t0 = 0ull;
-unsigned g_g1_cand_n = 0u;                 // mvec census snapshot taken at open (the fallback desc source)
-mgpu::probe::mvec_candidate_info g_g1_cand[32] = {};
 
 // Native (DXGI) desc for a handle the init_resource catalogue missed. The handle is the game's own
 // ID3D12Resource*: the project casts handles to that everywhere (depth_src, probe). A raw GetDesc is a
@@ -1133,20 +1145,12 @@ bool g1_native_desc(uint64_t h, res_info &out)
 }
 
 // Desc for a slot: the NATIVE DXGI desc first (authoritative, and the unit the analysis uses); the
-// init_resource catalogue and the mvec census are fallbacks. Mark: '!' native, '*' census, ' ' init.
+// init_resource catalogue is the fallback. Mark: '!' native, ' ' init.
 bool g1_desc(uint64_t h, res_info &out, char &mark)
 {
     mark = ' ';
     if (g1_native_desc(h, out)) { mark = '!'; return true; }
     if (desc_of(h, out)) return true;
-    for (unsigned i = 0; i < g_g1_cand_n; ++i)
-    {
-        if (g_g1_cand[i].handle != h) continue;
-        out.w = g_g1_cand[i].w; out.h = g_g1_cand[i].h;
-        out.fmt = g_g1_cand[i].fmt; out.mips = 1u;
-        mark = '*';
-        return true;
-    }
     return false;
 }
 
@@ -1165,19 +1169,11 @@ void g1_open_locked()
     wchar_t path[MAX_PATH];
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu_g1_dump.txt", mod);
     if (_wfopen_s(&g_g1_file, path, L"wb") != 0) { g_g1_file = nullptr; return; }
-    // G1 header: the scene extent the title's own census derives, and the vector candidates as the
-    // probe sees them. A `/?` slot that matches one of these handles is resolved from here (`*`).
-    g_g1_cand_n = mgpu::probe::mvec_census_snapshot(g_g1_cand, 32u);
-    const unsigned sw = g_last_render_w.load(std::memory_order_relaxed);
-    const unsigned sh = g_last_render_h.load(std::memory_order_relaxed);
-    unsigned ew = 0u, eh = 0u;
-    const int rule = mgpu::probe::scene_extent(ew, eh, sw, sh);
-    fprintf(g_g1_file, "# G1 header scene_extent=%ux%u rule=%d ref=%ux%u mvec_candidates=%u\n",
-            ew, eh, rule, sw, sh, g_g1_cand_n);
-    for (unsigned i = 0; i < g_g1_cand_n; ++i)
-        fprintf(g_g1_file, "# candidate 0x%llx/%ux%u/f%u srv=%llu bar=%llu\n",
-                (unsigned long long)g_g1_cand[i].handle, g_g1_cand[i].w, g_g1_cand[i].h, g_g1_cand[i].fmt,
-                (unsigned long long)g_g1_cand[i].srv_created, (unsigned long long)g_g1_cand[i].barrier_hits);
+    // [CENSUS-REMOVED 2026-12-27] The old D3D12 candidate census is gone, so
+    // G1 no longer has a candidate list or a census-derived scene extent.  The
+    // per-slot native desc remains; a `/?` slot is resolved by the native desc
+    // or the init_resource catalogue, not by a guessed candidate.
+    fprintf(g_g1_file, "# G1 header: D3D12 candidate census removed 2026-12-27; mvec_candidates=0\n");
     fflush(g_g1_file);
     mgpu::diag::info("[MGPU][R381z] G1 DUMP: one line per compute pass (first two dispatches, max 128 hashes) "
                      "is being written to mgpu_g1_dump.txt beside the add-on. Read-only; no frame is changed.");
@@ -1697,6 +1693,13 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
     if (ps != 0) g_pipes_ps[pipe.handle] = ps;
     if (cs == 0) return;   // the pass logging below is compute-only
     const pass_entry *e = find_pass(cs);
+    if ((e != nullptr || (g_profile != nullptr && g_profile->camera.pass_id != 0u &&
+                          g_profile->camera.pass_id == cs)) &&
+        !g_profile_pass_seen.exchange(true, std::memory_order_relaxed))
+    {
+        mgpu::diag::info("[MGPU][R381k] profile pass initialized - FSR2 anchor hot path ARMED "
+                         "(a non-FSR2 title never sets this; its bind/push/dispatch/barrier/copy/resource callbacks stay gated)");
+    }
     if (e != nullptr)
     {
         if (g_seen_known.insert(cs).second)
@@ -1722,6 +1725,7 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
 void on_bind_pipeline(reshade::api::command_list *cl, reshade::api::pipeline_stage stage, reshade::api::pipeline pipe)
 {
     if (!enabled() || cl == nullptr) return;
+    if (!anchor_hot_allowed()) return;
     list_state *s = state_of(cl);
     if (s == nullptr) return;
     uint32_t cs = 0;
@@ -1746,6 +1750,7 @@ void on_bind_tables(reshade::api::command_list *cl, reshade::api::shader_stage s
                     uint32_t first, uint32_t count, const reshade::api::descriptor_table *tables, uint32_t, const uint32_t *)
 {
     if (!enabled() || cl == nullptr) return;
+    if (!anchor_hot_allowed()) return;
     const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
     const bool pix = (g_dump_once != 0 || g_taa_active != 0) && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
     if (!comp && !pix) return;
@@ -1769,6 +1774,7 @@ void on_push_descriptors(reshade::api::command_list *cl, reshade::api::shader_st
                          uint32_t param, const reshade::api::descriptor_table_update &u)
 {
     if (!enabled() || cl == nullptr) return;
+    if (!anchor_hot_allowed()) return;
     const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
     const bool pix = (g_dump_once != 0 || g_taa_active != 0) && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
     if (!comp && !pix) return;
@@ -1809,6 +1815,7 @@ void on_push_constants(reshade::api::command_list *cl, reshade::api::shader_stag
                        uint32_t param, uint32_t first, uint32_t count, const void *values)
 {
     if (!enabled() || cl == nullptr || values == nullptr) return;
+    if (!anchor_hot_allowed()) return;
     const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
     const bool pix = (g_dump_once != 0 || g_taa_active != 0) && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
     if (!comp && !pix) return;
@@ -1848,6 +1855,7 @@ void on_destroy_list(reshade::api::command_list *cl)
 bool on_copy_buffer(reshade::api::command_list *, reshade::api::resource src, uint64_t src_off, reshade::api::resource dst, uint64_t dst_off, uint64_t size)
 {
     if (!enabled()) return false;
+    if (!anchor_hot_allowed()) return false;
     std::lock_guard<std::mutex> lock(g_copy_mutex);
     if (g_copy_count > 65536u)
     {
@@ -1863,6 +1871,7 @@ bool on_copy_buffer(reshade::api::command_list *, reshade::api::resource src, ui
 bool on_dispatch(reshade::api::command_list *cl, uint32_t x, uint32_t y, uint32_t z)
 {
     if (!enabled() || cl == nullptr) return false;
+    if (!anchor_hot_allowed()) return false;
     g_n_dispatch.fetch_add(1ull, std::memory_order_relaxed);
     list_state *s = state_of(cl);
     if (s == nullptr || s->cs == 0) return false;
@@ -2152,6 +2161,9 @@ void register_events(const profile &p)
              (int)g_slot_probe.load(std::memory_order_relaxed),
              (backend == kBackendEmpty) ? 1 : 0, backend, g_dlss_preset, g_dlss_hdr, g_dlss_mask);
     mgpu::diag::info(l);
+    mgpu::diag::info("[MGPU][R381k] hot-path gate ON: bind/push/dispatch/barrier/copy/resource callbacks stay cheap "
+                     "until a pass in the active profile is initialized; FfxDumpOnce/TAA keep the old full path. "
+                     "This is what keeps FfxBackend/FfxPassProbe from taxing non-FSR2 titles.");
     if (g_dump_once != 0)
         mgpu::diag::info("[MGPU][R381z] G1 DUMP ENABLED (FfxDumpOnce=1): compute dispatches AND pixel-shader draws "
                          "each get one line (first two of each hash, max 128 hashes / 400 lines per stage) in "
@@ -2188,10 +2200,10 @@ void shutdown()
         reshade::unregister_event<reshade::addon_event::init_resource>(on_init_resource);
         reshade::unregister_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
     }
+    if (!g_profile_pass_seen.load(std::memory_order_relaxed))
+        mgpu::diag::info("[MGPU][R381k] anchor hot path NEVER ARMED this session: no pass in the active profile "
+                         "was initialized; non-FSR2 callbacks stayed on the atomic fast-return.");
+    g_profile_pass_seen.store(false, std::memory_order_relaxed);
 }
 }   // namespace fsr2core
 }   // namespace mgpu
-
-
-
-

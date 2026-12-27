@@ -5,7 +5,7 @@
 // site tests one of these flags before it does anything at all - no extra
 // command, no extra log line, no extra lock.
 //
-// Parsed from probe::mode_from_ini, the ini read that already runs at swapchain
+// Parsed from probe::init(), the ini read that already runs at swapchain
 // init, so the flags exist before the first NGX CreateFeature the calibrator
 // hooks. Read again when the swapchain is re-created, like every probe key.
 //
@@ -25,7 +25,7 @@
 
 namespace mgpu::t119
 {
-    // probe::mode_from_ini hands over the buffer it already read.
+    // probe::init() hands over the buffer it already read.
     void load(const char *buf, std::size_t n);
 
     bool scene_handle_set();bool mvec_contract();     // MVecContract=0: the contract's evaluate copy is off (the barrier route is the writer)

@@ -405,14 +405,6 @@ unsigned arm_key_vk();
 // bounded by NGX_PROBE_DEFER_MAX_MS so a title that never reaches that event
 // still gets its probe. NgxProbeAtStart=1 in mgpu.ini restores the old place.
 unsigned long long game_effects_frames();   // finish_effects events seen, armed or not
-void set_mvec_eligible_count(unsigned n);   // R278: probe's eligible velocity candidates, via dllmain
-void set_mvec_extract_active(bool on);     // R280c: mvec_extract's virtual target exists (units uv by construction; no verdict keys on that path)
-bool mvec_extract_stand_down();            // R311d: the judge stepped aside from R280's vectors - R280 goes inert for the session
-void set_mvec_sweep(bool on);              // R307: MVecSweep test mode - R258 scores each setting, changes nothing
-void set_mvec_sweep_combo(unsigned id);    // R307: the setting mvec_extract has in force (its number)
-int  mvec_extract_edge_request();         // R280e: which write edge of the source the module should hold (0 = last of the frame, 1 = first) - the judge decides
-void set_mvec_extract_edges(unsigned n);  // R280e: the module reports the last frame's write-edge count
-void set_mvec_extract_deciding(bool on); // R280j: armed, no source yet, candidates being written - the arm's hold does not count these frames (bounded by the module's give-up)
 // R280k: a contract title = the game's NGX Init was seen OR the calibrator holds the game's
 // own NGX table (DW-R1: Dawnwalker's Init never reaches the hook, its table does). Lock-free.
 bool game_contract_seen();
@@ -420,15 +412,6 @@ bool game_contract_seen();
 // the seal uses it to verify the copy belongs to the session-bound owner's
 // declared depth handle set.  Plain atomic store, same game thread, no wait.
 void stream_note_depth_source(unsigned slot, unsigned long long handle);
-// R311: game_contract_seen() for the VECTOR path only - false when MVecSource is set (key absent: identical).
-bool vectors_contract();
-int  mvec_source_in_force();   // R311: MVecSource as stored (0 until the hold or R280's arm read it)
-// R280o. dllmain brackets the R277 tap with this (game render thread): a
-// motion-vector copy made inside the bracket, on that thread, is a TAP copy and
-// is counted apart, so R118's "the barrier route produced zero copies" is not
-// defeated by the tap's own copies (SF-R1). Thread-local: barrier-route copies
-// on the engine's recording threads and evaluate-route copies are never tagged.
-void tap_copy_scope(bool on);
 // R312 (DepthTransport). depth_transport(): the key, 1..4 (absent = 1). r312_set_target: dllmain, once,
 // the geometry it pushed into the tap's .fx; the arm then holds for depth until the tap matches it.
 int depth_transport();
@@ -443,22 +426,17 @@ void r315_tail_scope(bool on);
 // (1), did not (0), no table to tell (-1). history_gate(): the key, read at arm (one relaxed load).
 void note_game_dlss(int evaluated);
 int  history_gate();
-int mvec_tap_live();   // R278b: tap mode the first-launch learning turned on (0 = none)
-void set_mvec_neighbours(int cur, int next_same, int next_class);   // R278f: from probe, via dllmain
-int mvec_candidate_request();   // R278f: the learning's live switch (-1 = none)
 bool stream_producing();   // R278f-r: the stream has sealed a frame (lock-free)
+// [ARM-PRIME 2026-12-25] Consumer readiness (lock-free): a current-epoch
+// complete guide pair has been consumed AND one real NR frame has completed.
+// Only this may uncover the bridge / resume XFG after a manual arm.
+bool stream_output_ready();
 // [P4 2026-12-02] route 2 (the game's own depth, copied by depth_src) reports the image size it copied.
 void stream_note_depth_frame_size(unsigned slot, unsigned w, unsigned h);
 bool ngx_probe_at_start();                  // NgxProbeAtStart=1 (default 0: deferred)
 void note_game_d3d12();                     // R282: dllmain, the LUID-proved D3D12 game chain
 bool ngx_probe_scene_hold_decide(char *why, size_t n);   // R282: once; true = hold the probe for the game's scene
 bool ngx_probe_scene_seen();                // R282: the game's first DLSS evaluate has been read (lock-free)
-void depth_fallback_request();              // R290: the depth hold reached DepthHoldMax with evidence (game thread)
-bool depth_fallback_requested();            // R290: read by the worker's probe block
-void note_ngx_probe_ran();                  // R290: the startup or a manual probe ran
-bool ngx_probe_ran();                       // R290: the fallback arm follows the probe
-unsigned long long own_route_copies();      // R289: transport copies not made by the R277 tap, counted directly (lock-free)
-int  own_route_delivered();                 // R289: 0 none, 1 evaluate route (R280o), 2 the game's own route on a D3D12 contract title
 
 // R247. RELOAD-AND-RETRY AFTER A REFUSED FIRST INIT, ON A NO-CONTRACT TITLE.
 // A first Init that returns FAIL_OutOfDate decides for the process: a second
@@ -844,10 +822,6 @@ int ui_ini_read(const char *key, int dflt);
 //                 from the DLSS evaluate it sees. ONE source at a time - never A and C together.
 // Read once at the first call; a relaunch is needed to change it. Logs one [MGPU][TAA] line.
 int taa_backend_bridge();
-// R309: MVecStepAside as the file has it - 0 (absent or 0), 1 (forced zero field), 2 (auto, the
-// judge). Read from the file itself, never through ui_ini_read's mirror. mvec_extract uses it.
-int mvec_step_aside_mode();
-int mvec_source_mode();   // R311: MVecSource 0..3 from the file; stores it for the hot paths
 
 // R219. ScaleMode and CropAuto as the file has them, parsed exactly as the arm
 // does (ScaleMode crop|whole or 1|2; CropAuto 0|off|false turns it off).
@@ -928,46 +902,6 @@ void ui_persist_split_pos(float v);   // R300n: as ui_persist_intensity, for Spl
 void intensity_cycle_target();
 void intensity_step(int dir);
 
-// ---- R142: THE GAME RUNTIME'S DEPTH-TAP STATE, FOR THE IDLE SCREEN ----
-//
-// Pushed in from dllmain, which is the only file that can see a ReShade
-// runtime. A plain scalar for the same reason set_mvec_hook is a function
-// pointer: this header names no ReShade type and dllmain names no stream
-// type, and that boundary is older than this milestone.
-//
-//   -2  not determined yet - the enumeration has not settled
-//   -1  mgpu_depth_tap.fx was NOT enumerated on the GAME runtime at all
-//    0  enumerated, technique off
-//    1  enumerated and on - the state Depth=1 needs
-//
-// ONLY THE GAME RUNTIME IS EVER REPORTED HERE. The bridge runtime has no
-// depth to tap, so its own tap state is not a fault and must never reach this
-// screen. Any thread; a relaxed atomic store and nothing else.
-void ui_set_tap_state(int state);
-
-// ---- R143: THE GAME RUNTIME NEVER RAN AN EFFECT PASS ----
-//
-// ui_set_tap_state ABOVE CANNOT REPORT THE CASE IT WAS WRITTEN FOR, and this
-// exists because that was measured rather than reasoned about. The tap state
-// is pushed from log_preset_once, which runs from reshade_finish_effects -
-// and R138 already established, on the issue 15 reporter's machine, that the
-// event only fires when ReShade actually runs an effect pass. Remove the tap
-// from a GAME runtime that has no other effects and the event never arrives:
-// the enumeration never runs, the tap state stays at -2, and the screen that
-// was supposed to say ERROR 204 sits on "ARMING" forever. Reproduced on
-// Cyberpunk 2077 with mgpu_depth_tap.fx deliberately deleted.
-//
-// So this is pushed from the PRESENT path instead, which arrives whatever the
-// effect runtime is doing - the same correction R140 made to the log, applied
-// to the screen. True means: the game's swapchain has presented past AutoArm's
-// own threshold and reshade_finish_effects has never once fired on it.
-//
-// It is a latch. It is set once and never cleared, because the condition it
-// reports cannot un-happen within a process: the early return in on_present
-// stops the counter the moment an effect pass is seen, so the threshold can
-// only ever be crossed by a runtime that has already stayed silent past it.
-void ui_set_game_fx_absent(bool absent);
-
 // Bridge thread. Arms the stream; inert until called, one stream per process.
 // Reads Fault= from mgpu.ini beside the add-on - absent means no fault, so the
 // shipped default is a clean run and a missing file is never an error.
@@ -977,17 +911,7 @@ void stream_request();
 // tap, both D3D12 in this build. The producer says so once; stream_request
 // then treats MVec=3 as the synthetic field (MVec=1) and logs it, instead of
 // holding the arm forever for a lane that cannot deliver.
-void stream_note_no_real_vectors(const char *why);
 // R232: the producer saw real vectors (D3D11 DLSS evaluate tapped) - clears the above.
-void stream_note_real_vectors();
-
-// [PUB 2026-12-11] The DX11 tap route STATING what it feeds, once per frame, on the game's thread.
-// Publishes mv_scale + the create flags into the one calibrator table every other provider writes,
-// with src=6 and evidence=3 (description only - it is NOT a declaration, so game_contract_seen()
-// stays false and R311's tap hold / R280's extract keep running). Handles are deliberately not
-// published: they already travel the ring, and a second writer would make [R139b] SAME ambiguous.
-// A no-op until the stream has a real vector lane (mvec_mode != 3, or no extent yet).
-void publish_tap_contract();
 
 // GAME thread, every frame, with the game's command list open. Filters by
 // adapter LUID; signals the previous frame's fence value before recording the

@@ -140,29 +140,6 @@ enum state
 #define MGPU_S208_L2 \
     "SET DCOMPOVERLAY TO 1 IN MGPU.INI - NO SPECIAL K NEEDED"
 
-#define MGPU_E201_L1 "ERROR 201"
-#define MGPU_E201_L2 "NVNGX-DLSSNR.DLL NOT FOUND - PUT IT BESIDE THE GAME EXE"
-
-#define MGPU_E202_L1 "ERROR 202"
-#define MGPU_E202_L2 "MGPU-DEPTH-TAP.FX NOT IN RESHADE-SHADERS.SHADERS"
-
-#define MGPU_E203_L1 "ERROR 203"
-// R150. WAS "TURN IT ON IN THE RESHADE MENU", AND THAT WAS A GUESS.
-// The add-on enables this technique itself; if that did not take, doing it by
-// hand may not either, and the reason would be the interesting part. The
-// condition has never been observed - after R147 it needs find_technique to
-// return a null handle twice in a row on a tap that IS present and compiled.
-// An unobserved condition does not get a confident remedy.
-#define MGPU_E203_L2 MGPU_REPORT_L2
-
-// R142. The GAME runtime never loaded the tap at all. NOT the same fault as
-// 202: the file can be exactly where the guide says and this still fires,
-// because what is wrong is the SEARCH PATH of the runtime that owns the
-// depth - not the location of the file. The log's [R142] line prints their
-// EffectSearchPaths and ours side by side.
-#define MGPU_E204_L1 "ERROR 204"
-#define MGPU_E204_L2 "GAME RESHADE IS NOT LOADING THE TAP - SEE ERROR 204 IN RESHADE.LOG"
-
 // ---- R145: THE TWO CODES FOR "LOADED, HEALTHY, AND DOING NOTHING" ----
 //
 // Both were measured on 2026-09-16, on two titles, and both spent a test

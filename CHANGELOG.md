@@ -1,6 +1,53 @@
-# Changelog
+﻿# Changelog
 
 > `pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset、HDR、FSR2→DLSS、REFramework 整合）见 README 的“我们和 0.6.0 的差别（完整版）”。
+
+## 2026-12-27 — Feeder 兜底、一份通用 INI、声明深度 ARM 与大扫除
+
+> 用户向说明：[docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)（英文：[docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md)） · Release：`feeder-dx11-20261227`
+
+### 一句话
+
+这一版让 MGPU Bridge 不再只服务“自带 DLSS / FSR 的游戏”：新增 **Feeder 兜底提供者**，没有原生超分的老游戏（BO3、只狼实测）也能用双卡 DLSS 神经渲染与帧生成；同时把配置收成**一份通用 INI**（157 键、`Feeder=1`、NGX/FFX/FSR2 钩子全开、dead=0），加入**声明深度 ARM** 与 **FSR2 门控**，并删除旧 Calib / census / tap 学习 / 旧探针等一大批代码。
+
+**构建**：`A7AC6B87E2CA83EF392A19C6F970078242A641DEB465B4A0E2D48B799299C81E` / **1,999,872 B** / 2026-12-27 14:30:06（MSBuild Release x64，ctest 9/9）
+
+### 新增 / 改动
+
+- **Feeder 兜底提供者**（`src/feeder_provider.cpp/.hpp`、`src/feeder_observe.cpp/.hpp`、`assets/reshade-shaders/Shaders/DLSS5_Feed.fx`；说明 `docs/FEEDER_PROVIDER.md`）：新增 `SRC_FEEDER=8`；用 `DLSS5_Feed.fx` 的 `DLSS5_MV` / `DLSS5_Depth` 作为 guides，走现有 carrier → 声明表 → `depthsrc` / `stream_mvec_copy` → Seal/GuideRecord 路径；DX11 先行、DX12 后端后补；不加新队列/新消费者。
+- **原生优先与每次 arm 重置**：`is_native_owner_or_contract()` 见到原生 owner/契约即不绑定/不发布；`sync_arm_scope()` 每次 End 新 arm 重置 veto 与本地状态；`refused_reason` 区分缺 technique / 缺 guide / 尺寸不符；FeederObserve 只读仪表默认关。
+- **声明深度 ARM**（`gpu1_context.cpp`）：`depth_handle==0` 时若 owner 已 bound、table 有有效声明深度、声明 desc 有效，则用声明 desc 给 lane 定尺寸并继续 arm；contract 路线仍不走 tap 拷贝。空 preset / 无光流也能启动。
+- **FSR2 anchor 门控（D62E）**（`fsr2_core.cpp`）：`anchor_hot_allowed()` 在首个属于 FSR2 profile 的 pass 初始化前全部 early-return；`g_profile_pass_seen` 只在 profile pass 命中时置位（`[R381k] profile pass initialized - FSR2 anchor hot path ARMED`）；非 FSR2 游戏只保留注册、一次性 pipeline hash 与至多 256 条 `R381g`。
+- **一份通用 INI**：`assets/mgpu.ini` = 157 键（`Feeder=1`、`NgxHook=1`、`FfxHook/FfxBackend/FfxDlssMask/FfxFsr2Hook/FfxPassProbe/FfxSlotProbe=1`、`DepthSource/DepthContract/MvecFromEval/MVecContract/DepthCarry/DepthFunnel=1`、`MVecBarrierSource=2`、`StageCopy=1`、`DX11=1`、`CopyQueue=2`、`XeFG=1`、`FgBackend=3`、`NRPreset1/2=1`、`SignalAt=3`、`ArmMode=manual` 等），无死键；默认 `XeFGFrames=1`（2x）、`NRScale=0.75`、`StructureStrength=1.0`。
+- **清理**：老 Calib 校准器退役（IAT 改写、指针扫描、私有副本探针、`TraceNvapi` 删除），只保留 `NgxHook=1` 内联表捕获；删除 `mvec_census*`、`mvec_extract*`、`mvec_funnel.hpp`、`mvec_sel.hpp`、`tex_census*`、旧 tap 学习/普查、R280、`reference/mgpuPERFORMANCE.ini`、`reference/mgpuQUALITY.ini` 等；活动 INI 死键清空。
+- **LMB（GTA6）专项**：深度 consumer RowPitch 按源行距适配；NR guide 分辨率匹配（`NRGuideMatch=1`）；最终根因是 LMB 自带锁帧（`lmb.toml` `frame_rate=30`）→ `frame_rate=0` 后正常。**LMB / vodka 用户用桥的帧生成时不要用启动器自带锁帧，最好完全不锁帧。**
+- **End / 重绑**：`CreateFeature` 等待条件修复（不再把提前唤醒当完成）；`xess_fg` 重新读新配置；arm-scoped Feeder；`SignalAt=3` 等并入。
+- **规模**：相对 12-24（`fbc3e42`）60+ 文件，约 +8.5k / −16.0k 行（净删约 7,100 行）；构建 2,254,336 → 1,999,872 B（−11.3%）。
+
+### 已验证（本轮实跑）
+
+| 构建 / 配置 | 游戏 | 结果 |
+|---|---|---|
+| A7AC，空 preset、Feeder=0 | CP2077 / NGX | `[R63] DECLARED-ONLY ARM` → `CONSUMER READY`；R87 98.63%@301 / 97.51%@1201 / 98.36%@1801；DMA 4.39ms；XFG 4x |
+| A7AC，通用 INI + depthtap | RE4 / FSR2→DLSS | R87 98.99%@301 / 99.16%@601；`ARMED` + `R381o REPLACE`；XFG 5x |
+| A7AC，通用 INI + feed preset | 只狼 / Feeder(DX11) | owner=8；R87 92.78→99.41%@4801 / 99.31%@5101 / 99.22%@5401；DMA 6.66ms；2x；`hot-path gate ON` 无 `ARMED` |
+| A7AC，16:05 清理版 INI | BO3 / Feeder(DX11) | 链路通（owner=8、guides、R63/R78）；4K 动作局仍坏窗：R87 62.84→73.21%、DMA 9.32ms（已知问题未解）；早段 04:32 同代构建 99.85% |
+| A7AC，16:05 清理版 INI | FF7 Rebirth / FSR(FFX)→DLSS | R87 79.01%@902 → 92.31%@2102；DMA 6.30ms；XFG 5x |
+| 12-25 / 12-27 早段多颗构建 | GTA6（LMB 版）/ NGX | 12-25 长跑 64 分钟；09:20/10:02 R87 99.87/99.92%；取消 LMB 锁帧后正常；最终 A7AC 仅启动未 arm |
+| 12-24 Feeder-only 测试局（1FE056 等） | FF7 Rebirth / RE4 / DX12 Feeder | 两局跑通（R87 91.12% / 98.65%）；用户反馈 Feeder 向量/深度质量低于原生，老游戏建议 2x |
+
+### 边界 / 已知问题
+
+- **Feeder 画质**低于原生，帧生成果冻感更明显；**用 Feeder 的老游戏建议只开 2x**。
+- **BO3 4K**：DMA ~9.3ms、动作激烈时 R87 掉到 62–73% 是已知问题，本版未解决；建议 2x / 降低负载。
+- **GTA6 vodka 版**：旧版跑通过；更新后的架构未在 vodka 上实测（clean-060 曾在 vodka 出现 End 后 device hang，已回滚旧稳定版）。
+- 通用 INI 铺开后（16:20）只有 RE4、只狼完成实跑；CP 的 Feeder=1 + 空 preset 组合、BO3/FF7 的通用版重跑未做；LMB 最终 A7AC 仅启动检查。
+- 其余边界沿用 12-24：online/反作弊自评估；仅 render-side；app swapchain 重建不在范围；无契约 TAA 需显式 legacy 等。
+
+### 包
+
+- `MGPU_Bridge_pack_20261227_full.zip`（全量，含运行库）/ `MGPU_Bridge_pack_20261227_lite.zip`（轻量，不含大件运行库）；包内 `presets\` 提供六款实测 preset；默认 `game_root\ReShadePreset.ini` = 空 preset。
+- 源码 tag：`feeder-dx11-20261227`；包内 `source\bridge\` 有完整源码 zip + 相对 12-24 的补丁。
 
 ## 2026-12-24 — 手动 End arm；游戏内热改超分挡位无需重启（clean-060）
 

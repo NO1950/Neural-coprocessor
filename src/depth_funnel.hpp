@@ -104,8 +104,8 @@ struct input
     std::uint32_t n = 0u;
 
     // D1 (2026-11-11): DepthFollowContract=1. Skip the sticky hold and take
-    // whatever the game declares THIS frame - the posture the vector side
-    // settled on (MvecFunnel=0: copy what the game hands over, no pin).
+    // whatever the game declares THIS frame - the vector side's
+    // copy-what-the-game-hands-over posture, applied to depth.
     // Default off: PBZ declares two depth handles alternately and whether they
     // carry the same image is still being measured.
     bool follow_contract = false;

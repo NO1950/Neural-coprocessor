@@ -1,24 +1,64 @@
-# Neural Coprocessor / MGPU Bridge（clean-060 架构翻新：契约 owner · 同帧 GuideRecord · 手动 End arm）
+﻿# Neural Coprocessor / MGPU Bridge（2026-12-27：Feeder 兜底 · 一份通用 INI · 大扫除）
 
 **让第二张显卡跑游戏的 DLSS 神经渲染，第一张显卡继续渲染游戏。**
 
+> **给玩家的最简规则**：**看到实际游戏画面再按 End 就行。** 有原生超分的游戏会自动走原生；没有原生超分的老游戏（如 BO3、只狼）用 **Feeder 兜底**。不要在标题/读盘/菜单阶段按 End。
+
 **[English](README_EN.md)** | **简体中文**
 
-![release](https://img.shields.io/badge/release-clean--060--20261224-orange)
+![release](https://img.shields.io/badge/release-feeder--dx11--20261227-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-**[下载](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[English](README_EN.md)** · **[12-24 更新](docs/UPDATE_20261224_ZH.md)** · **[HDR 说明](docs/HDR_20261205_ZH.md)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
+**[下载](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[English](README_EN.md)** · **[12-27 更新（人话版）](docs/UPDATE_20261227_ZH.md)** · **[HDR 说明](docs/HDR_20261205_ZH.md)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的维护分支（fork），默认分支为 `pr/060-xess-fg`。当前版本是 **clean-060 架构翻新：统一选卡 / 契约 owner 单写者 / Seal v4 同帧账与 NR·XeFG 共用 GuideRecord，最后以手动 End + 无时钟 fresh arm 收口**。原作者是 **Marcelo Guibout**；XeSS-FG、向量/深度通道、窗口/面板、HDR、FSR2→DLSS、REFramework 整合、契约 owner 与当前 arm/guide 生命周期由 **NO1950** 维护。许可证仍是 MIT。
+本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的维护分支（fork），默认分支为 `pr/060-xess-fg`。**当前版本（2026-12-27）** = clean-060 的延续：在 12-24 的契约 owner / 同帧 GuideRecord / 手动 End 架构之上，加入 **Feeder 兜底提供者**（让没有原生超分的老游戏也能跑）、**声明深度 ARM**、**FSR2 门控**与**一份通用 INI**，并删掉旧 Calib / census / tap 学习 / 旧探针。原作者 Marcelo Guibout；本 fork 由 NO1950 维护，MIT。
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> 最新构建：**`2,254,336 B / B7AAB360…809D52 / 2026-12-24 06:49:42`**
+> 最新构建：**`A7AC6B87…` / 1,999,872 B / 2026-12-27 14:30:06**
 >
-> 包：`MGPU_Bridge_pack_20261224_full.zip`（278,088,940 B / 43 文件，全量）/ `MGPU_Bridge_pack_20261224_lite.zip`（14,865,952 B / 27 文件，轻量，不含大件运行库）。
+> 包：`MGPU_Bridge_pack_20261227_full.zip`（全量，含运行库）/ `MGPU_Bridge_pack_20261227_lite.zip`（轻量，不含大件运行库）。SHA-256 见 release 附件说明与包内 `SHA256SUMS.txt`。
 
 ---
+
+## 2026-12-27 · 先看这一版（玩家版）
+
+**一句话**：让没有原生超分的老游戏也能用；配置从“每款一份”变成“一份通用 INI”；旧崩溃源删掉一大批。完整人话版、实测数字和包内容见 **[docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)**。
+
+### 这版最重要的 5 件事
+
+1. **Feeder 兜底（新）**：没有原生 DLSS/FSR 的老游戏（BO3、只狼实测）也能用。Feeder 用 `DLSS5_Feed.fx` 从画面现算向量/深度；有原生超分时它主动让位。**`Feeder=1` 不会自己开光流，光流跑不跑只看 preset 的 `Techniques=`。** Feeder 画质不如原生，**老游戏建议只开 2x**。
+2. **一份通用 INI**：157 键、无死键；`Feeder=1`，NGX/FFX/FSR2 钩子全开；默认 **2x**（`XeFGFrames=1`）、`NRScale=0.75`、`StructureStrength=1.0`。FSR2 键有门控，不再拖慢没有 FSR2 的游戏。
+3. **空 preset 也能 ARM**：只要游戏原生声明了深度，不需要 depth tap、不需要光流。CP2077 16:03 实测：`DECLARED-ONLY ARM`，R87 98.36%，DMA 4.39ms。
+4. **大扫除**：老 Calib 校准器退役，旧普查 / 旧 tap / R280 / 旧探针删除；构建 2,254,336 → **1,999,872 B**，源码净删约 7,100 行，ctest 9/9。
+5. **稳定 / GTA6**：End 重绑修复；Feeder 准入按每次 arm 重置（原生↔Feeder 可同进程切）；GTA6 LMB 的拖影/果冻根因是 **LMB 自带锁帧**，`frame_rate=0` 后正常。
+
+### 这轮实测的游戏
+
+| 游戏 | 结果（摘要） |
+|---|---|
+| CP2077 | 原生 NGX + 空 preset：声明深度 ARM 成功，R87 98.63→98.36%，DMA 4.39ms |
+| BO3 | Feeder（DX11）链路通；4K 动作场景仍是坏窗（R87 62–73%、DMA 9.3ms，已知问题）；早段同代构建 99.85% |
+| RE4 | 原生 FSR2→DLSS：R87 98.99/99.16%，5x |
+| FF7 Rebirth | 原生 FSR/FFX→DLSS：R87 79→92.31%，DMA 6.30ms，5x |
+| 只狼 | Feeder（DX11）2x：R87 92.78→99.41%@4801 / 99.22%@5401，DMA 6.66ms |
+| GTA6（LMB 版） | 本轮多次通过；关掉 LMB 锁帧后正常（R87 99.87/99.92%）。最终 A7AC 仅启动检查 |
+| GTA6（vodka 版） | 旧版跑通过；**更新后的架构未在 vodka 上实测** |
+
+> **GTA6 的 LMB / vodka 提醒**：用 MGPU Bridge 帧生成时，**不要用它们启动器自带的锁帧，最好完全不锁帧**（LMB：`lmb.toml` `[display] frame_rate = 0`）。锁帧会让帧节拍和 guide 对不上，出现拖影/果冻。
+
+### 怎么用（三步）
+
+1. 解压包；选 preset（`presets\`：CP 空、BO3 feed-camera、只狼 feed、RE4/FF7 depthtap、GTA6 LMB depthtap）。
+2. `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "<游戏目录>" -PresetFile "presets\ReShadePreset.XXX.ini"`（自动备份）。
+3. 启动游戏 → **看到真实画面后按 End** → 等桥画面；改档位/RT 按 End OFF→ON；退出跑 `check.ps1`。
+
+**详细版（含每款数字、preset 表、已知问题）→ [docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)。**
+
+---
+
+> **以下为技术详细记录（12-24 起，保留给需要深入/复现的读者；第一次看可只看上面的玩家版摘要）。**
 
 ## 2026-12-24 — clean-060 架构翻新：先看全貌
 
@@ -45,9 +85,36 @@
 
 ---
 
+## 2026-12-27 · 老 Calib 校准器退役，只保留 NGX 参数表捕获
+
+- **`Calib` / `CalibRung` / `CalibProbe` 已从源码和活动 Ini 删除，不再读取。** 旧校准器靠改其他模块的 IAT、扫写缓存指针的数据段、私有副本探针来抓表，曾多次导致游戏崩溃；这套 installer、扫描器、探针和 `TraceNvapi` 已从 `calibrator.cpp` 删除。
+- **保留的是同一张表：** `calibrator::capture()` / `store_table` / `read()` / 契约 owner ledger / `publish_external()` / FFX/FSR2/RE/Feeder 共用发布。**表捕获只由 `NgxHook=1` 的 NGX 内联钩子喂数据，且默认 always-live（每次 Evaluate 都读）**；没有 Calib 模式、没有 latch 模式、没有安装栅栏回退。`NgxHook=0` 或构建不含内联钩子时没有 NGX 表，不存在旧路兜底。
+- 新日志：`[R377] NGX TABLE CAPTURE ARMED BY INLINE HOOK (always-live, source=inline-NGX)`；周期表摘要 `[R101] CALIBRATOR mode=live source=inline-NGX | creates=… releases=… live=… … evaluates=… captured=… eval-copies=…`。旧 `rung/site/slots/data-slots/modules/gpa-calls/resolved` 字段已删。
+- 改动的配置：`assets/mgpu.ini` 去掉 Calib 键；CP2077 09:10 实跑确认内联 NGX 捕获的表仍供 NR、owner、Feeder/NGX 使用（`[R101] ... mode=live source=inline-NGX`，captured 随 evaluate 增长，eval-copies 在 arm 后变为 99）。**2026-12-27 09:19 已把同一 `B274…` 新 addon 部署到只狼、RE4、FF7、LMB 根目录，并删掉它们活动 `mgpu.ini` 的 Calib 键；这四款待用户实跑回归，暂不写“已验证”。** LMB 的旧 `bin\` 桥仍保留原样，实际 root `larp.exe` 入口用新 addon。**其余游戏仍装旧 addon，暂保留旧 `Calib=0`；旧二进制会把缺失的 Calib 默认成2并重新走写内存安装器，必须逐标题先换新 addon 再删键。** 旧备份/旧报告只作历史，不要把旧键写回新配置。
+
+---
+
+## 2026-12-27 · 旧 tap/普查残留清理（`AUDIT_0830` 续）
+
+- **tap 兼容层与旧错误屏删除**：`probe::tap_state()`、`set_tap_self_enable()`、`note_scene_size()`、GPU1 的 `ui_set_tap_state()` / `ui_set_game_fx_absent()` 与全部调用点；`E201/E202/E203/E204` 屏幕宏和 E203/E204 分支一起删。现在不再存在恒真的 `tap_state < 0 → ERROR 204` 假条件，屏幕只按真实 arm/held 状态显示。
+- **旧内容探针/实验整块删除**：`[R486]` 向量窗口、`[R257]` 三次向量单位探针、`[R811b]` 深度窗口、`StopReset`（R141g）、`StrobeCalib/StrobeHold`（R338 12 档 stepper）及对应 state/readback/调度/日志/启动说明。`MVecProbeEvery` / `DepthProbeEvery` / `StopReset` / `StrobeCalib` / `StrobeHold` 不再读取；`MVecLatchOffset` 这个仍在用的 R338 latch 保留。`R244` 深度极性自检因仍承担 F32 自愈**保留**；`DepthFunnel/DepthCarry`、`R118` 自动 eval 回退、`MVec=1` 合成对照仍承载现路线/对照，**未删**。
+- **死字段/死代码**：删 `own_route_delivered/copies`、`depth_tap_a1_blocked`、`rw_idle_at`、`swapguard_said`、`mvec_fills`、`nrs_ev_fresh`、`mvec_gate_skips/mvec_carried`、`contract_fault` 等只写不读成员，以及两段编译不参与的旧 `#if 0`（flip-thread、RE A3 copies）；用引用扫描复核剩余 `stream_state` 成员无写而不读。
+- **旧键名/误导注释清除**：删 `FgOurs`、`MVecFunnel`、`MVecLearned`、`MVecTap/MVecProbe/MetaProbe`、`R257/R305/R486/R811b`、`tap/census/lateral` 等旧路径注释与日志字面量；现源码只保留当前路线说明和少量明确的移除历史（如 FSR2 `CENSUS-REMOVED`）。
+- **Ini 清理**：`assets/mgpu.ini` 删 `MetaProbe`、`MVecProbe`、`MVecTap`、`StrobeCalib/StrobeHold`、`MVecProbeEvery/DepthProbeEvery`、`StopReset` 及大段旧 `MVecSweep/MVecUnits/MVecExtract/MVecSource/MVecPin` 说明/死键；删掉无消费者且仍是 0.2.x 快照的 `reference/mgpuPERFORMANCE.ini`、`mgpuQUALITY.ini`。已部署新 addon 的活动配置（CP2077、只狼、RE4、FF7、LMB root）删除死键与相应注释：CP2077/RE4/FF7 各仅 StrobeCalib，Sekiro 21 个、LMB 18 个旧键；其它仍装旧 addon 的游戏配置**未改**。
+- **验证**：`ALL_BUILD`/ctest 9/9 通过；构建字符串确认不再包含 `[R486]/[R257]/[R811b]`、`StopReset`、`StrobeCalib`、`MVecProbeEvery`、`DepthProbeEvery`、`E203/E204`、`ERROR 203/204`、`tap_state` 等。（真实游戏回归仍按各局日志归档。）
+- **部署状态**：`1C89…` 是清理候选；`C0BB…` 加 LMB 深度行距修复（已在 10:02 局实跑确认生效：`DEPTH CONSUMER STRIDE ADOPTED`，旧 uncopyable WARN 0）；**D743…** 再加 NR guide 分辨率匹配 + MVLowRes scale 修正（`NRGuideMatch=1` 显式开启），**已只部署 LMB root**（root `larp.exe` 未动；LMB config 加 `NRGuideMatch=1`，保留用户 `NRPreset1=1`）；CP/Sekiro/RE4/FF7 仍 B274。诊断见 [LMB depth-stride](<C:/Users/Administrator/Desktop/dlss5/40_reports/DIAG_20261227_1000_LMB_DEPTH_STRIDE_ZH.md>)、[LMB NR guide 分辨率](<C:/Users/Administrator/Desktop/dlss5/40_reports/DIAG_20261227_1035_LMB_NR_GUIDE_RES_ZH.md>)；D743 待 LMB 实跑确认，其它四款未覆盖。
+- **CLOSED 10:45（用户实机）**：LMB 伪影/果冻根因是 **LMB 锁帧 `lmb.toml [display] frame_rate=30`**；取消锁帧（`frame_rate=0`）即正常。上述 D743/C0BB 的尺寸/比例/行距改动**不是主因**，仅为未证实实验与代码卫生，不再宣称治 LMB。见 [CLOSED_LMB_FRAMERATE_LOCK](<C:/Users/Administrator/Desktop/dlss5/40_reports/CLOSED_20261227_1045_LMB_FRAMERATE_LOCK_ZH.md>)。
+- **11:00 现场状态（覆盖上面两条）**：按用户要求清掉本轮 LMB 改动（`gpu1_context.cpp` 的 R376d 行距修复 / R850 guide-match / MVecScale 修正及 `feeder_provider.cpp` 的 scope 日志修复），源码恢复到 **1C89** 清理后快照（`00_backups/20261227_0957_before_lmb_depth_pitch_fix/src`，逐文件一致；干净重建 `E45F…` 仅差 14 字节 build 时间字符串，ctest 9/9），**现场部署归档 `1C89F62A…A345`**（2,017,792 B）。六款统一部署：CP2077、BO3、FF7、LMB root、Sekiro、RE4 → 同一 `1C89` addon + **同一份 INI `7CC6E0F9…2000`**（61,235 B = 当前 RE4 `mgpu.ini` 原样 + 末尾追加 `Feeder=1`；无任何按游戏特调）。现场备份 `00_backups/20261227_1100_before_uniform_1C89_deploy/`；部署清单 `60_packages/20261227_1100_UNIFORM_1C89_REGRESSION/`；报告 [UNIFORM 1C89 部署](<C:/Users/Administrator/Desktop/dlss5/40_reports/DEPLOY_20261227_1100_UNIFORM_1C89_REGRESSION_ZH.md>)。**用户跑六款回归，验收前不称通过。**
+- **11:25 现场状态（覆盖上一条的二进制，INI 不变）**：统一 INI 把 `FfxBackend=1/FfxPassProbe=1/FfxFsr2Hook=1` 带进所有游戏，而 1C89 里 `FfxBackend/FfxPassProbe` 任一为1都会在**所有游戏**注册 FSR2 pass anchor 的 11 个 ReShade 热路径事件 + slot/resource catalog；CP2077/BO3/FF7/Sekiro 实际都没有 FSR2 pass（`FSR2 PASS SEEN=0`），旧 CP/BO3/FF7 日志 anchor=0，新日志 CP/BO3/FF7 为 1/1/4 次 `R381k ANCHOR`（FF7 是 addon 重注册4次），`R381g` 256/256/153/133 条未知 pass；RE4 是真 FSR2（10 pass/10 `R381o REPLACE`），所以旧局/新局 anchor 都正常。**修复候选 D62E**：`fsr2_core` 增加 `g_profile_pass_seen` 原子门，首个当前 profile pass 初始化前，bind/push/dispatch/barrier/copy/resource 热回调只做原子 early-return（`init_pipeline` 留着识别 pass；`FfxDumpOnce`/TAA 保持旧全路径）；真实 FSR2 标题 pass 初始化后照旧全开。**六款已全部部署 D62E `D62ED19F…7082`（1,998,848 B）+ 原统一 INI `7CC6E0F9…2000`**；备份 `00_backups/20261227_1125_before_anchor_gate_CP_BO3/`、`..._remaining4/`；包 `60_packages/20261227_1125_UNIFORM_D62E/`；诊断 [FSR2 anchor gate](<C:/Users/Administrator/Desktop/dlss5/40_reports/DIAG_20261227_1125_FSR2_ANCHOR_GATE_ZH.md>)。**FF7 “NR 被卡掉→XeFG 不对齐”日志未直接证明 XFG 显式丢帧（gap=0/framesPresented5，R87 88.21%@1 反好于旧 71.12%@1）；已证的是探针热路径与 SEAL lat 新50–73ms vs 旧30–47ms。等用户复测，验收前不称通过。**
+- **12:22 回退状态（覆盖上条；停止排查）**：按用户要求，源码与六款现场全部回退到 **END统合完成 / calib清理前**。源码=`20_builds/20261227_0828_END_UNIFY_FINAL_2B30/src`（与`00_backups/20261227_0838_before_calib_purge/src`同），2B30 `2B302708…31D5`/2,039,296B（CP 08:22 END统合实跑）。CP=2B30+0838原`CP2077.mgpu.ini`(69BBF72D…, XeFGFrames1, Feeder1, NgxHook1, NRScale.80)+原ReShade/preset(ACA8AB25…, DLSS5_Feed enabled)；FF7/RE4=978DC4B7+0919备份ini；Sekiro/LMB=82857303+0919备份ini；BO3=FE1069D5+1100备份ini/ReShade。回退前现场全量备份 `00_backups/20261227_1225_before_END_2B30_rollback/`。报告 [ROLLBACK END 2B30](<C:/Users/Administrator/Desktop/dlss5/40_reports/ROLLBACK_20261227_1225_END_2B30_ZH.md>)。**边界**：2B30仅在CP 08:22 Balanced验证；其它为各自calib前历史构建、未再实跑；本轮不再宣称任何修复。
+
+---
+
 ## 用户可见行为（最后一步）：手动 End arm；游戏内改超分挡位无需重启
 
 **一句话**：默认不再自动 arm；进游戏看到原生画面后按 **End** 启动；之后在游戏里改 DLSS/FSR 超分挡位或 RT，按 **End OFF → End ON** 走一次 fresh arm 即可生效，**不需要退出游戏**。
+
+**玩家最简规则**：**看到实际游戏画面再按 End 就行**（不用等很久，也不用先看日志）。游戏能正常出画，基本八九成有原生超分，会自动给出向量/深度；如果没有原生超分、或者游戏本身没有提供这些声明，那大概率就是该 **Feeder 兜底** 的场景。实际日志以 `OWNER FRAME` / `R63` / `R78` 为准。
 
 ### 先读：手动 arm（默认）
 
@@ -64,6 +131,11 @@
 - 适用：游戏内超分质量/模式、RT 等 **render-side** 变化（输出 swapchain 不变）。
 - 不保证：改实际显示分辨率/全屏模式导致 **app swapchain 重建**；这类需重启/专门的 chain re-arm。
 - RE4 5892 实测：4 次 End OFF/ON、5 次 arm、4 次 NGX session 复用、10 次 `CreateFeature Success`、4 次 `DestroyParameters Success`、5 次 XFG generation 重开；末段 `OWNER FRAME complete=yes pair=both`、`XFG GUIDE pair=1`、`tags=4201 fails=0`。
+- **2026-12-27 End 生命周期修补（CP2077 实跑）**：
+  - fresh arm 的 `CreateFeature` 初始化栅栏现在**复验 `GetCompletedValue() >= target`** 才放行，不再把共享自动复位事件的提前唤醒当完成（07:42 日志：target=2 / completed=1 / wait=WAIT_OBJECT_0）。修后多次 End OFF→ON 不再 TDR。
+  - **Feeder 准入门改为 arm 级**：显式 End ON 推进一次 provider-selection epoch（owner 的 `reset_serial`，同时清掉上一 arm 的 `lost_src`）；Feeder 在游戏线程消费该 token，重读 `Feeder=1`、清本地 native veto、置新表 `reset=1`，并让第一帧给原生一次发布机会。**同一 arm/epoch 内仍是单 owner、native 先到 Feeder 让位**；游戏内换模式后按一次 End OFF→ON 就开始下一 arm。
+  - CP2077 同进程回环实测：NGX（DLSS）→ End → **TAA 后 Feeder 绑定**（`BOUND owner=8`、`CONSUMER READY owner_src=8`）→ End → **回 DLSS 后恢复 NGX**（`BOUND owner=1`、`CONSUMER READY owner_src=1`）。完整证据见 `40_reports/END_LIFECYCLE_20261227_0800_ARM_SCOPED_FEEDER_ZH.md`。
+  - 边界：`NgxHook/FfxHook/FfxBackend/TaaBackendBridge/TaaProfile/DepthTransport` 等**钩子或事件注册**仍是启动时一次性，不在本版热切换范围；XeFG 的冷启动 `XeFG=0`→运行中开 `1`→End 延迟接管代码已写但未独立实跑，已选热重绑/`XeFGGen`/倍率路径也未做全覆盖；换 guide/provider 的 arm 后应重新看 `genResult`，不要以“有桥画面”推定帧生成仍在插帧。
 
 ### 补充运行细节
 
@@ -82,7 +154,7 @@
 | **6F22** | **CP2077 / NGX** | `depth-handle-not-owned=0`、`ERROR=0`、`R188=112`；无闪烁、FG 正常 |
 | **5892** | **RE4 / FSR2→DLSS** | 4 次 End OFF/ON、fresh arm、NGX 复用、XFG pause/resume、末段 complete/both |
 
-**边界**：仅覆盖 render-side 变化（输出 swapchain 不变）；严格配置下无 owner 只等/withhold，无自动 no-contract 回退；**无契约 TAA** 必须显式 legacy 配置（TAA A2/LUMA 当前只识别，不是 owner）；**CP2077 自带 FSR2.1/TAA** 不在 FFX 钩子覆盖内且默认 `MVecTap=0`，请用 DLSS 或显式 legacy/tap；`handle_set` 为 rolling32（当前 fresh handle 必接受，滑出窗口旧 handle 仍拒绝）。不是全游戏矩阵。
+**边界**：仅覆盖 render-side 变化（输出 swapchain 不变）；严格配置下无 owner 只等/withhold，无自动 no-contract 回退；**无契约 TAA** 必须显式 legacy 配置（TAA A2/LUMA 当前只识别，不是 owner）；**CP2077 自带 FSR2.1/TAA** 不在 FFX 钩子覆盖内，请用 DLSS（NGX）或 Feeder 兜底（旧 `MVecTap`/候选普查已删除，没有 tap 回退）；`handle_set` 为 rolling32（当前 fresh handle 必接受，滑出窗口旧 handle 仍拒绝）。不是全游戏矩阵。
 
 **包（默认文件 = RE4 实测部署）**：
 - 全量 `MGPU_Bridge_pack_20261224_full.zip`（278,088,940 B / 43 文件 / SHA-256 `dcd2af6d…112304`）：RE4 默认 `nvngx.dll_mgpu_bridge.addon64`（B7AA）、`mgpu.ini`（62,229 B / `FBD4EE1A…028B2`）、`panel_simple.txt`（7,433 B / `B42E8471…19809`；33 控件行全注册 + 33 `ui.*` 标签）、REFramework/ReShade/DLSS/XeSS 库、depth tap、runtime、文档/脚本/源码。
@@ -435,7 +507,7 @@ Kcd2Hdr10=0            ; 仅 KCD2 HDR10 + XeSS-FG 设 1
 | `[MGPU][P9.0] … dxgi=10/24/28` | 游戏输出格式：10=scRGB，24=HDR10，28=SDR |
 | `[MGPU][R139b] src=ngx` / `[R78] scale=(1.000,1.000)` | 向量通道在用游戏声明的向量 |
 | `[MGPU][R376] … copied …` / `[R376b] depth refusals by door` | 深度通道拷贝/逐门拒绝 |
-| `[MGPU][R809c] DEPTH CARRY` / `[R811b] src=carried` | DF-11 深度保持生效 |
+| `[MGPU][R809c] DEPTH CARRY` | DF-11 深度保持生效（kept/used/stale） |
 | `[MGPU][R141o] SignalAt=3 CONDITIONAL` | 游戏自带 FG 的条件信号门 |
 | `[MGPU][NRHDR] COLOUR BRIDGE ON … (NrHdrScrgb=auto)` | scRGB 颜色桥已启用 |
 | `[MGPU][NRHDR] auto: format 24 … off` | fmt24 不需要桥，自动关（正常） |
@@ -457,14 +529,15 @@ Kcd2Hdr10=0            ; 仅 KCD2 HDR10 + XeSS-FG 设 1
 ```powershell
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release --target mgpu_bridge
+ctest --test-dir build -C Release   # 9/9
 ```
 
 输出：`build/mgpu_bridge.addon64`。本版实测构建身份：
 
 ```text
-2,008,064 B
-SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
-2026-12-05 13:04:16
+1,999,872 B
+SHA-256 A7AC6B87E2CA83EF392A19C6F970078242A641DEB465B4A0E2D48B799299C81E
+2026-12-27 14:30:06
 ```
 
 不提交 `build/`、`ext/`、`third_party/xess_fg/*.h`（见 `.gitignore`）。
@@ -473,6 +546,10 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 
 ## 已知限制
 
+- **Feeder 画质**低于原生（向量/深度是算出来的），帧生成果冻感更明显；**用 Feeder 的老游戏建议只开 2x**（`XeFGFrames=1`）。
+- **BO3 4K 是已知性能问题**：Feeder 链路正常，但跨卡搬运约 9.3ms，动作激烈时 R87 会掉到 62–73%（未解决）；建议 2x / 降低负载。早段 04:32 同代构建 99.85%。
+- **GTA6 LMB / vodka 锁帧提醒**：用桥的帧生成时**不要用启动器自带锁帧，最好完全不锁帧**（LMB：`lmb.toml [display] frame_rate=0`）。vodka 版旧版跑通；**更新后的架构未在 vodka 上实测**，想试先备份。
+- **本版实跑范围**：CP2077、BO3、RE4、FF7 Rebirth、只狼、GTA6（LMB）；其余未实测。最终 A7AC 上通用 INI 铺开后 RE4/只狼已实跑；CP（Feeder=1 + 空 preset）、BO3/FF7 的通用版重跑未做；LMB 仅启动检查。
 - **HDR + XeSS-FG 只支持 HDR10**，这是 DLSS/XeSS 开发者指南的格式契约，不是本项目的门控选择。
 - **scRGB 线性 HDR 只能保证 NR**；要 FG 必须找游戏自己的 HDR10 通道，或放弃 HDR。
 - KCD2 的 `Kcd2Hdr10=1` 只对 `WHGame.dll` `0x6A350E20 / 0x05B2D000` 且 175 字节回调匹配的构建有效；游戏更新后可能失效（会安全跳过，不会硬改）。
@@ -480,7 +557,7 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 - **XeSS-FG 必须 `DcompOverlay=0`**：`DcompOverlay=1` 的合成链没有 HWND，`InitFromSwapChain` 返回 `-18`，约 9 ms 后进程死；独占全屏也不支持，请用无边框窗口。
 - **6x 只做进去了，没测**（KCD2 锁 30fps，30×6=180 > 165Hz）；`XeFGMaxInterp=5` 是 baked ceiling，面板 2x–6x。
 - **4x/40fps 的高负载切换会掉帧**：是 Present 预算问题（占空比 100%），未解；5x/30fps 有余量。不要把它宣传成“任何场景都丝滑”。
-- 向量/深度通道只在 PBZ、RE4、KCD2 上实测；其它标题需要自己看 `[R63]`/`[R376]`/`[R78]`。
+- 向量/深度通道已在本轮六款上实测；其它标题需要自己看 `[R63]`/`[R376]`/`[R78]`。
 - `DepthTransport=3` 需要游戏自己的 DLSS 表；RE4 没有 DLSS，用 `DepthTransport=1`（output size）。
 - `FgCutReset` 默认关；它只对“标题自己声明 Reset”的路径生效，不改变帧号 gap 规则。
 - R301 只处理“克隆显示适配器”这一类；换卡/换驱动仍需重新核对适配器。
@@ -492,6 +569,7 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 ## 版本与文档
 
 - 变更记录：[`CHANGELOG.md`](CHANGELOG.md)
+- 本次更新（人话版）：[`docs/UPDATE_20261227_ZH.md`](docs/UPDATE_20261227_ZH.md)（英文：[`docs/UPDATE_20261227_EN.md`](docs/UPDATE_20261227_EN.md)）
 - 本次 HDR 技术说明：[`docs/HDR_20261205_ZH.md`](docs/HDR_20261205_ZH.md)
 - 深度链路计划/账本：[`docs/20261202_depth_lane_PLAN_ZH.md`](docs/20261202_depth_lane_PLAN_ZH.md)、[`docs/20261202_depth_lane_LEDGER_ZH.md`](docs/20261202_depth_lane_LEDGER_ZH.md)
 - R301 适配器选择：[`docs/R301_ADAPTER_SELECTION.md`](docs/R301_ADAPTER_SELECTION.md)

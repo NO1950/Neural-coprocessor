@@ -1,42 +1,17 @@
 // ---------------------------------------------------------------------------
-// calibrator.cpp - R101. THE CALIBRATOR.
+// calibrator.cpp - NGX parameter-table capture + one-publisher contract.
 //
-// See calibrator.hpp for why this exists. This file is the mechanism.
+// [CALIB-PURGE 2026-12-27] The old calibrator installer is DELETED: no IAT
+// swaps, no GetProcAddress interception, no writable-data scans, no private
+// copy/sentinel probes, no TraceNvapi. Those wrote memory in other modules and
+// caused repeated game crashes. Table capture is now armed ONLY from the NGX
+// inline hook (alt_ngx_hook.cpp), through arm_external()/external_*(), and is
+// always live: no Calib/CalibRung/CalibProbe key is parsed.
 //
-// THE INTERCEPTION POINT, and why it is an import table and not a code patch.
-// Both routes into NGX resolve NVSDK_NGX_D3D12_EvaluateFeature by name through
-// GetProcAddress - Dragon Sword from its own statically linked SDK glue,
-// Plague Tale from inside sl.common.dll. So the function pointer the caller
-// ends up holding came out of GetProcAddress, and GetProcAddress itself is an
-// IMPORTED symbol sitting in a writable slot in every module's import address
-// table. Swapping that slot is a single aligned pointer store. Nothing is
-// patched inside anyone's code, no instruction is relocated, no length
-// disassembler is needed, and putting it back is the same store in reverse.
-// That is why there is no third-party dependency here.
-//
-// MATCHING BY ADDRESS, NOT BY DLL NAME. Modern binaries import GetProcAddress
-// from an API set - api-ms-win-core-libraryloader-l1-2-0.dll and friends -
-// rather than from kernel32.dll, and which one varies by toolchain and by
-// Windows build. Walking descriptors looking for "kernel32.dll" therefore
-// misses real callers. So this walks EVERY descriptor and EVERY thunk in the
-// module and compares the SLOT'S CURRENT VALUE against the real
-// GetProcAddress address. An api-set forwards to the same function, so the
-// resolved pointer is identical and the comparison cannot be fooled by naming.
-//
-// WHAT WE DELIBERATELY DO NOT PATCH: our own module. gpu1_context resolves the
-// same entry point to drive DLSS-NR, and if its IAT were patched our own
-// evaluates would be captured as if they were the game's - we would read our
-// own settings back and call it ground truth. Skipping self is what keeps the
-// tap a measurement of the GAME.
-//
-// THE ONE HONEST LIMITATION. If a module called GetProcAddress and stored the
-// result BEFORE this file installed, patching its import slot afterwards
-// changes nothing - it is holding the real pointer in a variable we cannot
-// see. The addon loads at ReShade init, which is before a game creates its
-// DLSS feature in every title measured so far, so this should not bite. It is
-// not silent if it does: resolved=0 with evaluates=0 in the R101 line means
-// exactly this and nothing else, and the barrier path is untouched and still
-// driving.
+// The retained mechanism reads NVSDK_NGX_Parameter blocks from the game's own
+// NGX Create/Evaluate calls, stores the scene table, and lets NR/MVec/depth and
+// XeFG consume it under the single-owner-per-epoch ledger. FFX/FSR2/RE/Feeder
+// publish through publish_external() into the same table and owner ledger.
 // ---------------------------------------------------------------------------
 
 #include "calibrator.hpp"
@@ -44,8 +19,6 @@
 #include "fg_map.hpp"   // D2.0 NR step one (NRFrameFilter=1), read only; off = one load per call site
 #include "t119_keys.hpp"   // R300 (T1.19, Dom): R300b SceneHandleSet, R300f2 FeatureDiag - absent = off
 
-#include <tlhelp32.h>
-#include <intrin.h>   // R245: _ReturnAddress for the nvapi trace
 #include <d3d12.h>
 
 #include <atomic>
@@ -160,34 +133,35 @@ typedef NVSDK_NGX_Result(NVSDK_CONV *pf_create11)(
     NVSDK_NGX_Parameter *InParameters,
     NVSDK_NGX_Handle **OutHandle);
 
-typedef FARPROC(WINAPI *pf_gpa)(HMODULE, LPCSTR);
-
 // ---- STATE ----
 
+// [CALIB-PURGE 2026-12-27] The legacy installer (IAT swaps, cached-pointer
+// data scans, their probes and TraceNvapi) is gone. Table capture is armed
+// only by altngx::arm_external; mode 2 = live capture on every game evaluate.
 std::atomic<int>  g_mode{0};
-// R110. Which install rung is allowed to run: 0 both, 1 the import swap
-// alone, 2 the data-section scan alone. Separate from g_mode because the two
-// answer different questions - g_mode is what we do once NGX is running,
-// g_rung is what we are allowed to touch before it ever is.
-std::atomic<int>  g_rung{0};
 std::atomic<bool> g_installed{false};
-const char *g_site = "?";   // R101b: which event installed us
 
-pf_gpa      g_real_gpa   = nullptr;
 pf_evaluate g_real_eval  = nullptr;
 pf_create   g_real_create= nullptr;
 pf_release  g_real_release = nullptr;   // R183
 pf_evaluate11 g_real_eval11    = nullptr;   // R232
 pf_create11   g_real_create11  = nullptr;   // R232
 pf_release    g_real_release11 = nullptr;   // R232
+// [NGX-TABLE 2026-12-27] Per-thread originals installed by altngx's detours. The
+// inline route can hook several NGX modules at once; one global real pointer per
+// API is not sufficient, so a detour borrows its own module/export trampoline
+// for the duration of one external_* call. Empty means the ordinary globals.
+thread_local pf_evaluate   t_ext_eval12   = nullptr;
+thread_local pf_create     t_ext_create12 = nullptr;
+thread_local pf_release    t_ext_release12 = nullptr;
+thread_local pf_evaluate11 t_ext_eval11   = nullptr;
+thread_local pf_create11   t_ext_create11 = nullptr;
+thread_local pf_release    t_ext_release11 = nullptr;
 std::atomic<unsigned long long> g_evals11{0}, g_copies11{0}, g_skips11{0};   // R232
-
-HMODULE g_self = nullptr;
 
 // Counters. Every one of these answers a question the log would otherwise have
 // to guess at, which is the standing rule in this project after R80.
-std::atomic<unsigned long long> g_gpa_calls{0};    // GetProcAddress seen
-std::atomic<unsigned long long> g_resolved{0};     // times NGX eval handed out
+std::atomic<unsigned long long> g_resolved{0};     // capture route armed (1; kept for installed-route readers)
 std::atomic<unsigned long long> g_evals{0};        // evaluates intercepted
 std::atomic<unsigned long long> g_captures{0};     // evaluates we read
 // R825 freshness: completed publications to g_tbl. Increment AFTER g_tbl and
@@ -224,8 +198,6 @@ std::atomic<unsigned long long> g_latch_refused{0};// R180: set full, handle dro
 // has to be respected.
 std::atomic<int> g_sf_path{-2};
 std::atomic<bool> g_sf_promoted{false};
-std::atomic<unsigned long long> g_slots{0};        // IAT slots patched
-std::atomic<unsigned long long> g_modules{0};      // modules walked
 std::atomic<unsigned long long> g_cost_ns{0};      // total ns inside capture
 std::atomic<unsigned long long> g_frames{0};
 
@@ -263,6 +235,9 @@ struct hstat
 {
     std::atomic<unsigned long long> h{0}, evals{0}, taken{0}, copies{0};
     std::atomic<unsigned int> w{0}, hh{0};
+    // [ARM-PRIME 2026-12-25] Feature id recorded at CreateFeature, in the
+    // same bounded slot as this handle's counters.  0 = not recorded/unknown.
+    std::atomic<unsigned int> id{0};
 };
 hstat g_hs[4];
 // Totals of handles that were released, so a freed slot can be reused without losing what it measured.
@@ -279,6 +254,7 @@ void hs_release(unsigned long long hv)
             g_hs_ret_copies.fetch_add(g_hs[i].copies.exchange(0ull, std::memory_order_relaxed), std::memory_order_relaxed);
             g_hs[i].w.store(0u, std::memory_order_relaxed);
             g_hs[i].hh.store(0u, std::memory_order_relaxed);
+            g_hs[i].id.store(0u, std::memory_order_relaxed);
             g_hs[i].h.store(0ull, std::memory_order_relaxed);   // free LAST: hs_slot may claim it from here on
             return;
         }
@@ -298,7 +274,42 @@ int hs_slot(unsigned long long hv)
     }
     return -1;                                    // a fifth distinct handle is not tracked, not an error
 }
+
+// [RR-SHADOW 2026-12-25] LMB creates BOTH a SuperSampling id=1 feature and a
+// Ray Reconstruction id=13 feature; id=1 can be re-created periodically by the
+// title while id=13 keeps owning the scene.  Both are scene features and both
+// pass the R307 latch, but only id=13 is the scene's active contract owner in
+// that case.  A publication carrying the id=1 handle was being seen as an
+// owner-instance change (EPOCH LOST -> depth/MV withheld -> flicker until
+// End).  While a latched id=13 feature has actually evaluated, id=1 evaluates
+// are observed (note_scene_evaluate/R300b) but must NOT publish a table.
+bool scene_feature_has_evaluated(unsigned int idv)
+{
+    for (int i = 0; i < 4; ++i)
+        if (g_hs[i].h.load(std::memory_order_relaxed) != 0ull &&
+            g_hs[i].id.load(std::memory_order_relaxed) == idv &&
+            g_hs[i].evals.load(std::memory_order_relaxed) != 0ull)
+            return true;
+    return false;
+}
 std::atomic<bool> g_handle_known{false};
+
+// [ARM-PRIME 2026-12-25] Observe-only active-scene-evaluate snapshot.  The
+// writer publishes handle/id/frame then a release seq; readers copy the fields
+// and retry if seq moved.  It never feeds capture, ownership, or NR/XFG.
+std::atomic<unsigned long long> g_scene_eval_seq{0};
+std::atomic<unsigned long long> g_scene_eval_handle{0};
+std::atomic<unsigned long long> g_scene_eval_frame{0};
+std::atomic<unsigned int> g_scene_eval_id{0};
+void note_scene_evaluate(unsigned long long hv, unsigned int id)
+{
+    if (hv == 0ull) return;
+    const unsigned long long seq = g_scene_eval_seq.load(std::memory_order_relaxed) + 1ull;
+    g_scene_eval_handle.store(hv, std::memory_order_relaxed);
+    g_scene_eval_frame.store(g_frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_scene_eval_id.store(id, std::memory_order_relaxed);
+    g_scene_eval_seq.store(seq, std::memory_order_release);
+}
 
 // ---- R135: A SET OF SCENE FEATURES, NOT ONE ----
 //
@@ -468,6 +479,10 @@ table g_tbl{};
 // bounded lock-free paths below.
 std::mutex g_pub_cs;
 mgpu::contract::owner_epoch g_owner_epoch{};
+// [END-UNIFY 2026-12-27] Lock-free mirror of g_owner_epoch.reset_serial for
+// providers polled every frame (Feeder's active gate). Only reset_contract_epoch
+// advances it; it is the explicit operator fresh-arm boundary.
+std::atomic<unsigned long long> g_owner_reset_serial{0ull};
 std::atomic<unsigned> g_contract_fault{0u};
 std::atomic<unsigned long long> g_contract_bind_epoch{0ull};
 
@@ -890,7 +905,7 @@ static void fill_field_provenance(table &t)
 // Caller holds g_pub_cs.  The ticket is assigned here, only to an accepted
 // publication; rejected attempts never advance table_writes(), so R825's
 // freshness edge cannot fire on a discarded source.
-static void store_table_locked(table t)
+static void store_table_locked(table &t)
 {
     t.commit = g_table_writes.load(std::memory_order_relaxed) + 1ull;
     fill_field_provenance(t);
@@ -938,8 +953,15 @@ static bool commit_table_locked(table &t, unsigned char src, unsigned char evide
     // legacy FSR2 need the FSR declared-depth adapter.  DepthContract=1 turns
     // both on.  A mismatched half-configured legacy run must not bind an owner
     // whose depth would never be copied.
+    // [FEEDER 2026-12-24] src=8 is a synthetic guide provider, not a game call:
+    // it declares depth through depthsrc::on_declared_external, so either strict
+    // declared-depth route (DepthContract=1 turns both on) is enough.  All
+    // existing sources keep their exact old mapping.
     const bool depth_adapter_on = (src == 1u)
-        ? mgpu::depthsrc::wants_dlss() : mgpu::depthsrc::wants_fsr();
+        ? mgpu::depthsrc::wants_dlss()
+        : (src == mgpu::contract::SRC_FEEDER
+               ? (mgpu::depthsrc::wants_dlss() || mgpu::depthsrc::wants_fsr())
+               : mgpu::depthsrc::wants_fsr());
     unsigned char offer_src = src;
     unsigned char offer_evidence = evidence;
     if (declared_guide && !depth_adapter_on)
@@ -950,7 +972,7 @@ static bool commit_table_locked(table &t, unsigned char src, unsigned char evide
             said_legacy_epoch = g_owner_epoch.epoch;
             mgpu::diag::info("[MGPU][OWNER] guide ledger stays legacy: DepthContract/DepthSource declared-depth "
                              "adapter is not enabled in this configuration; no owner is bound and the existing "
-                             "tap/census routes are left unchanged.");
+                             "non-contract routes are left unchanged.");
         }
         offer_src = 0u;
         offer_evidence = 0u;
@@ -1208,10 +1230,8 @@ void fgmap_tap(const NVSDK_NGX_Handle *h, const NVSDK_NGX_Parameter *p)
     mgpu::fgmap::on_evaluate(hv, r);
 }
 
-// R121. ngx_module() is defined further down, beside the data scan that first
-// needed it. The hooks below now resolve late as a second line of defence, so
-// they need it too - declared here rather than moved, because moving it would
-// reorder a file this round has no other reason to touch.
+// R121. ngx_module() (the simple GetModuleHandle lookup kept below) is used by
+// the capture callbacks as a last-resort original-function lookup.
 HMODULE ngx_module();
 
 // ---- THE HOOKS ----
@@ -1255,10 +1275,44 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
         const unsigned long long hvv = (unsigned long long)(uintptr_t)h;
         int hsi = -1;
         if (r307_on) { hsi = hs_slot(hvv); if (hsi >= 0) g_hs[hsi].evals.fetch_add(1, std::memory_order_relaxed); }
+        // [ARM-PRIME 2026-12-25] Observe the active scene feature even when
+        // capture/owner publication is refused.  No choice consumes this; it
+        // only feeds the new [FEAT] window diagnostics from the bridge thread.
+        if (r307_on)
+        {
+            const unsigned int fid = (hsi >= 0) ? g_hs[hsi].id.load(std::memory_order_relaxed) : 0u;
+            if (is_latched_scene_handle(hvv) && is_scene_feature(fid))
+                note_scene_evaluate(hvv, fid);
+        }
         if (g_handle_known.load(std::memory_order_relaxed))
             take = ((unsigned long long)(uintptr_t)h ==
                     g_sr_handle.load(std::memory_order_relaxed)) ||
                    (r307_on && is_latched_scene_handle(hvv));   // R300b
+        // [RR-SHADOW 2026-12-25] A SuperSampling id=1 feature that is merely
+        // latched beside an actively-evaluating Ray Reconstruction id=13 is
+        // not a second owner.  Let it be observed above, but do not let its
+        // publication carry a different owner_instance into the ledger (that
+        // turned every LMB SR idle/recreate into EPOCH LOST and forced an End).
+        if (take && r307_on && hsi >= 0)
+        {
+            const unsigned int fid = g_hs[hsi].id.load(std::memory_order_relaxed);
+            if (fid == (unsigned int)NVSDK_NGX_Feature_SuperSampling &&
+                scene_feature_has_evaluated(FEATURE_ID_RAY_RECONSTRUCTION))
+            {
+                take = false;
+                static std::atomic<unsigned int> r134b_logs{0};
+                if (r134b_logs.fetch_add(1u, std::memory_order_relaxed) < 8u)
+                {
+                    char shadow[360];
+                    snprintf(shadow, sizeof shadow,
+                             "[MGPU][R134b] SCENE OWNER PRIORITY: id=%u (SuperSampling) handle=%p is SHADOWED "
+                             "by an evaluating id=%u (Ray Reconstruction) scene feature; its evaluate does not "
+                             "publish and cannot change the owner. The RR owner keeps the epoch.",
+                             fid, (void *)(uintptr_t)hvv, FEATURE_ID_RAY_RECONSTRUCTION);
+                    mgpu::diag::info(shadow);
+                }
+            }
+        }
         if (take && hsi >= 0) g_hs[hsi].taken.fetch_add(1, std::memory_order_relaxed);
 
         // Latch mode stops reading once it has a table with the fields that
@@ -1286,8 +1340,8 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
             const int ec = g_eval_copy_mode.load(std::memory_order_relaxed);
             // ---- [A-arm 2026-11-23] WHICH ROUTE IS THE LANE'S LAST WRITER ----
             //
-            // Measured: 0.5.1's lane probe read the TRANSPORT SOURCE handle ([R71] == [R486] h),
-            // while this tree reads the CONTRACT handle ([R139b] SAME=yes, [R486] h == declared) -
+            // Measured: 0.5.1's lane read the TRANSPORT SOURCE handle,
+            // while this tree reads the CONTRACT handle ([R139b] SAME=yes) -
             // because this copy runs after the barrier route's copy every frame and overwrites it.
             // MVecContract=0 turns it off, which restores the order the two-day run delivered.
             if (ec == 1 && !mgpu::t119::mvec_contract() && cl != nullptr && g_mvec_hook_fn != nullptr)
@@ -1297,9 +1351,8 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
                 {
                     said_off = true;
                     mgpu::diag::warn("[MGPU][R106c] MVecContract=0: the contract's evaluate copy is DISABLED, so the "
-                                     "vector lane's last writer is the BARRIER route (the census/transport source) - the "
-                                     "0.5.1 delivery order. [R139b] should now read SAME=no, and [R486] h should equal "
-                                     "[R71] TRANSPORT SOURCE.");
+                                     "vector lane's last writer is the BARRIER route (the transport source) - the "
+                                     "0.5.1 delivery order. [R139b] should now read SAME=no.");
                 }
             }
             else if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
@@ -1398,19 +1451,20 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
     // failure mode is different - it has no out-handle, so the caller is told
     // Fail and nothing is left dangling - but a DLSS evaluate that silently
     // fails for a whole window is a black frame, and the fix costs one lookup.
-    if (g_real_eval == nullptr)
+    pf_evaluate real_eval = t_ext_eval12 != nullptr ? t_ext_eval12 : g_real_eval;
+    if (real_eval == nullptr)
     {
         HMODULE ngx = ngx_module();
         if (ngx != nullptr)
         {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_EVAL)
-                                             : GetProcAddress(ngx, NAME_EVAL));
+            void *late = (void *)GetProcAddress(ngx, NAME_EVAL);
             if (late != nullptr && late != (void *)&hook_evaluate)
                 g_real_eval = (pf_evaluate)late;
         }
+        real_eval = g_real_eval;
     }
-    if (g_real_eval == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_eval(cl, h, p, cb);
+    if (real_eval == nullptr) return NVSDK_NGX_Result_Fail;
+    return real_eval(cl, h, p, cb);
 }
 
 // ---- R183: COUNT THE RELEASES, AND GET OUT OF THE WAY ----
@@ -1467,22 +1521,23 @@ NVSDK_NGX_Result NVSDK_CONV hook_release(NVSDK_NGX_Handle *h)
         }
     }
 
-    if (g_real_release == nullptr)
+    pf_release real_release = t_ext_release12 != nullptr ? t_ext_release12 : g_real_release;
+    if (real_release == nullptr)
     {
         HMODULE ngx = ngx_module();
         if (ngx != nullptr)
         {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_RELEASE)
-                                             : GetProcAddress(ngx, NAME_RELEASE));
+            void *late = (void *)GetProcAddress(ngx, NAME_RELEASE);
             if (late != nullptr && late != (void *)&hook_release)
                 g_real_release = (pf_release)late;
         }
+        real_release = g_real_release;
     }
     // No real pointer means we must not pretend to have released anything.
     // Fail is the honest answer and it is what the caller would have got had
     // the export been missing.
-    if (g_real_release == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_release(h);
+    if (real_release == nullptr) return NVSDK_NGX_Result_Fail;
+    return real_release(h);
 }
 
 // R232. What hook_create did after the real call, moved here verbatim so the
@@ -1491,6 +1546,30 @@ NVSDK_NGX_Result NVSDK_CONV hook_release(NVSDK_NGX_Handle *h)
 static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
                          NVSDK_NGX_Handle **out, NVSDK_NGX_Result r)
 {
+    // [ARM-PRIME 2026-12-25] Record handle -> feature_id at the only place
+    // that sees every successful CreateFeature.  Scene ids share the bounded
+    // R300b slots; the new line is bounded and adds no state transition.
+    if (r == NVSDK_NGX_Result_Success && out != nullptr && *out != nullptr)
+    {
+        const unsigned long long hv = (unsigned long long)(uintptr_t)*out;
+        const unsigned int idv = (unsigned int)id;
+        const bool scene = is_scene_feature(idv);
+        if (scene)
+        {
+            const int hi = hs_slot(hv);
+            if (hi >= 0) g_hs[hi].id.store(idv, std::memory_order_relaxed);
+        }
+        static std::atomic<unsigned int> map_logs{0};
+        if (map_logs.fetch_add(1u, std::memory_order_relaxed) < 64u)
+        {
+            char ml[320];
+            snprintf(ml, sizeof ml,
+                     "[MGPU][R134a] FEATURE MAP handle=%p feature_id=%u scene=%u owner_eligible=%u result=0x%08X action=record-only",
+                     (void *)(uintptr_t)hv, idv, scene ? 1u : 0u, scene ? 1u : 0u, (unsigned)r);
+            mgpu::diag::info(ml);
+        }
+    }
+
     // ---- R300f2 (T1.15, FeatureDiag=1 only): EVERY CREATE, WITH ITS PARAMETERS ----
     // R134 below names an id the FIRST time only. Measured (Dom, Starfield): the game creates and releases
     // DLSS features repeatedly, and after one burst it stopped calling Evaluate for minutes. One line per
@@ -1620,18 +1699,19 @@ NVSDK_NGX_Result NVSDK_CONV hook_create(ID3D12GraphicsCommandList *cl,
     // genuinely cannot be resolved, ZERO THE OUT-HANDLE before returning
     // Fail. A caller that ignores the result and dereferences *out then reads
     // a null it can be blamed for, instead of whatever was on its stack.
-    if (g_real_create == nullptr)
+    pf_create real_create = t_ext_create12 != nullptr ? t_ext_create12 : g_real_create;
+    if (real_create == nullptr)
     {
         HMODULE ngx = ngx_module();
         if (ngx != nullptr)
         {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_CREATE)
-                                             : GetProcAddress(ngx, NAME_CREATE));
+            void *late = (void *)GetProcAddress(ngx, NAME_CREATE);
             if (late != nullptr && late != (void *)&hook_create)
                 g_real_create = (pf_create)late;
         }
+        real_create = g_real_create;
     }
-    if (g_real_create == nullptr)
+    if (real_create == nullptr)
     {
         if (out != nullptr) *out = nullptr;
         mgpu::diag::error(
@@ -1641,7 +1721,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_create(ID3D12GraphicsCommandList *cl,
             "ordering fix did not take and the window it closed is open again.");
         return NVSDK_NGX_Result_Fail;
     }
-    const NVSDK_NGX_Result r = g_real_create(cl, id, p, out);
+    const NVSDK_NGX_Result r = real_create(cl, id, p, out);
     after_create(id, p, out, r);   // R232: the post-call block, moved verbatim to after_create above
     if (id == NVSDK_NGX_Feature_FrameGeneration && r == NVSDK_NGX_Result_Success &&
         out != nullptr && *out != nullptr)
@@ -1713,38 +1793,40 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate11(ID3D11DeviceContext *ctx,
         }
     }
 
-    if (g_real_eval11 == nullptr)
+    pf_evaluate11 real_eval11 = t_ext_eval11 != nullptr ? t_ext_eval11 : g_real_eval11;
+    if (real_eval11 == nullptr)
     {
         HMODULE ngx = ngx_module();
         if (ngx != nullptr)
         {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_EVAL11)
-                                             : GetProcAddress(ngx, NAME_EVAL11));
+            void *late = (void *)GetProcAddress(ngx, NAME_EVAL11);
             if (late != nullptr && late != (void *)&hook_evaluate11)
                 g_real_eval11 = (pf_evaluate11)late;
         }
+        real_eval11 = g_real_eval11;
     }
-    if (g_real_eval11 == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_eval11(ctx, h, p, cb);
+    if (real_eval11 == nullptr) return NVSDK_NGX_Result_Fail;
+    return real_eval11(ctx, h, p, cb);
 }
 
 NVSDK_NGX_Result NVSDK_CONV hook_release11(NVSDK_NGX_Handle *h)
 {
     g_releases.fetch_add(1, std::memory_order_relaxed);
     unlatch_scene_handle((unsigned long long)(uintptr_t)h);
-    if (g_real_release11 == nullptr)
+    pf_release real_release11 = t_ext_release11 != nullptr ? t_ext_release11 : g_real_release11;
+    if (real_release11 == nullptr)
     {
         HMODULE ngx = ngx_module();
         if (ngx != nullptr)
         {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_RELEASE11)
-                                             : GetProcAddress(ngx, NAME_RELEASE11));
+            void *late = (void *)GetProcAddress(ngx, NAME_RELEASE11);
             if (late != nullptr && late != (void *)&hook_release11)
                 g_real_release11 = (pf_release)late;
         }
+        real_release11 = g_real_release11;
     }
-    if (g_real_release11 == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_release11(h);
+    if (real_release11 == nullptr) return NVSDK_NGX_Result_Fail;
+    return real_release11(h);
 }
 
 NVSDK_NGX_Result NVSDK_CONV hook_create11(ID3D11DeviceContext *ctx,
@@ -1753,25 +1835,26 @@ NVSDK_NGX_Result NVSDK_CONV hook_create11(ID3D11DeviceContext *ctx,
                                           NVSDK_NGX_Handle **out)
 {
     g_creates.fetch_add(1, std::memory_order_relaxed);
-    if (g_real_create11 == nullptr)
+    pf_create11 real_create11 = t_ext_create11 != nullptr ? t_ext_create11 : g_real_create11;
+    if (real_create11 == nullptr)
     {
         HMODULE ngx = ngx_module();
         if (ngx != nullptr)
         {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_CREATE11)
-                                             : GetProcAddress(ngx, NAME_CREATE11));
+            void *late = (void *)GetProcAddress(ngx, NAME_CREATE11);
             if (late != nullptr && late != (void *)&hook_create11)
                 g_real_create11 = (pf_create11)late;
         }
+        real_create11 = g_real_create11;
     }
-    if (g_real_create11 == nullptr)
+    if (real_create11 == nullptr)
     {
         if (out != nullptr) *out = nullptr;
         mgpu::diag::error("[MGPU][R121] D3D11 CreateFeature reached our hook with no real entry point "
                           "behind it. Returning Fail with the out-handle zeroed (R232).");
         return NVSDK_NGX_Result_Fail;
     }
-    const NVSDK_NGX_Result r = g_real_create11(ctx, id, p, out);
+    const NVSDK_NGX_Result r = real_create11(ctx, id, p, out);
     {
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
@@ -1783,553 +1866,8 @@ NVSDK_NGX_Result NVSDK_CONV hook_create11(ID3D11DeviceContext *ctx,
 }
 
 
-// ---- R236: OBSERVE THE GAME'S NGX INIT ON D3D11 (pass-through) ----
-//
-// Three outcomes by launch timing on Rise (Marcelo, 2026-10-06): NR fine;
-// our NR CreateFeature refused (ERROR 302); a freeze/slowdown shaped like
-// Requiem's. Which of the game's NGX calls races ours is not in any log:
-// the game's Init loads the one NGX core in the process, and nothing
-// timestamps it. These hooks do that and nothing else: every argument is
-// forwarded untouched through a 7-slot x64 forwarder (the exported Init
-// signatures differ by SDK revision in arity; extra slots are ignored by
-// the callee and never read by us beyond logging), the result is returned
-// as received. One line per call, with the real result.
-typedef unsigned long long(NVSDK_CONV *pf_any7)(unsigned long long, unsigned long long, unsigned long long,
-                                                unsigned long long, unsigned long long, unsigned long long,
-                                                unsigned long long);
-const char *const NAME_INIT11     = "NVSDK_NGX_D3D11_Init";
-const char *const NAME_INITEXT11  = "NVSDK_NGX_D3D11_Init_Ext";
-const char *const NAME_INITPID11  = "NVSDK_NGX_D3D11_Init_with_ProjectID";
-const char *const NAME_SHUTDOWN11 = "NVSDK_NGX_D3D11_Shutdown";
-const char *const NAME_SHUTDOWN111= "NVSDK_NGX_D3D11_Shutdown1";
-pf_any7 g_real_init11 = nullptr, g_real_initext11 = nullptr, g_real_initpid11 = nullptr,
-        g_real_shutdown11 = nullptr, g_real_shutdown111 = nullptr;
-std::atomic<unsigned long long> g_game_init11_qpc{0};   // first game NGX init seen (D3D11), qpc
-std::atomic<unsigned long long> g_game_init_entered{0}, g_game_init_returned{0};   // R239
-
-static void say_ngx_call(const char *name, unsigned long long r, bool before)
-{
-    char l[300];
-    snprintf(l, sizeof l, "[MGPU][R236] GAME %s %s%s%s", name,
-             before ? "entered" : "returned",
-             before ? "" : " result=0x",
-             before ? "" : "");
-    if (!before) { const size_t n = strlen(l); snprintf(l + n, sizeof l - n, "%08llX", r); }
-    mgpu::diag::info(l);
-}
-#define MGPU_NGX_OBSERVE(FN, REALPTR, NAME)                                                            \
-    unsigned long long NVSDK_CONV FN(unsigned long long a, unsigned long long b, unsigned long long c,  \
-                                     unsigned long long d, unsigned long long e, unsigned long long f,  \
-                                     unsigned long long g)                                              \
-    {                                                                                                   \
-        unsigned long long zero = 0ull;                                                                 \
-        g_game_init11_qpc.compare_exchange_strong(zero, qpc(), std::memory_order_acq_rel);              \
-        g_game_init_entered.fetch_add(1, std::memory_order_acq_rel);                                    \
-        say_ngx_call(NAME, 0ull, true);                                                                 \
-        if (REALPTR == nullptr) { g_game_init_returned.fetch_add(1, std::memory_order_acq_rel);          \
-                                  return (unsigned long long)NVSDK_NGX_Result_Fail; }                   \
-        const unsigned long long r = REALPTR(a, b, c, d, e, f, g);                                      \
-        g_game_init_returned.fetch_add(1, std::memory_order_acq_rel);                                   \
-        say_ngx_call(NAME, r, false);                                                                   \
-        return r;                                                                                       \
-    }
-MGPU_NGX_OBSERVE(hook_init11,     g_real_init11,     NAME_INIT11)
-MGPU_NGX_OBSERVE(hook_initext11,  g_real_initext11,  NAME_INITEXT11)
-MGPU_NGX_OBSERVE(hook_initpid11,  g_real_initpid11,  NAME_INITPID11)
-MGPU_NGX_OBSERVE(hook_shutdown11, g_real_shutdown11, NAME_SHUTDOWN11)
-MGPU_NGX_OBSERVE(hook_shutdown111,g_real_shutdown111,NAME_SHUTDOWN111)
-#undef MGPU_NGX_OBSERVE
-
-// ---- R245: the nvapi trace (TraceNvapi=1), see calibrator.hpp ----
-std::atomic<int> g_trace_nvapi{0};
-std::atomic<unsigned> g_trace_qi_lines{0}, g_trace_gpa_lines{0};
-std::atomic<unsigned long long> g_trace_qi_calls{0};
-typedef void *(__cdecl *pf_nvapi_qi)(unsigned int);
-pf_nvapi_qi g_real_nvapi_qi = nullptr;
-const unsigned TRACE_QI_CAP = 600u, TRACE_GPA_CAP = 300u;
-
-// Public ids from the NVAPI headers. NGX's own interfaces are not public and
-// print raw; the raw sequence is still the thing to diff between a pass and
-// a fail.
-const char *nvapi_id_name(unsigned int id)
-{
-    switch (id)
-    {
-    case 0x0150E828u: return "NvAPI_Initialize";
-    case 0xD22BDD7Eu: return "NvAPI_Unload";
-    case 0x6C2D048Cu: return "NvAPI_GetErrorMessage";
-    case 0x01053FA5u: return "NvAPI_GetInterfaceVersionString";
-    case 0x2926AAADu: return "NvAPI_SYS_GetDriverAndBranchVersion";
-    case 0xE5AC921Fu: return "NvAPI_EnumPhysicalGPUs";
-    case 0xCEEE8E9Fu: return "NvAPI_GPU_GetFullName";
-    case 0x2DDFB66Eu: return "NvAPI_GPU_GetPCIIdentifiers";
-    case 0x0694D52Eu: return "NvAPI_DRS_CreateSession";
-    case 0x375DBD6Bu: return "NvAPI_DRS_LoadSettings";
-    case 0xFCBC7E14u: return "NvAPI_DRS_SaveSettings";
-    case 0xDAD9CFF8u: return "NvAPI_DRS_DestroySession";
-    case 0xDA8466A0u: return "NvAPI_DRS_GetBaseProfile";
-    case 0xEEE566B2u: return "NvAPI_DRS_FindApplicationByName";
-    case 0x73BF8338u: return "NvAPI_DRS_GetSetting";
-    case 0x577DD202u: return "NvAPI_DRS_SetSetting";
-    case 0x4B708B54u: return "NvAPI_D3D_GetCurrentSLIState";
-    default: return nullptr;
-    }
-}
-
-// Module name for a code address (the caller of a hook, via _ReturnAddress).
-// GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: no reference taken, nothing to
-// free. Base name only.
-void module_of(const void *addr, char *out, size_t n)
-{
-    HMODULE m = nullptr;
-    out[0] = '\0';
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCWSTR)addr, &m) && m != nullptr)
-    {
-        char full[MAX_PATH] = {};
-        if (GetModuleFileNameA(m, full, sizeof full) != 0)
-        {
-            const char *b = strrchr(full, '\\');
-            snprintf(out, n, "%s", b ? b + 1 : full);
-            return;
-        }
-    }
-    snprintf(out, n, "?@0x%p", addr);
-}
-
-bool is_ngx_module_name(const char *m)
-{
-    return _strnicmp(m, "_nvngx", 6) == 0 || _strnicmp(m, "nvngx_", 6) == 0;
-}
-
-// R245b: three public NVAPI entry points wrapped so their ARGUMENTS and
-// RESULTS are logged, not just the fact of being asked for. Signatures from
-// the public nvapi.h (all __cdecl, status is an int). NVDRS_SETTING_V1 layout
-// (offsets, bytes): version 0 | settingName NvU16[2048] 4 | settingId 4100 |
-// settingType 4104 | settingLocation 4108 | isCurrentPredefined 4112 |
-// isPredefinedValid 4116 | predefinedValue (union, 4100) 4120 | currentValue
-// (union, 4100) 8220. The name is logged so a wrong layout shows as garbage
-// instead of being trusted.
-typedef int (__cdecl *pf_drs_get_setting)(void *session, void *profile, unsigned int id, void *setting);
-typedef int (__cdecl *pf_drs_find_app)(void *session, const unsigned short *name, void **profile, void *app);
-typedef int (__cdecl *pf_sys_drv_ver)(unsigned int *ver, char *branch);
-typedef int (__cdecl *pf_nvapi_status_void)(void);
-typedef int (__cdecl *pf_drs_session)(void *session);
-typedef int (__cdecl *pf_drs_base_profile)(void *session, void **profile);
-pf_nvapi_status_void g_real_nvapi_initialize = nullptr;
-pf_drs_session       g_real_drs_load_settings = nullptr;
-pf_drs_base_profile  g_real_drs_get_base_profile = nullptr;
-pf_drs_get_setting g_real_drs_get_setting = nullptr;
-pf_drs_find_app    g_real_drs_find_app    = nullptr;
-pf_sys_drv_ver     g_real_sys_drv_ver     = nullptr;
-
-void narrow(const unsigned short *w, char *out, size_t n)
-{
-    size_t i = 0;
-    for (; w != nullptr && i + 1 < n && w[i] != 0; ++i) out[i] = (w[i] < 128) ? (char)w[i] : '?';
-    out[i] = '\0';
-}
-
-// R245c: the three results the core holds before the fork. NvAPI_Initialize
-// is the first nvapi call it makes; a status other than 0 there is the
-// simplest reason for it to leave the nvapi route.
-int __cdecl hook_nvapi_initialize(void)
-{
-    const void *caller = _ReturnAddress();
-    const int st = g_real_nvapi_initialize ? g_real_nvapi_initialize() : -1;
-    char from[80]; module_of(caller, from, sizeof from);
-    char l[200];
-    snprintf(l, sizeof l, "[MGPU][R245][NVAPI] NvAPI_Initialize() -> status=%d | from %s tid=%lu",
-             st, from, (unsigned long)GetCurrentThreadId());
-    mgpu::diag::info(l);
-    return st;
-}
-int __cdecl hook_drs_load_settings(void *session)
-{
-    const void *caller = _ReturnAddress();
-    const int st = g_real_drs_load_settings ? g_real_drs_load_settings(session) : -1;
-    char from[80]; module_of(caller, from, sizeof from);
-    char l[200];
-    snprintf(l, sizeof l, "[MGPU][R245][DRS] LoadSettings(session=%p) -> status=%d | from %s tid=%lu",
-             session, st, from, (unsigned long)GetCurrentThreadId());
-    mgpu::diag::info(l);
-    return st;
-}
-int __cdecl hook_drs_get_base_profile(void *session, void **profile)
-{
-    const void *caller = _ReturnAddress();
-    const int st = g_real_drs_get_base_profile ? g_real_drs_get_base_profile(session, profile) : -1;
-    char from[80]; module_of(caller, from, sizeof from);
-    char l[200];
-    snprintf(l, sizeof l, "[MGPU][R245][DRS] GetBaseProfile -> status=%d profile=%p | from %s tid=%lu",
-             st, profile ? *profile : nullptr, from, (unsigned long)GetCurrentThreadId());
-    mgpu::diag::info(l);
-    return st;
-}
-
-int __cdecl hook_drs_get_setting(void *session, void *profile, unsigned int id, void *setting)
-{
-    const void *caller = _ReturnAddress();
-    const int st = g_real_drs_get_setting ? g_real_drs_get_setting(session, profile, id, setting) : -1;
-    char from[80]; module_of(caller, from, sizeof from);
-    char name[120] = "-"; unsigned type = 0xFFFFFFFFu, loc = 0, cur = 0, pre = 0, isp = 0;
-    if (setting != nullptr && st == 0)
-    {
-        const unsigned char *b = (const unsigned char *)setting;
-        narrow((const unsigned short *)(b + 4), name, sizeof name);
-        memcpy(&type, b + 4104, 4); memcpy(&loc, b + 4108, 4); memcpy(&isp, b + 4112, 4);
-        memcpy(&pre, b + 4120, 4); memcpy(&cur, b + 8220, 4);
-    }
-    char l[400];
-    snprintf(l, sizeof l,
-             "[MGPU][R245][DRS] GetSetting id=0x%08X -> status=%d | name=\"%s\" type=%u location=%u "
-             "currentPredefined=%u predefined=0x%08X CURRENT=0x%08X (%u) | from %s tid=%lu",
-             id, st, name, type, loc, isp, pre, cur, cur, from, (unsigned long)GetCurrentThreadId());
-    mgpu::diag::info(l);
-    return st;
-}
-
-int __cdecl hook_drs_find_app(void *session, const unsigned short *appname, void **profile, void *app)
-{
-    const void *caller = _ReturnAddress();
-    const int st = g_real_drs_find_app ? g_real_drs_find_app(session, appname, profile, app) : -1;
-    char from[80]; module_of(caller, from, sizeof from);
-    char nm[260]; narrow(appname, nm, sizeof nm);
-    char l[400];
-    snprintf(l, sizeof l, "[MGPU][R245][DRS] FindApplicationByName \"%s\" -> status=%d profile=%p | from %s tid=%lu",
-             nm, st, profile ? *profile : nullptr, from, (unsigned long)GetCurrentThreadId());
-    mgpu::diag::info(l);
-    return st;
-}
-
-int __cdecl hook_sys_drv_ver(unsigned int *ver, char *branch)
-{
-    const void *caller = _ReturnAddress();
-    const int st = g_real_sys_drv_ver ? g_real_sys_drv_ver(ver, branch) : -1;
-    char from[80]; module_of(caller, from, sizeof from);
-    char l[300];
-    snprintf(l, sizeof l, "[MGPU][R245][SYS] GetDriverAndBranchVersion -> status=%d version=%u branch=\"%.63s\" | from %s tid=%lu",
-             st, ver ? *ver : 0u, (st == 0 && branch) ? branch : "-", from, (unsigned long)GetCurrentThreadId());
-    mgpu::diag::info(l);
-    return st;
-}
-
-void *__cdecl hook_nvapi_qi(unsigned int id)
-{
-    const void *caller = _ReturnAddress();
-    void *p = (g_real_nvapi_qi != nullptr) ? g_real_nvapi_qi(id) : nullptr;
-    // R245b: hand out the wrappers for the three we read arguments of. The
-    // real pointer is the same for every caller, so storing it once is exact.
-    if (p != nullptr)
-    {
-        if (id == 0x0150E828u) { g_real_nvapi_initialize = (pf_nvapi_status_void)p; p = (void *)&hook_nvapi_initialize; }
-        else if (id == 0x375DBD6Bu) { g_real_drs_load_settings = (pf_drs_session)p; p = (void *)&hook_drs_load_settings; }
-        else if (id == 0xDA8466A0u) { g_real_drs_get_base_profile = (pf_drs_base_profile)p; p = (void *)&hook_drs_get_base_profile; }
-        else if (id == 0x73BF8338u) { g_real_drs_get_setting = (pf_drs_get_setting)p; p = (void *)&hook_drs_get_setting; }
-        else if (id == 0xEEE566B2u) { g_real_drs_find_app = (pf_drs_find_app)p; p = (void *)&hook_drs_find_app; }
-        else if (id == 0x2926AAADu) { g_real_sys_drv_ver = (pf_sys_drv_ver)p; p = (void *)&hook_sys_drv_ver; }
-    }
-    g_trace_qi_calls.fetch_add(1, std::memory_order_relaxed);
-    const unsigned n = g_trace_qi_lines.fetch_add(1, std::memory_order_relaxed);
-    if (n < TRACE_QI_CAP)
-    {
-        char from[80]; module_of(caller, from, sizeof from);
-        const char *nm = nvapi_id_name(id);
-        char l[300];
-        snprintf(l, sizeof l,
-                 "[MGPU][R245][NVAPI] QueryInterface id=0x%08X%s%s%s -> %s | from %s tid=%lu",
-                 id, nm ? " (" : "", nm ? nm : "", nm ? ")" : "",
-                 p ? "ok" : "NULL", from, (unsigned long)GetCurrentThreadId());
-        mgpu::diag::info(l);
-    }
-    else if (n == TRACE_QI_CAP)
-        mgpu::diag::info("[MGPU][R245][NVAPI] cap reached: further QueryInterface lines not written (the count continues)");
-    return p;
-}
-
-FARPROC WINAPI hook_gpa(HMODULE mod, LPCSTR name)
-{
-    FARPROC real = (g_real_gpa != nullptr) ? g_real_gpa(mod, name)
-                                           : GetProcAddress(mod, name);
-    // HIWORD(name)==0 means resolution by ordinal, and the pointer is not a
-    // string at all. Dereferencing it is the classic crash in code that does
-    // this, so it is checked before any strcmp.
-    if (real == nullptr || name == nullptr || ((ULONG_PTR)name >> 16) == 0) return real;
-
-    g_gpa_calls.fetch_add(1, std::memory_order_relaxed);
-
-    // R245: the trace. Off = these two tests and nothing else.
-    if (g_trace_nvapi.load(std::memory_order_relaxed) != 0)
-    {
-        char from[80]; module_of(_ReturnAddress(), from, sizeof from);
-        if (is_ngx_module_name(from))
-        {
-            const unsigned n = g_trace_gpa_lines.fetch_add(1, std::memory_order_relaxed);
-            if (n < TRACE_GPA_CAP)
-            {
-                char tgt[80]; module_of((const void *)mod, tgt, sizeof tgt);
-                char l[300];
-                snprintf(l, sizeof l, "[MGPU][R245][GPA] %s asks %s for %s | tid=%lu",
-                         from, tgt, name, (unsigned long)GetCurrentThreadId());
-                mgpu::diag::info(l);
-            }
-        }
-        if (std::strcmp(name, "nvapi_QueryInterface") == 0)
-        {
-            g_real_nvapi_qi = (pf_nvapi_qi)real;
-            char l[200];
-            snprintf(l, sizeof l, "[MGPU][R245][NVAPI] nvapi_QueryInterface resolved by %s - forwarder installed", from);
-            mgpu::diag::info(l);
-            return (FARPROC)&hook_nvapi_qi;
-        }
-    }
-
-    if (std::strcmp(name, NAME_EVAL) == 0)
-    {
-        g_real_eval = (pf_evaluate)real;
-        g_resolved.fetch_add(1, std::memory_order_relaxed);
-        return (FARPROC)&hook_evaluate;
-    }
-    if (std::strcmp(name, NAME_CREATE) == 0)
-    {
-        g_real_create = (pf_create)real;
-        return (FARPROC)&hook_create;
-    }
-    if (std::strcmp(name, NAME_RELEASE) == 0)          // R183
-    {
-        g_real_release = (pf_release)real;
-        return (FARPROC)&hook_release;
-    }
-    // R232: the D3D11 three.
-    if (std::strcmp(name, NAME_EVAL11) == 0)
-    {
-        g_real_eval11 = (pf_evaluate11)real;
-        g_resolved.fetch_add(1, std::memory_order_relaxed);
-        return (FARPROC)&hook_evaluate11;
-    }
-    if (std::strcmp(name, NAME_CREATE11) == 0)
-    {
-        g_real_create11 = (pf_create11)real;
-        return (FARPROC)&hook_create11;
-    }
-    if (std::strcmp(name, NAME_RELEASE11) == 0)
-    {
-        g_real_release11 = (pf_release)real;
-        return (FARPROC)&hook_release11;
-    }
-    // R236: observe-only.
-    if (std::strcmp(name, NAME_INIT11) == 0)      { g_real_init11 = (pf_any7)real;      return (FARPROC)&hook_init11; }
-    if (std::strcmp(name, NAME_INITEXT11) == 0)   { g_real_initext11 = (pf_any7)real;   return (FARPROC)&hook_initext11; }
-    if (std::strcmp(name, NAME_INITPID11) == 0)   { g_real_initpid11 = (pf_any7)real;   return (FARPROC)&hook_initpid11; }
-    if (std::strcmp(name, NAME_SHUTDOWN11) == 0)  { g_real_shutdown11 = (pf_any7)real;  return (FARPROC)&hook_shutdown11; }
-    if (std::strcmp(name, NAME_SHUTDOWN111) == 0) { g_real_shutdown111 = (pf_any7)real; return (FARPROC)&hook_shutdown111; }
-    return real;
-}
-
-// ---- IAT WALK ----
-//
-// Patches every import slot in `mod` whose CURRENT VALUE is `find`, replacing
-// it with `repl`. Value comparison rather than name comparison is what makes
-// this immune to api-set naming, and it is also what makes uninstall exact:
-// swapping repl back to find visits the same slots.
-unsigned patch_module(HMODULE mod, void *find, void *repl)
-{
-    if (mod == nullptr || find == nullptr) return 0;
-
-    BYTE *base = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-
-    const IMAGE_DATA_DIRECTORY &dir =
-        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (dir.VirtualAddress == 0 || dir.Size == 0) return 0;
-
-    // volatile because __except returns it: MSVC does not guarantee a
-    // non-volatile local modified inside __try survives the unwind.
-    volatile unsigned hits = 0;
-    IMAGE_IMPORT_DESCRIPTOR *imp =
-        (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress);
-
-    // A structured handler is not optional here. Walking another module's
-    // headers is reading memory whose layout we are trusting, and a packed or
-    // partially unmapped module is a real thing in shipped games. Faulting in
-    // the addon's install path would take the game with it.
-    __try
-    {
-        for (; imp->Name != 0; ++imp)
-        {
-            if (imp->FirstThunk == 0) continue;
-            IMAGE_THUNK_DATA *t = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
-            for (; t->u1.Function != 0; ++t)
-            {
-                if ((void *)(uintptr_t)t->u1.Function != find) continue;
-
-                DWORD old = 0;
-                if (!VirtualProtect(&t->u1.Function, sizeof(void *),
-                                    PAGE_READWRITE, &old))
-                    continue;
-                t->u1.Function = (ULONGLONG)(uintptr_t)repl;
-                VirtualProtect(&t->u1.Function, sizeof(void *), old, &old);
-                ++hits;
-            }
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return (unsigned)hits;
-    }
-    return (unsigned)hits;
-}
-
-// Walks every module in the process except our own. Called at install and
-// again from note_frame while we are still waiting for NGX to show up, which
-// is how a DLL loaded after us gets patched without hooking LoadLibrary.
-unsigned scan_and_patch(void *find, void *repl)
-{
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-
-    MODULEENTRY32W me{};
-    me.dwSize = sizeof(me);
-    unsigned hits = 0, mods = 0;
-
-    if (Module32FirstW(snap, &me))
-    {
-        do
-        {
-            if (me.hModule == g_self) continue;   // never wrap our own calls
-            ++mods;
-            hits += patch_module(me.hModule, find, repl);
-        } while (Module32NextW(snap, &me));
-    }
-    CloseHandle(snap);
-
-    g_modules.store(mods, std::memory_order_relaxed);
-    return hits;
-}
-
-// ---- R102: THE CACHED-POINTER SCAN. THE RUNG ABOVE THE IMPORT SWAP ----
-//
-// WHY IT EXISTS. Plague Tale reported slots=44 resolved=0: every import table
-// in the process patched, and nobody asked. sl.interposer.dll IS the D3D12
-// entry point - it wraps D3D12CreateDevice - so Streamline is loaded and
-// initialised BEFORE ReShade's redirect ever runs, which is before this
-// add-on can exist. There is no ReShade event earlier than add-on load, so
-// the ordering is unwinnable from inside an add-on. Streamline had already
-// resolved the entry point and stashed it in its own data section, where an
-// import-table patch cannot reach.
-//
-// THE INSIGHT: we know the exact value to look for. GetProcAddress on the
-// already-loaded nvngx module hands us the real address. So walk the WRITABLE
-// DATA sections of every module, find 8-byte words equal to that address, and
-// swap them. It is the same pointer store the import patch does, just in
-// .data instead of the IAT - no code bytes touched, no trampoline, no length
-// disassembler, and reversible by the identical mechanism.
-//
-// ---- R115: WHAT THE RUNG ACTUALLY WROTE, RECORDED ----
-//
-// Every hit is recorded here before anything is said about it. POD only, and
-// filled INSIDE the structured handler where no C++ object may live, so the
-// logging happens afterwards from the caller.
-//
-// WHY IT EXISTS. The comment below asserts that a word equal to the address of
-// one specific NGX export IS that pointer - that a false positive cannot
-// happen. That is an assumption, it has never been checked, and the whole rung
-// rests on it. On Battlefield 6 this rung writes two words into
-// sl.common.dll, the module the reporter's game dies inside, and returns
-// evaluates=0 on every run we have. Before deciding anything about that, we
-// should know what those two words are.
-struct data_hit
-{
-    HMODULE  mod;
-    char     section[12];
-    unsigned rva;              // from the module base
-    unsigned long long was;    // the value we replaced
-};
-data_hit g_hits[16] = {};
-unsigned g_hit_n = 0;
-
-// WHAT IS SKIPPED AND WHY IT MATTERS. Our own module, always: g_real_eval
-// holds that exact address, and swapping it would point this file's
-// pass-through at itself - unbounded recursion on the first frame. The nvngx
-// module itself is skipped for the same class of reason. Executable sections
-// are skipped because a matching word there is an immediate operand, not a
-// pointer slot.
-//
-// FALSE POSITIVES. A word equal to the address of one specific NGX export is
-// that pointer. Any other module holding it is holding it for the same
-// reason, and swapping it is what we want.
-//
-// WHAT WOULD DEFEAT IT: a caller that re-resolves per call, or keeps the
-// pointer only in a register. Then hits=0 and we fall to the import swap,
-// which is what already runs today. It cannot make anything worse.
-unsigned patch_module_data(HMODULE mod, HMODULE skip, void *find, void *repl)
-{
-    if (mod == nullptr || mod == g_self || mod == skip || find == nullptr) return 0;
-
-    BYTE *base = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-
-    volatile unsigned hits = 0;
-    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-    const unsigned nsec = nt->FileHeader.NumberOfSections;
-
-    __try
-    {
-        for (unsigned i = 0; i < nsec; ++i, ++sec)
-        {
-            if ((sec->Characteristics & IMAGE_SCN_MEM_WRITE) == 0) continue;
-            if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
-
-            BYTE *p = base + sec->VirtualAddress;
-            SIZE_T len = (SIZE_T)sec->Misc.VirtualSize;
-            if (len < sizeof(void *)) continue;
-            len -= sizeof(void *);
-
-            for (SIZE_T off = 0; off <= len; off += sizeof(void *))
-            {
-                void **slot = (void **)(p + off);
-                if (*slot != find) continue;
-
-                DWORD old = 0;
-                if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old))
-                    continue;
-
-                // R115. Record before the write, not after: `was` is the whole
-                // point and it is gone one line later.
-                if (g_hit_n < 16u)
-                {
-                    data_hit &h = g_hits[g_hit_n++];
-                    h.mod = mod;
-                    for (unsigned c = 0; c < 8u; ++c) h.section[c] = (char)sec->Name[c];
-                    h.section[8] = '\0';
-                    h.rva = (unsigned)(sec->VirtualAddress + (unsigned)off);
-                    h.was = (unsigned long long)(uintptr_t)*slot;
-                }
-
-                *slot = repl;
-                VirtualProtect(slot, sizeof(void *), old, &old);
-                ++hits;
-            }
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return (unsigned)hits;
-    }
-    return (unsigned)hits;
-}
-
-// The driver module, by the two names it ships under. Returns nullptr until
-// something has loaded it - which is why the scan is retried rather than done
-// once at install.
+// Kept capture callbacks use this only as a last-resort original lookup.
+// It never walks another module and never writes memory.
 HMODULE ngx_module()
 {
     HMODULE m = GetModuleHandleW(L"_nvngx.dll");
@@ -2337,360 +1875,7 @@ HMODULE ngx_module()
     return m;
 }
 
-std::atomic<unsigned long long> g_dslots{0};
-
-unsigned scan_cached_pointers()
-{
-    HMODULE ngx = ngx_module();
-    if (ngx == nullptr) return 0;
-
-    void *ev = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_EVAL)
-                                   : GetProcAddress(ngx, NAME_EVAL));
-    if (ev == nullptr) return 0;
-    void *cr = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_CREATE)
-                                   : GetProcAddress(ngx, NAME_CREATE));
-    // R183. Same three routes as create, for symmetry - a release resolved by
-    // a route we do not watch is a release we do not count, and an uncounted
-    // release reads as a leak. NOTE FOR THE CRASH ENTRY: this adds a third
-    // symbol to the scan's write surface. That is a deliberate, stated increase
-    // and it belongs in STREAMLINE_LEDGER when that entry is worked.
-    void *rl = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_RELEASE)
-                                   : GetProcAddress(ngx, NAME_RELEASE));
-
-    // Already ours: a previous scan took. Nothing to do.
-    if (ev == (void *)&hook_evaluate) return 0;
-
-    // ---- R121: PUBLISH THE REAL POINTERS BEFORE PATCHING A SINGLE SLOT ----
-    //
-    // THIS ORDERING IS THE BUG. These two assignments used to sit AFTER the
-    // module walk below, in the `if (hits != 0)` block. The walk crosses 150+
-    // modules and was MEASURED at 33-46 ms. For that entire window, a slot in
-    // sl.common.dll already pointed at hook_create while g_real_create was
-    // still null - so anything that called CreateFeature during the walk hit
-    // the early-out in hook_create, got NVSDK_NGX_Result_Fail, and got its
-    // out-handle left untouched. A caller that then dereferences that handle
-    // reads address zero, inside sl.common.dll.
-    //
-    // That is the reported crash exactly: 0xC0000005, READ at 0x0, inside
-    // sl.common.dll, only when the calibrator installs, identical for Calib=1
-    // and Calib=2 because both install the same way.
-    //
-    // WHY IT IS ONE-IN-TEN ON ONE RIG AND EVERY TIME ON ANOTHER. It is a race
-    // against a 33 ms window. A machine that calls CreateFeature inside that
-    // window crashes every launch; one that calls it afterwards never does.
-    // Nothing about the machines needs to differ except when the title gets
-    // round to creating its feature - which is why this looked like a
-    // poison, a residue and a timing quirk in turn.
-    //
-    // The fix is free: the addresses are already resolved above. Publish them
-    // first and the window does not exist. Guarded so a rescan cannot
-    // overwrite a good pointer with a stale one.
-    if (g_real_eval == nullptr) g_real_eval = (pf_evaluate)ev;
-    if (cr != nullptr && g_real_create == nullptr) g_real_create = (pf_create)cr;
-    if (rl != nullptr && g_real_release == nullptr) g_real_release = (pf_release)rl;   // R183
-
-    unsigned hits = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-
-    MODULEENTRY32W me{};
-    me.dwSize = sizeof(me);
-    if (Module32FirstW(snap, &me))
-    {
-        do
-        {
-            // ---- R112: NAME THE MODULE WE WROTE INTO ----
-            //
-            // WHY THIS LINE EXISTS. This rung writes eight-byte words into
-            // OTHER modules' data sections. Until now the log said how many
-            // words - data-slots=2 on Battlefield 6, both runs - and never
-            // said WHOSE. That is the one question the reporter's crash
-            // actually turns on: sl.common.dll+0x611AA is where it dies, and
-            // whether this rung wrote into sl.common.dll is a fact we have
-            // been in a position to state all along and did not.
-            //
-            // Costs nothing when nothing is patched, which is every module
-            // but one or two.
-            const unsigned before = hits;
-            hits += patch_module_data(me.hModule, ngx, ev, (void *)&hook_evaluate);
-            if (cr != nullptr)
-                hits += patch_module_data(me.hModule, ngx, cr, (void *)&hook_create);
-            if (rl != nullptr)
-                hits += patch_module_data(me.hModule, ngx, rl, (void *)&hook_release);   // R183
-            if (hits != before)
-            {
-                char ml[420];
-                std::snprintf(ml, sizeof ml,
-                    "[MGPU][R112] DATA-SCAN WROTE INTO \"%ls\" - %u word(s) swapped in that "
-                    "module's writable data. This is the rung that reaches a pointer cached "
-                    "before we loaded, and this line names the module it reached into. If a "
-                    "title faults inside a module listed here, the two facts are finally "
-                    "side by side instead of being inferred from a slot count.",
-                    me.szModule, hits - before);
-                mgpu::diag::warn(ml);
-            }
-        } while (Module32NextW(snap, &me));
-    }
-    CloseHandle(snap);
-
-    if (hits != 0)
-    {
-        // R121. The two assignments that used to be here have moved ABOVE the
-        // walk. Leaving them here as well would be harmless but would leave
-        // two places that look like they establish the same fact, and the
-        // whole defect was that this one ran too late.
-        g_dslots.fetch_add(hits, std::memory_order_relaxed);
-        g_resolved.fetch_add(1, std::memory_order_relaxed);
-    }
-    return hits;
-}
-
-// ---- R115: THE REFERENCE PROBE ----
-//
-// THE QUESTION. R102 writes 8-byte words into other modules' writable data,
-// on the claim that a word equal to the address of one NGX export can only be
-// a cached pointer to it. On Battlefield 6 it writes two of them into
-// sl.common.dll - the module the reporter's game faults inside - and the
-// calibrator has reported evaluates=0 on every run since. Either those words
-// are a cache nobody calls, or they are not a cache at all.
-//
-// MODE 1: THE ON-DISK REFERENCE. No load, no execution, no second module.
-// Open the module's own file, convert the RVA we wrote to a file offset
-// through the section headers, and read the 8 bytes that live there on disk.
-//
-//   pristine 0 or a small relocation-shaped value, live = an nvngx address
-//       -> it IS a runtime cache, written at slInit. The rung is doing what
-//          it claims and the only open question is whether writing it is safe.
-//   pristine already equal to the live value
-//       -> it is NOT a runtime cache. We are writing into something static
-//          that merely matched, inside the module that crashes.
-//
-// MODE 2: THE PRIVATE COPY, which is his test. Windows keys module identity by
-// resolved PATH, so a copy of sl.common.dll under mgpu\ loads as a SECOND
-// module with its own data - the same trick the private nvngx_dlssnr.dll
-// already uses. We load it, read the same RVA, write a sentinel there, read it
-// back and put it back.
-//
-// WHAT MODE 2 CAN AND CANNOT SETTLE, stated so the result is not over-read.
-// It settles: that the copy loads, that the RVA is where we think it is, and
-// that VirtualProtect plus an 8-byte store works there. It does NOT settle
-// whether writing the LIVE copy is safe, because nothing is executing inside a
-// module nobody calls - and the hazard, if there is one, is a pointer being
-// swapped while Streamline is mid-call through it, not the store itself. An
-// aligned 8-byte store is atomic on x64, so there is no torn pointer to find.
-//
-// Mode 2 also runs sl.common's DllMain a second time in this process. That is
-// why it is not the default. On our own rig it is a run; nothing ships.
-bool rva_to_file_offset(HMODULE mod, unsigned rva, unsigned &out)
-{
-    if (mod == nullptr) return false;
-    BYTE *base = (BYTE *)mod;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
-    {
-        const unsigned va = sec->VirtualAddress;
-        const unsigned vz = (unsigned)sec->Misc.VirtualSize;
-        if (rva >= va && rva < va + vz)
-        {
-            out = sec->PointerToRawData + (rva - va);
-            return true;
-        }
-    }
-    return false;
-}
-
-bool read_file_qword(const wchar_t *path, unsigned off, unsigned long long &out)
-{
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER li{};
-    li.QuadPart = (LONGLONG)off;
-    bool ok = false;
-    if (SetFilePointerEx(f, li, nullptr, FILE_BEGIN))
-    {
-        DWORD got = 0;
-        unsigned long long v = 0;
-        if (ReadFile(f, &v, 8, &got, nullptr) && got == 8) { out = v; ok = true; }
-    }
-    CloseHandle(f);
-    return ok;
-}
-
-// <folder of the running exe>\mgpu\<leaf of src>
-bool private_copy_path(const wchar_t *src, wchar_t *out, size_t out_n)
-{
-    wchar_t exe[MAX_PATH * 2] = {};
-    if (GetModuleFileNameW(nullptr, exe, MAX_PATH * 2) == 0) return false;
-    wchar_t *slash = wcsrchr(exe, L'\\');
-    if (slash == nullptr) return false;
-    *slash = L'\0';
-    const wchar_t *leaf = wcsrchr(src, L'\\');
-    leaf = (leaf != nullptr) ? leaf + 1 : src;
-    _snwprintf_s(out, out_n, _TRUNCATE, L"%s\\mgpu\\%s", exe, leaf);
-    return true;
-}
-
-void report_hits(int probe_mode)
-{
-    if (g_hit_n == 0u) return;
-
-    for (unsigned i = 0; i < g_hit_n; ++i)
-    {
-        const data_hit &h = g_hits[i];
-
-        wchar_t path[MAX_PATH * 2] = {};
-        GetModuleFileNameW(h.mod, path, MAX_PATH * 2);
-        const wchar_t *leaf = wcsrchr(path, L'\\');
-        leaf = (leaf != nullptr) ? leaf + 1 : path;
-
-        char line[900];
-        std::snprintf(line, sizeof line,
-            "[MGPU][R115] DATA-SCAN HIT %u/%u: \"%ls\" section %s +0x%X (module base +0x%X) | "
-            "replaced 0x%llx with our hook. THIS IS THE WORD ITSELF, which the log has never "
-            "named. A writable data section holding one NGX export address is what R102 "
-            "assumes is a cached pointer; that assumption has never been checked and this "
-            "line is the first half of checking it.",
-            i + 1u, g_hit_n, leaf, h.section, h.rva, h.rva, h.was);
-        mgpu::diag::warn(line);
-
-        if (probe_mode < 1) continue;
-
-        unsigned foff = 0;
-        unsigned long long disk = 0;
-        if (!rva_to_file_offset(h.mod, h.rva, foff))
-        {
-            mgpu::diag::warn("[MGPU][R115] the RVA does not fall inside any section header - "
-                             "no on-disk reference for this hit.");
-            continue;
-        }
-        if (!read_file_qword(path, foff, disk))
-        {
-            mgpu::diag::warn("[MGPU][R115] could not read the module's own file for the "
-                             "on-disk reference. Nothing else is affected.");
-            continue;
-        }
-
-        const bool looks_cached = (disk != h.was);
-        std::snprintf(line, sizeof line,
-            "[MGPU][R115] ON-DISK REFERENCE for hit %u: file offset 0x%X holds 0x%llx, the "
-            "live image held 0x%llx. VERDICT: %s. HOW TO READ IT. Different means the word is "
-            "written at RUN TIME - a cache filled after load, which is what R102 claims it is, "
-            "and the open question narrows to whether swapping it is safe. THE SAME means it "
-            "is NOT a runtime cache: it is static data that merely equalled the address we "
-            "searched for, and R102 has been writing into something it does not understand, "
-            "inside the module that crashes. No load, no execution and no second module was "
-            "involved in producing this line.",
-            i + 1u, foff, disk, h.was,
-            looks_cached ? "RUNTIME-WRITTEN, consistent with a cached pointer"
-                         : "IDENTICAL ON DISK - NOT a runtime cache");
-        if (looks_cached) mgpu::diag::info(line);
-        else              mgpu::diag::error(line);
-
-        if (probe_mode < 2) continue;
-
-        // ---- MODE 2: the private copy ----
-        wchar_t priv[MAX_PATH * 2] = {};
-        if (!private_copy_path(path, priv, MAX_PATH * 2)) continue;
-
-        if (GetFileAttributesW(priv) == INVALID_FILE_ATTRIBUTES)
-        {
-            if (!CopyFileW(path, priv, TRUE))
-            {
-                std::snprintf(line, sizeof line,
-                    "[MGPU][R115] PRIVATE COPY: could not create \"%ls\" (err %lu). The mgpu "
-                    "folder beside the exe has to exist and be writable. Skipped.",
-                    priv, GetLastError());
-                mgpu::diag::warn(line);
-                continue;
-            }
-        }
-
-        std::snprintf(line, sizeof line,
-            "[MGPU][R115] PRIVATE COPY step 1/3: loading \"%ls\" as a SECOND module. Windows "
-            "keys module identity by resolved path, so this gets its own data. IT ALSO RUNS "
-            "THAT MODULE'S DllMain A SECOND TIME IN THIS PROCESS - that is the cost of this "
-            "test and the reason it is not the default. IF THIS IS THE LAST R115 LINE, IT DIED "
-            "HERE.", priv);
-        mgpu::diag::warn(line);
-
-        HMODULE pm = LoadLibraryW(priv);
-        if (pm == nullptr)
-        {
-            std::snprintf(line, sizeof line,
-                "[MGPU][R115] PRIVATE COPY: LoadLibrary failed (err %lu). That is a result: the "
-                "module will not load standalone, so routing anything through a copy of it is "
-                "not available to us.", GetLastError());
-            mgpu::diag::error(line);
-            continue;
-        }
-
-        mgpu::diag::info("[MGPU][R115] PRIVATE COPY step 2/3: reading and writing the SAME RVA "
-                         "in the private image. IF THIS IS THE LAST R115 LINE, IT DIED HERE.");
-
-        unsigned long long before = 0, after = 0;
-        bool wrote = false;
-        void **slot = (void **)((BYTE *)pm + h.rva);
-        __try
-        {
-            before = (unsigned long long)(uintptr_t)*slot;
-            DWORD old = 0;
-            if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old))
-            {
-                *slot = (void *)(uintptr_t)0xD1A6D1A6D1A6D1A6ull;
-                after = (unsigned long long)(uintptr_t)*slot;
-                *slot = (void *)(uintptr_t)before;
-                VirtualProtect(slot, sizeof(void *), old, &old);
-                wrote = true;
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) { wrote = false; }
-
-        std::snprintf(line, sizeof line,
-            "[MGPU][R115] PRIVATE COPY step 3/3 DONE: base 0x%p, same RVA +0x%X held 0x%llx, "
-            "sentinel write %s (read back 0x%llx), original restored. WHAT THIS SETTLES: the "
-            "copy loads, the RVA is where we think it is, and the store works there. WHAT IT "
-            "DOES NOT SETTLE: whether writing the LIVE copy is safe - nothing executes inside "
-            "a module nobody calls, and an aligned 8-byte store is atomic on x64, so the store "
-            "was never the suspect. The suspect is swapping a pointer while Streamline is "
-            "mid-call through it, and only the live module can answer that.",
-            (void *)pm, h.rva, before, wrote ? "SUCCEEDED" : "FAILED", after);
-        mgpu::diag::warn(line);
-
-        FreeLibrary(pm);
-        mgpu::diag::info("[MGPU][R115] PRIVATE COPY unloaded.");
-    }
-}
-
-// The reverse, for detach. Same walk, swapped arguments.
-void unscan_cached_pointers()
-{
-    HMODULE ngx = ngx_module();
-    if (ngx == nullptr || g_real_eval == nullptr) return;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE) return;
-    MODULEENTRY32W me{};
-    me.dwSize = sizeof(me);
-    if (Module32FirstW(snap, &me))
-    {
-        do
-        {
-            patch_module_data(me.hModule, ngx, (void *)&hook_evaluate,
-                              (void *)g_real_eval);
-            if (g_real_create != nullptr)
-                patch_module_data(me.hModule, ngx, (void *)&hook_create,
-                                  (void *)g_real_create);
-        } while (Module32NextW(snap, &me));
-    }
-    CloseHandle(snap);
-}
-
-std::mutex g_install_cs;
-std::atomic<bool> g_r377_external{false};   // R377: armed by the inline hook, no rung ran (NgxHook=1 only)
+std::mutex g_install_cs;   // serialises arm_external only (no install path exists)
 
 } // namespace
 
@@ -2750,29 +1935,6 @@ bool publish_camera_external(const cam &c)
 
 // ---------------------------------------------------------------------------
 
-// R245: public, outside the anonymous namespace (the hook and the walker it
-// calls are inside it, declared above).
-void set_trace_nvapi(bool on)
-{
-    const int was = g_trace_nvapi.exchange(on ? 1 : 0, std::memory_order_acq_rel);
-    if (on && was == 0)
-        mgpu::diag::warn("[MGPU][R245] nvapi trace ON (TraceNvapi=1): a debug instrument, not a setting - "
-                         "every nvapi_QueryInterface and every GetProcAddress by the NGX core or the NR snippet "
-                         "is logged. Set TraceNvapi=0 when the question is answered.");
-}
-
-unsigned rescan_now()
-{
-    if (g_trace_nvapi.load(std::memory_order_relaxed) == 0) return 0;
-    if (g_real_gpa == nullptr) return 0;
-    const int rung = g_rung.load(std::memory_order_relaxed);
-    if (rung != 0 && rung != 1) return 0;
-    const unsigned hits = scan_and_patch((void *)g_real_gpa, (void *)&hook_gpa);
-    if (hits != 0) g_slots.fetch_add(hits, std::memory_order_relaxed);
-    return hits;
-}
-
-
 std::atomic<int> g_jmode{0};
 float g_jpx = 0.0f, g_jpy = 0.0f;
 bool  g_jprobed = false;
@@ -2786,21 +1948,6 @@ void set_mvec_hook(void (*fn)(void *, unsigned long long))
 void set_mvec_hook_d3d11(void (*fn)(void *, unsigned long long))
 {
     g_mvec_hook11_fn = fn;
-}
-
-// R118. The getter, so gpu1_context can ask what the user set WITHOUT
-// reading mgpu.ini a second time. The ini is parsed in exactly one place and
-// that rule is worth more than the three lines this saves.
-// R239. For gpu1_context's own NGX inits: is one of the game's NGX inits
-// inside the core right now (entered and not yet returned)?
-bool game_ngx_init_in_flight()
-{
-    return g_game_init_entered.load(std::memory_order_acquire) >
-           g_game_init_returned.load(std::memory_order_acquire);
-}
-bool game_ngx_init_seen()
-{
-    return g_game_init_entered.load(std::memory_order_acquire) != 0ull;
 }
 
 bool game_fg_declared()
@@ -2820,7 +1967,7 @@ int eval_copy_mode()
     return g_eval_copy_mode.load(std::memory_order_relaxed);
 }
 
-unsigned long long eval_copies()   // R280o
+unsigned long long eval_copies()
 {
     return g_eval_copies.load(std::memory_order_relaxed);
 }
@@ -2864,14 +2011,9 @@ void set_eval_copy(int mode)
 
 bool g_scale_said = false;
 
-void override_scale(float &sx, float &sy)
+void override_scale_values(float &sx, float &sy, float game_sx, float game_sy, unsigned mv_low_res)
 {
-    if (g_mode.load(std::memory_order_relaxed) == 0) return;
-
-    table t;
-    if (!read(t)) return;
-    if ((t.have & KEY_MV_SCALE) == 0u) return;
-    if (t.mv_scale_x == 0.0f || t.mv_scale_y == 0.0f) return;
+    if (game_sx == 0.0f || game_sy == 0.0f) return;
 
     if (!g_scale_said)
     {
@@ -2882,29 +2024,68 @@ void override_scale(float &sx, float &sy)
             "says %.4f,%.4f (MVLowRes=%u). If those differ, the ini was wrong and this "
             "is the fix; the ini value is still what gets used on any title where the "
             "calibrator does not resolve.",
-            (double)sx, (double)sy, (double)t.mv_scale_x, (double)t.mv_scale_y,
-            t.mv_low_res);
+            (double)sx, (double)sy, (double)game_sx, (double)game_sy,
+            mv_low_res);
         mgpu::diag::info(sl);
     }
 
-    sx = t.mv_scale_x;
-    sy = t.mv_scale_y;
+    sx = game_sx;
+    sy = game_sy;
+}
+
+void override_scale(float &sx, float &sy)
+{
+    table t;
+    if (!read(t)) return;
+    if ((t.have & KEY_MV_SCALE) == 0u) return;
+    override_scale_values(sx, sy, t.mv_scale_x, t.mv_scale_y, t.mv_low_res);
 }
 
 // T1.19 (Dom, T1.11 audit; JitterFallback=sync|zero only): bring R104's previous-jitter state up to date
 // when the slot path applied the offset for this evaluate instead.
+void sync_jitter_state_values(bool have_jitter, bool mv_jittered, float jitter_x, float jitter_y)
+{
+    if (!have_jitter || mv_jittered) return;   // same gates as apply_jitter_offset
+    g_jpx = jitter_x;
+    g_jpy = jitter_y;
+}
+
 void sync_jitter_state()
 {
     table t;
     if (!read(t)) return;
-    if ((t.have & KEY_JITTER) == 0u || t.mv_jittered != 0u) return;   // same gates as apply_jitter_offset
-    g_jpx = t.jitter_x;
-    g_jpy = t.jitter_y;
+    sync_jitter_state_values((t.have & KEY_JITTER) != 0u, t.mv_jittered != 0u,
+                             t.jitter_x, t.jitter_y);
 }
 
 unsigned long long feature_creates()   { return g_creates.load(std::memory_order_relaxed); }
 unsigned long long feature_releases()  { return g_releases.load(std::memory_order_relaxed); }
 unsigned long long feature_evaluates() { return g_evals.load(std::memory_order_relaxed); }   // T1.16: ALL handles
+
+unsigned int feature_id_of_handle(unsigned long long handle)
+{
+    if (handle == 0ull) return 0u;
+    for (int i = 0; i < 4; ++i)
+        if (g_hs[i].h.load(std::memory_order_relaxed) == handle)
+            return g_hs[i].id.load(std::memory_order_relaxed);
+    return 0u;
+}
+
+scene_eval_activity latest_scene_evaluate()
+{
+    scene_eval_activity out{};
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        const unsigned long long s1 = g_scene_eval_seq.load(std::memory_order_acquire);
+        out.seq = s1;
+        out.handle = g_scene_eval_handle.load(std::memory_order_relaxed);
+        out.eval_frame = g_scene_eval_frame.load(std::memory_order_relaxed);
+        out.feature_id = g_scene_eval_id.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_scene_eval_seq.load(std::memory_order_relaxed) == s1) return out;
+    }
+    return out;
+}
 
 void set_jitter_mode(int mode)
 {
@@ -2934,15 +2115,14 @@ bool sf_path_should_promote()
                                                  std::memory_order_relaxed);
 }
 
-void apply_jitter_offset(void *nr_params, float sx, float sy)
+void apply_jitter_offset_values(void *nr_params, float sx, float sy,
+                                bool have_jitter, bool mv_jittered,
+                                float jitter_x, float jitter_y)
 {
     const int m = g_jmode.load(std::memory_order_relaxed);
     if (m == 0 || nr_params == nullptr) return;
-
-    table t;
-    if (!read(t)) return;
-    if ((t.have & KEY_JITTER) == 0u) return;
-    if (t.mv_jittered != 0u) return;      // the game already baked it in
+    if (!have_jitter) return;
+    if (mv_jittered) return;      // the game already baked it in
 
     // THE DELTA, not the absolute. A motion vector describes frame N-1 -> N
     // and the two frames were jittered differently, so the correction is the
@@ -2951,10 +2131,10 @@ void apply_jitter_offset(void *nr_params, float sx, float sy)
     const float g  = (m < 0) ? -1.0f : 1.0f;
     const float ax = (sx != 0.0f) ? sx : 1.0f;
     const float ay = (sy != 0.0f) ? sy : 1.0f;
-    const float ox = g * (t.jitter_x - g_jpx) / ax;
-    const float oy = g * (t.jitter_y - g_jpy) / ay;
-    g_jpx = t.jitter_x;
-    g_jpy = t.jitter_y;
+    const float ox = g * (jitter_x - g_jpx) / ax;
+    const float oy = g * (jitter_y - g_jpy) / ay;
+    g_jpx = jitter_x;
+    g_jpy = jitter_y;
 
     NVSDK_NGX_Parameter *p = (NVSDK_NGX_Parameter *)nr_params;
 
@@ -2981,191 +2161,18 @@ void apply_jitter_offset(void *nr_params, float sx, float sy)
             "fix is LIVE and only the sign is open: if the skin looks worse, set "
             "InvertJitter=1 and run again. No rebuild for that.",
             m, (int)k1, (double)a, (int)k2, (double)b, (double)ox, (double)oy,
-            (double)ax, (double)ay, (double)t.jitter_x, (double)t.jitter_y);
+            (double)ax, (double)ay, (double)jitter_x, (double)jitter_y);
         mgpu::diag::info(jl);
     }
 }
 
-// ---- R110: INSTALL, SAID OUT LOUD, ONE RUNG AT A TIME ----
-//
-// WHAT THIS ROUND CHANGES AND WHY.
-//
-// Reported on a title that dies 3 ms after CALIBRATOR INSTALLED, inside
-// sl.common.dll. The reporter ran Calib=1 and Calib=2 and got the same
-// crash at the same offset, which was read at the time as the mode not
-// being the variable. It is stronger than that: the two modes install
-// IDENTICALLY. Every line below the mode store ran the same way for
-// both, because mode has never had any part in install - it is read at
-// evaluate time and nowhere else. So the pair of runs did not narrow
-// anything, and could not have.
-//
-// Two rungs run here, in sequence and unconditionally: the import-table
-// swap (R101) and the data-section scan for pointers cached before we
-// existed (R102). One of them is what the engine does not like, and the
-// log could not name which, for two reasons that are both fixed below:
-//
-//   1. Nothing was said BEFORE either rung, only after both. A process
-//      that dies inside rung A and a process that dies inside rung B
-//      leave the identical log - the INSTALLED line absent in both.
-//      This is the C0 rule the arm path already follows: announce the
-//      step, then take it, so the last line printed is the step that
-//      killed it.
-//   2. There was no way to run one rung alone. CalibRung= is that way.
-//      Two runs, one key, and the answer is which one survives.
-//
-// Also fixed here: the INSTALLED line reported the IAT hit count only.
-// On this title INSTALLED is the LAST calibrator line that will ever
-// print - site= and data-slots= live on the periodic line, which needs
-// 300 frames and never arrives. The one line that survives now carries
-// every field needed to reconstruct what was touched.
-//
-// g_dslots.fetch_add(0) sat here and was read as a defect. It is not
-// one: scan_cached_pointers() adds its own hits at the point it takes
-// them, so the counter was always right and this line did nothing at
-// all. Removed as dead, not as a fix.
-//
-// The argument is PACKED - low byte Calib, bits 8-11 CalibRung - so
-// that dllmain's single install() line is untouched by this round. See
-// probe.hpp.
-void install(int packed)
+void apply_jitter_offset(void *nr_params, float sx, float sy)
 {
-    const int mode  = packed & 0xFF;
-    const int rung  = (packed >> 8) & 0xF;
-    // R115. CalibProbe, bits 12-15. 0 off, 1 on-disk reference only,
-    // 2 also load a private copy under mgpu\ and write to it.
-    const int probe = (packed >> 12) & 0xF;
-
-    if (mode == 0) return;                       // nothing touched at all
-    std::lock_guard<std::mutex> lk(g_install_cs);
-    if (g_installed.load(std::memory_order_relaxed)) return;
-
-    qpc_init();
-    g_mode.store(mode, std::memory_order_relaxed);
-    g_rung.store(rung, std::memory_order_relaxed);
-
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&install, &g_self);
-
-    {
-        char pre[760];
-        std::snprintf(pre, sizeof pre,
-            "[MGPU][R110] CALIB INSTALL BEGIN mode=%d rung=%d (%s). Nothing has "
-            "been touched yet. If this is the last calibrator line in the log, "
-            "the process died in the step named by the next BEGIN line that is "
-            "missing - read the two step lines below it, not this one. rung=0 "
-            "both, 1 import swap alone, 2 data scan alone; set CalibRung= in "
-            "mgpu.ini to run one at a time. CalibProbe=%d (0 off, 1 on-disk reference for "
-            "every data-scan hit, 2 also loads a private copy under mgpu\\ and writes to it).",
-            mode, rung,
-            (rung == 1) ? "import swap alone"
-                        : ((rung == 2) ? "data scan alone" : "both"),
-            probe);
-        mgpu::diag::info(pre);
-    }
-
-    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    g_real_gpa = (pf_gpa)GetProcAddress(k32, "GetProcAddress");
-    if (g_real_gpa == nullptr)
-    {
-        mgpu::diag::warn("[MGPU][R110] CALIB INSTALL ABORTED: GetProcAddress "
-                         "could not be resolved from kernel32. Nothing was "
-                         "patched and the calibrator is not installed.");
-        return;
-    }
-
-    // ---- RUNG A: the import-table swap ----
-    unsigned hits = 0;
-    if (rung == 0 || rung == 1)
-    {
-        mgpu::diag::info(
-            "[MGPU][R110] CALIB step 1/2 BEGIN: import-table swap. Walking every "
-            "module in the process except our own and replacing import slots "
-            "whose value is kernel32!GetProcAddress. Pointer stores only - no "
-            "instruction byte is modified anywhere.");
-        hits = scan_and_patch((void *)g_real_gpa, (void *)&hook_gpa);
-        g_slots.fetch_add(hits, std::memory_order_relaxed);
-        char sl[256];
-        std::snprintf(sl, sizeof sl,
-            "[MGPU][R110] CALIB step 1/2 DONE: %u slot(s) across %llu module(s).",
-            hits, g_modules.load(std::memory_order_relaxed));
-        mgpu::diag::info(sl);
-    }
-    else
-    {
-        mgpu::diag::info("[MGPU][R110] CALIB step 1/2 SKIPPED by CalibRung=2.");
-    }
-
-    // ---- RUNG B: R102, the cached-pointer scan ----
-    // If a caller cached the pointer before we existed - Streamline always
-    // does - the import walk found nothing to reach it with, and this does.
-    unsigned dh = 0;
-    if (rung == 0 || rung == 2)
-    {
-        mgpu::diag::info(
-            "[MGPU][R110] CALIB step 2/2 BEGIN: R102 data-section scan. Reading "
-            "the writable data sections of every loaded module looking for the "
-            "8-byte word that equals the real NGX entry point. This is the rung "
-            "that reaches Streamline, and it is the one that touches memory "
-            "belonging to modules we did not load.");
-        dh = scan_cached_pointers();
-        char dl[256];
-        std::snprintf(dl, sizeof dl,
-            "[MGPU][R110] CALIB step 2/2 DONE: %u cached pointer(s) swapped.", dh);
-        mgpu::diag::info(dl);
-    }
-    else
-    {
-        mgpu::diag::info("[MGPU][R110] CALIB step 2/2 SKIPPED by CalibRung=1.");
-    }
-
-    // R115. After both rungs and before the INSTALLED line, so the words the
-    // data scan wrote are named next to the count of them. Says nothing when
-    // nothing was written, and nothing at all when CalibProbe is 0 beyond the
-    // hit lines themselves.
-    report_hits(probe);
-
-    g_site = (dh != 0) ? "data-scan"
-                       : ((hits != 0) ? "iat"
-                                      : ((rung == 2) ? "data-nohits" : "iat-nohits"));
-    g_installed.store(true, std::memory_order_relaxed);
-
-    char line[700];
-    std::snprintf(line, sizeof line,
-        "[MGPU][R101] CALIBRATOR INSTALLED mode=%d rung=%d site=%s | slots=%u "
-        "data-slots=%u modules=%llu | %u import slot(s) patched across %llu "
-        "module(s). This is a POINTER SWAP, not a code patch - no "
-        "instruction anywhere in this process was modified, and Calib=0 puts "
-        "every slot back. Our own module is skipped so the bridge's own "
-        "DLSS-NR evaluates are never mistaken for the game's.",
-        mode, rung, g_site, hits, dh,
-        g_modules.load(std::memory_order_relaxed),
-        hits, g_modules.load(std::memory_order_relaxed));
-    mgpu::diag::info(line);
-}
-
-void uninstall()
-{
-    std::lock_guard<std::mutex> lk(g_install_cs);
-    if (!g_installed.load(std::memory_order_relaxed)) return;
-    if (g_r377_external.load(std::memory_order_relaxed))
-    {   // R377: on the inline-hook route no slot was ever patched - nothing to walk, nothing to put back
-        g_mode.store(0, std::memory_order_relaxed);
-        g_installed.store(false, std::memory_order_relaxed);
-        g_r377_external.store(false, std::memory_order_relaxed);
-        mgpu::diag::info("[MGPU][R377] calibrator disarmed (inline-hook route: no import slot or data word was ever written).");
-        return;
-    }
-
-    unscan_cached_pointers();
-    scan_and_patch((void *)&hook_gpa, (void *)g_real_gpa);
-    g_mode.store(0, std::memory_order_relaxed);
-    g_installed.store(false, std::memory_order_relaxed);
-    // R183. The gpa restore above covers the dispatch route for all three
-    // symbols. Data-section slots are NOT restored here and were not before
-    // this change either - that gap belongs to the crash entry, not to this
-    // one, and it is named rather than quietly inherited.
-    mgpu::diag::info("[MGPU][R101] CALIBRATOR REMOVED. Import slots restored.");
+    table t;
+    if (!read(t)) return;
+    apply_jitter_offset_values(nr_params, sx, sy,
+                               (t.have & KEY_JITTER) != 0u, t.mv_jittered != 0u,
+                               t.jitter_x, t.jitter_y);
 }
 
 bool read(table &out)
@@ -3198,33 +2205,6 @@ void note_frame()
     // interpolating between different clocks - which is exactly what reading
     // the Plague Tale run cost.
     if ((f % 300ull) == 0ull) log_summary();
-
-    // A module that loaded after us has an unpatched import table. Rather than
-    // hooking LoadLibrary - another interception, another thing to unwind -
-    // rescan on a slow cadence until NGX actually resolves, then stop. Thirty
-    // snapshots over the first half minute, then nothing.
-    if (g_resolved.load(std::memory_order_relaxed) != 0) return;
-    if ((f % 60ull) != 0ull || f > 1800ull) return;
-
-    // R110. The rescan runs the SAME rungs install was allowed to run. A
-    // CalibRung that excluded a rung at install and then let it back in
-    // sixty frames later would make the key a delay rather than a
-    // selector, and the run would prove nothing.
-    const int rung = g_rung.load(std::memory_order_relaxed);
-
-    if (rung == 0 || rung == 1)
-    {
-        const unsigned hits = scan_and_patch((void *)g_real_gpa, (void *)&hook_gpa);
-        if (hits != 0) g_slots.fetch_add(hits, std::memory_order_relaxed);
-    }
-
-    // R102. Retried, not done once: nvngx may not be loaded yet at install,
-    // and there is nothing to compare against until it is. Stops the moment
-    // anything resolves, by the guard at the top of this function.
-    if (rung == 0 || rung == 2)
-    {
-        if (scan_cached_pointers() != 0) g_site = "data-scan";
-    }
 }
 
 void log_summary()
@@ -3236,13 +2216,13 @@ void log_summary()
     const unsigned long long ns = g_cost_ns.load(std::memory_order_relaxed);
     const double per_frame = (f != 0) ? (double)ns / (double)f : 0.0;
 
-    // R117. Widened: the rewritten HOW TO READ IT is longer than the old
-    // one, and a truncated explanation on the line that already misled us
-    // once would be the same mistake with fewer characters.
+    // [CALIB-PURGE 2026-12-27] There is no installer/rung/site/rescan to
+    // report: this summary describes the always-live table captured from the
+    // NGX inline hook. Old mode/rung/slots/modules/gpa fields are gone.
     char line[5600];
     int w = std::snprintf(line, sizeof line,
-        "[MGPU][R101] CALIBRATOR mode=%d rung=%d site=%s | slots=%llu data-slots=%llu modules=%llu gpa-calls=%llu "
-        "| resolved=%llu creates=%llu releases=%llu live=%lld sr-handle=%s "
+        "[MGPU][R101] CALIBRATOR mode=live source=inline-NGX "
+        "| creates=%llu releases=%llu live=%lld sr-handle=%s "
         "| latch: freed=%llu reused=%llu REFUSED=%llu "
         "| evaluates=%llu captured=%llu "
         "| cost %.0f ns/frame | eval-copies=%llu eval-skips=%llu. "
@@ -3254,13 +2234,6 @@ void log_summary()
         "NEGATIVE live means we are missing creates rather than that releases "
         "exceeded them: some route resolved ReleaseFeature past our hooks, and the "
         "number is then a floor, not a count. R180: REFUSED is the one that must stay at zero. It counts scene features the latch set had no room for, and every one of them is a feature whose evaluates are skipped for the rest of the run. Four slots, freed on release since 0.2.5-dev; before that the set was append-only and a fifth create killed the velocity lane permanently. ",
-        g_mode.load(std::memory_order_relaxed),
-        g_rung.load(std::memory_order_relaxed), g_site,
-        g_slots.load(std::memory_order_relaxed),
-        g_dslots.load(std::memory_order_relaxed),
-        g_modules.load(std::memory_order_relaxed),
-        g_gpa_calls.load(std::memory_order_relaxed),
-        g_resolved.load(std::memory_order_relaxed),
         g_creates.load(std::memory_order_relaxed),
         g_releases.load(std::memory_order_relaxed),
         (long long)g_creates.load(std::memory_order_relaxed) -
@@ -3297,46 +2270,18 @@ void log_summary()
     if (w > 0 && w < (int)sizeof line)
     {
         std::snprintf(line + w, sizeof line - (size_t)w,
-            "|| HOW TO READ IT, REWRITTEN 2026-09-14 AFTER THIS LINE MISLED US "
-            "FOR FOUR RUNS. evaluates=0 creates=0 DOES NOT MEAN THE HOOK "
-            "FAILED. The first thing to check is whether the title has "
-            "upscaling switched ON: with it off, the game never creates a "
-            "DLSS feature, never evaluates, and a perfectly working hook "
-            "reports exactly these zeros. creates=0 is the tell - an idle "
-            "DLSS still creates its feature, an absent one does not. Only "
-            "after confirming the setting is on does resolved=0 mean what it "
-            "used to say here: nobody asked for the entry point after we "
-            "installed, either because it resolved before the addon loaded or "
-            "because this producer reaches NGX another way. "
-            "sr-handle=UNFILTERED means we were not present for CreateFeature, "
-            "so the table may be from frame generation rather than super "
-            "sampling - check the extents and the subrect against each other "
-            "before trusting it. THE TWO EXTENT PAIRS ARE PRINTED BY THEIR NGX "
-            "KEY NAMES ON PURPOSE: this line used to label them render and "
-            "display and got the pair the wrong way round on Battlefield 6, "
-            "where Width/Height read 1920x1080 while the subrect, MVecScale "
-            "and every candidate said the render extent was 1280x720. Trust "
-            "the subrect and MVecScale over either pair until that is "
-            "understood. MVEC here is the GAME'S OWN answer, and R103 hands it "
-            "straight to the transport - so TRANSPORT SOURCE on the R71 line "
-            "should equal it, and on every run measured so far it does. THAT "
-            "AGREEMENT IS NOT THE SAME AS THE TRANSPORT WORKING: measured "
-            "2026-09-14, the source was correct and copies were still ZERO "
-            "with MvecFromEval=0, because the barrier trigger never fired on "
-            "this engine. The address and the moment are different problems "
-            "and this line only settles the address. have=0 bits name the keys "
-            "this producer does not populate - Streamline and the raw SDK do "
-            "not set the same subset, and the difference is a fact about the "
-            "route, not a bug. MVLowRes: 1 means the game's motion vectors are "
-            "at RENDER resolution, 0 means display resolution. Read it "
-            "together with MVecScale - a low-res field with a display-sized "
-            "scale is the shape that makes reprojection look almost right.");
+            "|| HOW TO READ IT: creates=0 means this title did not create an NGX feature in the observed "
+            "calls (for example upscaling is off); evaluates counts every captured evaluate, including "
+            "the frame generator, and captured is the subset read into the table. sr-handle=UNFILTERED "
+            "means CreateFeature was not seen for the scene handle. MVecScale/MVEC here are the game's "
+            "own declared numbers. Width/Height and OutWidth/OutHeight are printed by their NGX key "
+            "names, not relabelled render/display.");
     }
     mgpu::diag::info(line);
 
     if (mgpu::t119::scene_handle_set())
     {   // R300b: who evaluates, who is taken, who is copied. The line that says whether coverage is fixed.
-        char hl[900]; int hw = std::snprintf(hl, sizeof hl,
+        char hl[1400]; int hw = std::snprintf(hl, sizeof hl,
             "[MGPU][R300b] SCENE HANDLES SceneHandleSet=1 (evals = every NGX evaluate seen; taken = passed the filter; "
             "copies = a vector was recorded):");
         for (int i = 0; i < 4 && hw > 0 && (size_t)hw < sizeof hl; ++i)
@@ -3344,13 +2289,15 @@ void log_summary()
             const unsigned long long hv = g_hs[i].h.load(std::memory_order_relaxed);
             if (hv == 0ull) continue;
             hw += std::snprintf(hl + hw, sizeof hl - (size_t)hw,
-                " | h=%p evals=%llu taken=%llu copies=%llu extent=%ux%u latched=%d sr=%d",
+                " | h=%p feature_id=%u evals=%llu taken=%llu copies=%llu extent=%ux%u latched=%d sr=%d sr_last_created=%d",
                 (void *)(uintptr_t)hv,
+                g_hs[i].id.load(std::memory_order_relaxed),
                 (unsigned long long)g_hs[i].evals.load(std::memory_order_relaxed),
                 (unsigned long long)g_hs[i].taken.load(std::memory_order_relaxed),
                 (unsigned long long)g_hs[i].copies.load(std::memory_order_relaxed),
                 g_hs[i].w.load(std::memory_order_relaxed), g_hs[i].hh.load(std::memory_order_relaxed),
                 is_latched_scene_handle(hv) ? 1 : 0,
+                g_sr_handle.load(std::memory_order_relaxed) == hv ? 1 : 0,
                 g_sr_handle.load(std::memory_order_relaxed) == hv ? 1 : 0);
         }
         if (hw > 0 && (size_t)hw < sizeof hl)
@@ -3364,36 +2311,57 @@ void log_summary()
     }
 }
 
-// ---- R377 (0.5.1 discovery): the doors of the alternative NGX route (alt_ngx_hook.cpp, NgxHook=1 only) ----
-// With the key absent nothing below is ever called. Nothing above this line was changed for it.
-bool arm_external(int packed, void *real_create, void *real_evaluate, void *real_release)
+// ---- NGX inline-hook table capture (alt_ngx_hook.cpp). This is the ONLY route. ----
+// [CALIB-PURGE 2026-12-27] No installer, rung, data scan or GPa interception
+// exists any more. arm_external arms the live table reader (mode 2 = every
+// evaluate) without writing any import slot, data word or code byte of the game.
+bool arm_external(void *real_create12, void *real_evaluate12, void *real_release12,
+                  void *real_create11, void *real_evaluate11, void *real_release11)
 {
-    const int mode = packed & 0xFF;
-    if (mode == 0 || real_evaluate == nullptr) return false;
+    if (real_evaluate12 == nullptr && real_evaluate11 == nullptr) return false;
     std::lock_guard<std::mutex> lk(g_install_cs);
-    if (g_installed.load(std::memory_order_relaxed)) return false;
-    qpc_init();
-    g_mode.store(mode, std::memory_order_relaxed);
-    g_rung.store(0, std::memory_order_relaxed);
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&install, &g_self);
-    g_real_eval = (pf_evaluate)real_evaluate;
-    g_real_create = (pf_create)real_create;
-    g_real_release = (pf_release)real_release;
-    // note_frame rescans for late modules only while nothing has resolved. Nothing may be rescanned on this
-    // route (a rescan IS the import swap and the data scan), so the counter is made non-zero here.
-    if (g_resolved.load(std::memory_order_relaxed) == 0ull) g_resolved.store(1ull, std::memory_order_relaxed);
-    g_site = "inline-hook";
-    g_r377_external.store(true, std::memory_order_relaxed);
-    g_installed.store(true, std::memory_order_relaxed);
-    char line[420];
-    std::snprintf(line, sizeof line,
-        "[MGPU][R377] CALIBRATOR ARMED BY THE INLINE HOOK mode=%d site=%s. Neither install rung ran: no import slot "
-        "and no data word of any module was written, and none will be (the late-module rescan is off). The table, "
-        "the latch and the copies are the calibrator's own code, reached from _nvngx.dll's entries.", mode, g_site);
-    mgpu::diag::info(line);
+    const bool first = !g_installed.load(std::memory_order_relaxed);
+    if (first)
+    {
+        qpc_init();
+        g_mode.store(2, std::memory_order_relaxed);   // live table capture: every evaluate
+        g_resolved.store(1ull, std::memory_order_relaxed);
+        g_installed.store(true, std::memory_order_relaxed);
+    }
+    // A later NGX module adds its own trampoline set. Globals remain a
+    // fallback for non-alt paths; altngx detours supply the precise originals
+    // through the thread-local record on every call.
+    if (real_create12 != nullptr) g_real_create = (pf_create)real_create12;
+    if (real_evaluate12 != nullptr) g_real_eval = (pf_evaluate)real_evaluate12;
+    if (real_release12 != nullptr) g_real_release = (pf_release)real_release12;
+    if (real_create11 != nullptr) g_real_create11 = (pf_create11)real_create11;
+    if (real_evaluate11 != nullptr) g_real_eval11 = (pf_evaluate11)real_evaluate11;
+    if (real_release11 != nullptr) g_real_release11 = (pf_release)real_release11;
+    if (first)
+    {
+        char line[520];
+        std::snprintf(line, sizeof line,
+            "[MGPU][R377] NGX TABLE CAPTURE ARMED BY INLINE HOOK (always-live, source=inline-NGX). "
+            "No installer exists: no import slot, data word or code byte of any module is written by the table reader. "
+            "D3D12=%s D3D11=%s; table/latch/copies run only from the NGX detours.",
+            real_evaluate12 ? "YES" : "no", real_evaluate11 ? "YES" : "no");
+        mgpu::diag::info(line);
+    }
     return true;
+}
+void external_use_originals(const external_originals &o)
+{
+    t_ext_create12 = (pf_create)o.create12;
+    t_ext_eval12 = (pf_evaluate)o.evaluate12;
+    t_ext_release12 = (pf_release)o.release12;
+    t_ext_create11 = (pf_create11)o.create11;
+    t_ext_eval11 = (pf_evaluate11)o.evaluate11;
+    t_ext_release11 = (pf_release)o.release11;
+}
+void external_clear_originals()
+{
+    t_ext_create12 = nullptr; t_ext_eval12 = nullptr; t_ext_release12 = nullptr;
+    t_ext_create11 = nullptr; t_ext_eval11 = nullptr; t_ext_release11 = nullptr;
 }
 int external_create(void *cmd_list, int feature, void *params, void **out_handle)
 {
@@ -3408,6 +2376,20 @@ int external_evaluate(void *cmd_list, const void *handle, const void *params, vo
 int external_release(void *handle)
 {
     return (int)hook_release((NVSDK_NGX_Handle *)handle);
+}
+int external_create11(void *device_context, int feature, void *params, void **out_handle)
+{
+    return (int)hook_create11((ID3D11DeviceContext *)device_context, (NVSDK_NGX_Feature)feature,
+                              (NVSDK_NGX_Parameter *)params, (NVSDK_NGX_Handle **)out_handle);
+}
+int external_evaluate11(void *device_context, const void *handle, const void *params, void *cb)
+{
+    return (int)hook_evaluate11((ID3D11DeviceContext *)device_context, (const NVSDK_NGX_Handle *)handle,
+                                (const NVSDK_NGX_Parameter *)params, cb);
+}
+int external_release11(void *handle)
+{
+    return (int)hook_release11((NVSDK_NGX_Handle *)handle);
 }
 bool external_scene_known(unsigned long long handle)
 {
@@ -3434,8 +2416,8 @@ unsigned long long contract_frame_counter() { return g_contract_frames.load(std:
 
 bool publish_external(table t, unsigned char src, unsigned long long *commit_out)
 {
-    // R382: no Calib test. N01950's instruction for the hook routes is Calib=0 (no install rungs); the table is
-    // read by read(), which asks only whether anything was ever captured.
+    // [CALIB-PURGE] No mode/installer gate: FFX/FSR2/RE/Feeder publish into the
+    // same always-live table; read() asks only whether anything was captured.
     t.frame = g_frames.load(std::memory_order_relaxed);
     t.evals = g_evals.load(std::memory_order_relaxed);
     // [DF-19 2026-11-25] SAME TABLE, SAME MERGE RULE, AND NOW LABELLED. The FFX upscale call is the
@@ -3487,10 +2469,11 @@ bool begin_contract_epoch(mgpu::contract::owner_epoch &out)
 // epoch: that would let the old instance re-bind before the replacement exists.
 // Force pending + clear the owner/table ticket; only a later accepted
 // publication can bind the new epoch.  No stream/GPU resource is touched here.
-bool reset_contract_epoch(mgpu::contract::owner_epoch &out)
+bool reset_contract_epoch(mgpu::contract::owner_epoch &out, bool new_provider_scope)
 {
     std::lock_guard<std::mutex> lock(g_pub_cs);
-    mgpu::contract::reset_epoch(g_owner_epoch);
+    mgpu::contract::reset_epoch(g_owner_epoch, new_provider_scope);
+    g_owner_reset_serial.store(g_owner_epoch.reset_serial, std::memory_order_release);
     invalidate_table_locked(static_cast<unsigned>(g_owner_epoch.epoch));
     out = g_owner_epoch;
     char l[420];
@@ -3502,6 +2485,11 @@ bool reset_contract_epoch(mgpu::contract::owner_epoch &out)
     return true;
 }
 
+unsigned long long contract_reset_serial()
+{
+    return g_owner_reset_serial.load(std::memory_order_acquire);
+}
+
 void lock_no_contract_epoch(unsigned long long expected_epoch)
 {
     std::lock_guard<std::mutex> lock(g_pub_cs);
@@ -3511,7 +2499,7 @@ void lock_no_contract_epoch(unsigned long long expected_epoch)
     char l[300];
     snprintf(l, sizeof l,
              "[MGPU][OWNER] EPOCH %llu LOCKED no-contract before its first sealed frame; "
-             "tap/census/estimate routes may feed this epoch, a late contract publication must wait "
+             "non-contract/Feeder routes may feed this epoch, a late contract publication must wait "
              "for an explicit restart.", g_owner_epoch.epoch);
     mgpu::diag::info(l);
 }

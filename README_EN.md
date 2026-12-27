@@ -1,24 +1,64 @@
-# Neural Coprocessor / MGPU Bridge (clean-060 architecture overhaul: contract owner · one GuideRecord · manual End arm)
+﻿# Neural Coprocessor / MGPU Bridge (2026-12-27: Feeder fallback · one universal INI · big cleanup)
 
 **Run DLSS Neural Rendering on a second GPU while the first GPU renders the game.**
 
+> **Simplest rule for players:** **wait until you see the actual game picture, then press End.** Games with native upscaling use it automatically; older games with no native upscaling (BO3, Sekiro) use the **Feeder fallback**. Do not press End in the title/loading/menu screens.
+
 **English** | **[简体中文](README.md)**
 
-![release](https://img.shields.io/badge/release-clean--060--20261224-orange)
+![release](https://img.shields.io/badge/release-feeder--dx11--20261227-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-**[Download](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[简体中文](README.md)** · **[2026-12-24 update](docs/UPDATE_20261224_ZH.md)** · **[HDR note](#hdr-support-matrix)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
+**[Download](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[简体中文](README.md)** · **[2026-12-27 update (plain language, ZH)](docs/UPDATE_20261227_ZH.md)** · **[English update](docs/UPDATE_20261227_EN.md)** · **[HDR note](#hdr-support-matrix)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default branch `pr/060-xess-fg`). The current build is the **clean-060 architecture overhaul: unified adapter selection, a single-writer contract owner, a Seal v4 frame ledger and one shared NR/XeFG GuideRecord, finished with manual End + clock-free fresh arm**. The author is Marcelo Guibout; XeSS-FG, the depth/vector lanes, window/panel, HDR, FSR2→DLSS, REFramework integration, the contract ledger and the current arm/guide lifetime are maintained by NO1950. MIT license.
+This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default branch `pr/060-xess-fg`). **Current version (2026-12-27)** continues clean-060: on top of the 12-24 contract owner / same-frame GuideRecord / manual End design it adds the **Feeder fallback provider** (games with no native upscaling), **declared-depth arm**, the **FSR2 gate** and **one universal INI**, and deletes the old Calib / census / tap-learning / probe machinery. Original author Marcelo Guibout; maintained by NO1950; MIT.
 
 > **Download / releases:** <https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> **Latest build:** **`2,254,336 B / B7AAB360…809D52 / 2026-12-24 06:49:42`**
+> **Latest build:** **`A7AC6B87…` / 1,999,872 B / 2026-12-27 14:30:06**
 >
-> Packages: `MGPU_Bridge_pack_20261224_full.zip` (278,088,940 B / 43 files, full) / `MGPU_Bridge_pack_20261224_lite.zip` (14,865,952 B / 27 files, lite, no large third-party runtimes).
+> Packages: `MGPU_Bridge_pack_20261227_full.zip` (full, runtimes included) / `MGPU_Bridge_pack_20261227_lite.zip` (lite, no large third-party runtimes). SHA-256 on the release page and in each pack's `SHA256SUMS.txt`.
 
 ---
+
+## 2026-12-27 · Start here (player summary)
+
+**In one sentence:** old games without native upscaling now work; per-title INIs collapse into one universal INI; a large set of old crash-prone machinery is gone. Full plain-language notes, numbers and pack details: **[docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md)** (Chinese: [UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)).
+
+### The five important changes
+
+1. **Feeder fallback (new):** games without native DLSS/FSR (BO3 and Sekiro tested) now work. Feeder uses `DLSS5_Feed.fx` to estimate vectors/depth from the picture; it yields when native upscaling is present. **`Feeder=1` does not start optical flow — only the preset's `Techniques=` does.** Feeder quality is below native; **use 2x frame generation on old games**.
+2. **One universal INI:** 157 keys, no dead keys; `Feeder=1`, all NGX/FFX/FSR2 hooks on; defaults **2x** (`XeFGFrames=1`), `NRScale=0.75`, `StructureStrength=1.0`. FSR2 keys are gated, so titles without FSR2 no longer pay for them.
+3. **Empty preset can arm:** if the game declares depth natively, no depth tap and no optical flow are needed. CP2077 16:03: `DECLARED-ONLY ARM`, R87 98.36%, DMA 4.39 ms.
+4. **Big cleanup:** old Calib calibrator retired; old census / tap-learning / R280 / probes deleted. Binary 2,254,336 → **1,999,872 B**; net ~7,100 source lines removed; ctest 9/9.
+5. **Stability / GTA6:** re-arm fixed; Feeder admission resets per arm (native ↔ Feeder in one process); GTA6 LMB ghosting/judder traced to **LMB's own frame limiter** — normal with `frame_rate=0`.
+
+### Titles tested this cycle
+
+| Title | Result (summary) |
+|---|---|
+| CP2077 | native NGX + empty preset: declared-depth ARM works, R87 98.63→98.36%, DMA 4.39 ms |
+| BO3 | Feeder (DX11) chain works; 4K heavy-motion run still hits the bad window (R87 62–73%, DMA 9.3 ms, known issue); earlier same-generation run 99.85% |
+| RE4 | native FSR2→DLSS: R87 98.99/99.16%, 5x |
+| FF7 Rebirth | native FSR/FFX→DLSS: R87 79→92.31%, DMA 6.30 ms, 5x |
+| Sekiro | Feeder (DX11) 2x: R87 92.78→99.41%@4801 / 99.22%@5401, DMA 6.66 ms |
+| GTA6 (LMB edition) | passed repeatedly this cycle; normal after removing LMB's frame cap (R87 99.87/99.92%). Final A7AC build only got a startup check |
+| GTA6 (vodka edition) | old build passed; **updated architecture not tested on vodka** |
+
+> **GTA6 LMB / vodka reminder:** when using MGPU Bridge frame generation, **do not use the launcher's built-in frame limiter — best with no cap at all** (LMB: `lmb.toml` `[display] frame_rate = 0`). A cap decouples frame cadence from the guides and produces ghosting/jelly.
+
+### How to use (three steps)
+
+1. Unzip; choose a preset (`presets\`: CP empty, BO3 feed-camera, Sekiro feed, RE4/FF7 depthtap, GTA6 LMB depthtap).
+2. `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "<game dir>" -PresetFile "presets\ReShadePreset.XXX.ini"` (backs up replaced files).
+3. Start the game → **press End once you see the real picture** → wait for the bridge; change quality/RT with End OFF→ON; run `check.ps1` after exiting.
+
+**Full version (per-title numbers, preset table, known issues) → [docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md).**
+
+---
+
+> **The sections below are the technical record from 2026-12-24 onward, kept for reference/reproduction. First-time readers can start with the player summary above.**
 
 ## 2026-12-24 — clean-060 architecture overhaul: the big picture
 
@@ -45,9 +85,35 @@ This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default br
 
 ---
 
+## 2026-12-27 · Old Calib installer retired; only NGX table capture remains
+
+- **`Calib` / `CalibRung` / `CalibProbe` are deleted from the source and active Ini files and are no longer read.** The old calibrator swapped import slots, scanned/wrote cached pointers in data sections, and ran private-copy probes; it repeatedly crashed games. That installer, its scanner/probes and `TraceNvapi` are removed from `calibrator.cpp`.
+- **The reusable table path is kept:** `calibrator::capture()` / `store_table` / `read()` / the contract owner ledger / `publish_external()` shared by FFX/FSR2/RE/Feeder. **NGX capture is now fed only by the `NgxHook=1` inline hook, always live on every Evaluate** — no Calib mode, no latch mode, no installer fallback. With `NgxHook=0`, or a build without inline hooks, there is no NGX table capture.
+- New logs: `[R377] NGX TABLE CAPTURE ARMED BY INLINE HOOK (always-live, source=inline-NGX)` and `[R101] CALIBRATOR mode=live source=inline-NGX | creates=… releases=… live=… … evaluates=… captured=… eval-copies=…`. Legacy fields `rung/site/slots/data-slots/modules/gpa-calls/resolved` are removed.
+- `assets/mgpu.ini` had the keys stripped; CP2077's 09:10 run confirmed table capture still works (`mode=live source=inline-NGX`, captured rises with evaluates, eval-copies reaches 99 after arming). **At 09:19 the same `B274…` addon was deployed to Sekiro, RE4, FF7 and LMB (root), and their active `mgpu.ini` keys were stripped; these four await user regression and are not yet marked validated.** LMB's old bridge under `bin\` is left untouched; the active root `larp.exe` takes the new addon. Other games still carry older addons and temporarily keep `Calib=0`: old binaries default an absent Calib to 2 and would re-enable the memory-writing installer. Replace the addon and validate per title before stripping its key. Old backups/reports remain historical; do not restore the old keys into new configs.
+
+---
+
+## 2026-12-27 · Residual tap/census cleanup (`AUDIT_0830` follow-up)
+
+- **Tap compatibility layer and stale error screens removed:** `probe::tap_state()`, `set_tap_self_enable()`, `note_scene_size()`, GPU1's `ui_set_tap_state()` / `ui_set_game_fx_absent()` and all call sites; the E201–E204 screen macros and the E203/E204 branch. The always-true `tap_state < 0 → ERROR 204` path is gone.
+- **Old content probes/experiments removed:** `[R486]` vector window, `[R257]` three-shot unit probe, `[R811b]` depth window, `StopReset` (R141g) and the `StrobeCalib/StrobeHold` R338 12-step stepper with their state/readback/scheduling/logs/startup text. `MVecProbeEvery`, `DepthProbeEvery`, `StopReset`, `StrobeCalib`, `StrobeHold` are no longer read. `MVecLatchOffset` (still-live R338 latch) stays. `R244` depth-polarity self-check stays because it still performs the F32 self-heal; `DepthFunnel/DepthCarry`, `R118` auto-eval fallback and `MVec=1` synthetic control stay because current routes/controls still use them.
+- **Dead code:** removed write-only `stream_state` members (`own_route_*`, `depth_tap_a1_blocked`, `rw_idle_at`, `swapguard_said`, `mvec_fills`, `nrs_ev_fresh`, `mvec_gate_skips/mvec_carried`, `contract_fault`) and two old `#if 0` blocks (flip-thread, RE A3 copies). A member scan confirms no remaining write-only fields.
+- **Ini:** `assets/mgpu.ini` drops `MetaProbe`, `MVecProbe`, `MVecTap`, `StrobeCalib/StrobeHold`, `MVecProbeEvery/DepthProbeEvery`, `StopReset` and the old `MVecSweep/MVecUnits/MVecExtract/MVecSource/MVecPin` dead-key docs; obsolete 0.2.x `reference/mgpuPERFORMANCE.ini` and `mgpuQUALITY.ini` are deleted. Active configs of current-build games (CP2077, Sekiro, RE4, FF7, LMB root) drop dead keys and their comments (CP/RE4/FF7: only StrobeCalib; Sekiro 21 keys; LMB 18). Configs of games still on older addons are untouched.
+- **Validation:** ALL_BUILD and ctest 9/9; binary string scan confirms no `[R486]/[R257]/[R811b]`, `StopReset`, `StrobeCalib`, `MVecProbeEvery`, `DepthProbeEvery`, E203/E204, ERROR 203/204 or `tap_state` text remains.
+- **Deployment state:** `1C89…` is the cleanup candidate; `C0BB…` adds the LMB depth-stride fix (confirmed live in the 10:02 run: `DEPTH CONSUMER STRIDE ADOPTED`, zero old uncopyable WARNs); **D743…** adds NR guide-resolution matching + MVLowRes scale correction (explicit `NRGuideMatch=1`), **currently deployed to LMB root only** (root `larp.exe` untouched; LMB config adds `NRGuideMatch=1` and keeps the user's `NRPreset1=1`); CP/Sekiro/RE4/FF7 still have B274. See [LMB depth-stride](<C:/Users/Administrator/Desktop/dlss5/40_reports/DIAG_20261227_1000_LMB_DEPTH_STRIDE_ZH.md>) and [LMB NR guide resolution](<C:/Users/Administrator/Desktop/dlss5/40_reports/DIAG_20261227_1035_LMB_NR_GUIDE_RES_ZH.md>); D743 awaits LMB real-game confirmation.
+- **CLOSED 10:45 (user's live A/B):** the LMB artifacts/jelly are caused by **LMB's own frame limiter: `lmb.toml [display] frame_rate=30`**; setting `frame_rate=0` makes it normal. Neither D743's guide-resolution/MVecScale changes nor C0BB's RowPitch fix is the main cause; they remain unproven experiments/code hygiene and must not be claimed as fixing LMB. See [CLOSED_LMB_FRAMERATE_LOCK](<C:/Users/Administrator/Desktop/dlss5/40_reports/CLOSED_20261227_1045_LMB_FRAMERATE_LOCK_ZH.md>).
+- **11:00 live state (supersedes the two bullets above):** per user request all LMB-specific changes were removed (`gpu1_context.cpp` R376d RowPitch fix / R850 guide-match / MVecScale correction and the `feeder_provider.cpp` scope-log fix); `src/` is restored to the **1C89** post-cleanup snapshot (`00_backups/20261227_0957_before_lmb_depth_pitch_fix/src`, per-file diff=0). Clean rebuild `E45F…` differs from archived 1C89 only by 14 bytes of embedded build-time string; ctest 9/9. **Deployed the archived `1C89F62A…A345` (2,017,792 B) + one identical INI `7CC6E0F9…2000` (61,235 B = current RE4 `mgpu.ini` verbatim + appended `Feeder=1`) to six targets: CP2077, BO3, FF7, LMB root, Sekiro, RE4.** No per-game tuning. Backup: `00_backups/20261227_1100_before_uniform_1C89_deploy/`; package `60_packages/20261227_1100_UNIFORM_1C89_REGRESSION/`; report [UNIFORM 1C89 deploy](<C:/Users/Administrator/Desktop/dlss5/40_reports/DEPLOY_20261227_1100_UNIFORM_1C89_REGRESSION_ZH.md>). Awaiting the user's six-game regression; not accepted yet.
+- **11:25 live state (supersedes the 11:00 binary; INI unchanged):** the uniform INI brought `FfxBackend=1/FfxPassProbe=1/FfxFsr2Hook=1` into every title, and in 1C89 either `FfxBackend` or `FfxPassProbe` registers the FSR2 pass-anchor's 11 ReShade hot-path events + slot/resource catalogue in **all** games. CP2077/BO3/FF7/Sekiro have no FSR2 pass (`FSR2 PASS SEEN=0`); old CP/BO3/FF7 logs had anchor=0, new logs have 1/1/4 `R381k ANCHOR` (FF7 reloaded the addon four times) and 256/256/153/133 `R381g` unknown passes. RE4 is a real FSR2 title (10 passes / 10 `R381o REPLACE`), so its anchor was legitimate. **Candidate D62E** adds a `g_profile_pass_seen` atomic gate in `fsr2_core`: until the first pass of the active profile is initialized, bind/push/dispatch/barrier/copy/resource hot callbacks only do an atomic early return (`init_pipeline` still detects the pass; `FfxDumpOnce`/TAA keep the old full path); real FSR2 titles open the gate after their pass initializes. **All six targets now run D62E `D62ED19F…7082` (1,998,848 B) + the original uniform INI `7CC6E0F9…2000`.** Backup: `00_backups/20261227_1125_before_anchor_gate_CP_BO3/` and `..._remaining4/`; package `60_packages/20261227_1125_UNIFORM_D62E/`; report [FSR2 anchor gate](<C:/Users/Administrator/Desktop/dlss5/40_reports/DIAG_20261227_1125_FSR2_ANCHOR_GATE_ZH.md>). **The FF7 “NR dropped → XeFG misaligned” chain is not yet directly proven by logs (XFG gap=0/framesPresented=5; R87 88.21%@1 vs old 71.12%@1); what is proven is the anchor hot path and worse SEAL lat (50–73ms vs 30–47ms). Awaiting retest; not accepted yet.**
+- **12:22 rollback state (supersedes above; investigation stopped):** per user request, source and all six targets are rolled back to **END-unify complete / pre-calib**. Source = `20_builds/20261227_0828_END_UNIFY_FINAL_2B30/src` (= `00_backups/20261227_0838_before_calib_purge/src`), binary 2B30 `2B302708…31D5` / 2,039,296 B (CP 08:22 END-unify run). CP = 2B30 + 0838 `CP2077.mgpu.ini` (69BBF72D…, XeFGFrames=1, Feeder=1, NgxHook=1, NRScale=.80) + old ReShade.ini/2/preset (ACA8AB25…, DLSS5_Feed enabled); FF7/RE4 = 978DC4B7 + 0919 backup ini; Sekiro/LMB = 82857303 + 0919 backup ini; BO3 = FE1069D5 + 1100 backup ini/ReShade. Pre-rollback state backed up in `00_backups/20261227_1225_before_END_2B30_rollback/`. Report [ROLLBACK END 2B30](<C:/Users/Administrator/Desktop/dlss5/40_reports/ROLLBACK_20261227_1225_END_2B30_ZH.md>). **Boundary:** 2B30 was only validated on CP at 08:22 Balanced; other titles are their own pre-calib builds and were not re-run; no fix is claimed.
+
+---
+
 ## User-visible behaviour (the last step): manual End arm; live quality/RT changes
 
 **In one line:** the bridge no longer arms itself. Start the game, enter gameplay, press **End** to arm. To change DLSS/FSR quality, FSR mode or RT in-game, press **End OFF → End ON** for a fresh arm on the new owner/geometry — no game restart.
+
+**Simplest player rule:** **wait until you see the actual game picture, then press End** — no need to wait long or read logs first. If the game renders normally, roughly 80–90% of the time it has native upscaling and will provide its vectors/depth; if it has no native upscaling (or no such declarations), that is the case for the **Feeder fallback**. For actual verification, read `OWNER FRAME` / `R63` / `R78` in the log.
 
 ### Read first: manual arm (default)
 
@@ -64,6 +130,11 @@ Changing DLSS/FSR quality, FSR mode or RT changes the declared owner's instance/
 - Covered: **render-side** changes inside gameplay (upscaler quality/mode, RT) with the output swapchain unchanged.
 - Not covered: changes to the actual display resolution/fullscreen mode that rebuild the app swapchain; use a restart or a chain re-arm for those.
 - RE4 5892 evidence: 4 End OFF/ON cycles, 5 arms, 4 NGX-session reuses, 10 `CreateFeature Success`, 4 `DestroyParameters Success`, 5 XFG generation enables; final `OWNER FRAME complete=yes pair=both`, `XFG GUIDE pair=1`, `tags=4201 fails=0`.
+- **2026-12-27 End-lifetime fixes (CP2077 runs)**:
+  - A fresh arm now proves the `CreateFeature` init fence by re-reading `GetCompletedValue() >= target` instead of trusting the shared auto-reset event's first wake. The 07:42 log caught target=2 / completed=1 / wait=WAIT_OBJECT_0; after the fix repeated End OFF→ON cycles no longer TDR.
+  - **Feeder admission is now arm-scoped**: an explicit End ON advances the provider-selection epoch (`reset_serial`, clearing the previous arm's `lost_src`). Feeder consumes that token on the game thread, re-reads `Feeder=1`, clears its local native veto, marks its first table `reset=1`, and holds back its first preparation so an active native publisher gets one frame to win. **Within one arm/epoch the single-owner rule is unchanged and native still makes Feeder yield.**
+  - Same-process CP2077 loop measured: NGX/DLSS → End → **TAA then Feeder binds** (`BOUND owner=8`, `CONSUMER READY owner_src=8`) → End → **back to DLSS restores NGX** (`BOUND owner=1`, `CONSUMER READY owner_src=1`). See `40_reports/END_LIFECYCLE_20261227_0800_ARM_SCOPED_FEEDER_ZH.md`.
+  - Boundaries: hook/event registrations selected at startup (`NgxHook/FfxHook/FfxBackend/TaaBackendBridge/TaaProfile/DepthTransport`, etc.) are still not hot-switchable. XeFG's cold-start `XeFG=0` → later `1` → End late-handover code exists but was not independently exercised; the warm rearm, `XeFGGen`, and rate paths were not exhaustively covered either. After changing guide source/provider, check `genResult` — a visible bridge picture is not proof that interpolation is still running.
 
 ### More runtime details
 
@@ -82,7 +153,7 @@ Changing DLSS/FSR quality, FSR mode or RT changes the declared owner's instance/
 | **6F22** | CP2077 / NGX | `depth-handle-not-owned=0`, `ERROR=0`, `R188=112`; no flicker, FG normal |
 | **5892** | RE4 / FSR2→DLSS | 4 End OFF/ON, fresh arm, NGX session reuse, XFG pause/resume, final complete/both |
 
-**Boundaries:** render-side changes only (output swapchain unchanged); under strict config a missing owner waits/withholds (no automatic no-contract fallback); **no-contract TAA** needs explicit legacy config (TAA A2/LUMA currently identify only, not owners); **CP2077 built-in FSR2.1/TAA** is outside the FFX hook and defaults to `MVecTap=0` — use DLSS or an explicit legacy/tap config; rolling handle window 32 always accepts the current fresh handle and rejects handles that fell out of the window. Not a universal game matrix.
+**Boundaries:** render-side changes only (output swapchain unchanged); under strict config a missing owner waits/withholds (no automatic no-contract fallback); **no-contract TAA** needs explicit legacy config (TAA A2/LUMA currently identify only, not owners); **CP2077 built-in FSR2.1/TAA** is outside the FFX hook — use DLSS (NGX) or the Feeder fallback (the old `MVecTap`/candidate census is removed; there is no tap fallback); rolling handle window 32 always accepts the current fresh handle and rejects handles that fell out of the window. Not a universal game matrix.
 
 **Packages (defaults = the RE4 deployment files):** full `MGPU_Bridge_pack_20261224_full.zip` (278,088,940 B / 43 files / SHA-256 `dcd2af6d…112304`; B7AA addon, RE4 `mgpu.ini` 62,229 B / `FBD4EE1A…028B2`, `panel_simple.txt` 7,433 B / `B42E8471…19809` — 33 control rows all registered + 33 `ui.*` labels, REFramework/ReShade/DLSS/XeSS libraries, depth tap, runtime, docs/scripts/source); lite `MGPU_Bridge_pack_20261224_lite.zip` (14,865,952 B / 27 files / SHA-256 `4f64aa81…7643d6`; REFramework `dinput8.dll`, addon, config, panel, `re2_fw_config.txt`, depth tap, docs/scripts/source; no large runtimes). Both include `deploy.ps1` (auto backup `*.bak_<timestamp>`) and the new 7-criterion `check.ps1`. Install: close game → copy `game_root\` next to the exe → in gameplay press End → verify.
 
@@ -357,7 +428,7 @@ Kcd2Hdr10=0            ; only KCD2 HDR10 + XeSS-FG: set 1
 | `[MGPU][P9.0] … dxgi=10/24/28` | game output: 10=scRGB, 24=HDR10, 28=SDR |
 | `[MGPU][R139b] src=ngx` / `[R78] scale=(1.000,1.000)` | vector lane is using the game's declared vectors |
 | `[MGPU][R376] … copied …` / `[R376b] depth refusals by door` | depth-lane copies / per-door refusals |
-| `[MGPU][R809c] DEPTH CARRY` / `[R811b] src=carried` | DF-11 depth carry active |
+| `[MGPU][R809c] DEPTH CARRY` | DF-11 depth carry active (kept/used/stale) |
 | `[MGPU][R141o] SignalAt=3 CONDITIONAL` | the game's own FG conditional door |
 | `[MGPU][NRHDR] COLOUR BRIDGE ON … (NrHdrScrgb=auto)` | scRGB colour bridge active |
 | `[MGPU][NRHDR] auto: format 24 … off` | fmt24 needs no bridge; auto off (normal) |
@@ -379,14 +450,15 @@ Windows, CMake and Visual Studio (MSVC, x64). ReShade headers are pinned by the 
 ```powershell
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release --target mgpu_bridge
+ctest --test-dir build -C Release   # 9/9
 ```
 
 Output: `build/mgpu_bridge.addon64`. Tested build identity:
 
 ```text
-2,008,064 bytes
-SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
-2026-12-05 13:04:16
+1,999,872 bytes
+SHA-256 A7AC6B87E2CA83EF392A19C6F970078242A641DEB465B4A0E2D48B799299C81E
+2026-12-27 14:30:06
 ```
 
 `build/`, `ext/` and `third_party/xess_fg/*.h` are not committed (see `.gitignore`).
@@ -395,6 +467,10 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 
 ## Known limitations
 
+- **Feeder quality is below native** (vectors/depth are estimated) and frame-generation jelly is more visible; **use 2x frame generation for Feeder titles** (`XeFGFrames=1`).
+- **BO3 at 4K is a known performance problem**: the Feeder chain works, but the cross-card copy is ~9.3 ms and R87 drops to 62–73% under heavy motion (unresolved). Start at 2x / lower the load. An earlier 04:32 same-generation run was 99.85%.
+- **GTA6 LMB / vodka frame-cap reminder**: when using bridge frame generation, **do not use the launcher's built-in frame limiter — best with no cap at all** (LMB: `lmb.toml [display] frame_rate=0`). The vodka edition passed on the old build; **the updated architecture has not been tested on vodka**; back up first.
+- **Tested this release**: CP2077, BO3, RE4, FF7 Rebirth, Sekiro, GTA6 (LMB); nothing else. On the final A7AC build RE4/Sekiro ran with the universal INI; CP (Feeder=1 + empty preset) and BO3/FF7 have not been re-run with it; LMB only got a startup check.
 - **HDR + XeSS-FG is HDR10-only.** This is the DLSS/XeSS developer-guide format contract, not a gate choice in this project.
 - **scRGB linear HDR guarantees NR only.** For FG, find the game's own HDR10 path or give up HDR.
 - KCD2's `Kcd2Hdr10=1` is valid only for `WHGame.dll` `0x6A350E20 / 0x05B2D000` with the matching 175-byte callback; a game update can invalidate it (it skips safely, it never hard-patches).
@@ -402,7 +478,7 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 - **XeSS-FG requires `DcompOverlay=0`.** `DcompOverlay=1` has no HWND; `InitFromSwapChain` returns `-18` and the process dies about 9 ms later. Exclusive fullscreen is not supported; use borderless.
 - **6x is built but untested** (KCD2 caps at 30 fps; 30×6=180 > 165 Hz). `XeFGMaxInterp=5` is the baked ceiling; the panel switches 2x–6x.
 - **4x/40 fps high-load switching drops frames.** It is a Present-budget problem (100% duty cycle), unsolved; 5x/30 fps has headroom. Do not market it as "smooth everywhere".
-- The vector/depth lanes were measured only on PBZ, RE4 and KCD2; other titles need their own `[R63]`/`[R376]`/`[R78]` checks.
+- The vector/depth lanes were measured on this round's six titles; other titles need their own `[R63]`/`[R376]`/`[R78]` checks.
 - `DepthTransport=3` needs the game's own DLSS table; RE4 has no DLSS, so it uses `DepthTransport=1` (output size).
 - `FgCutReset` defaults to off; it only merges a title-declared Reset, it does not change the frame-number gap rule.
 - R301 only handles cloned display adapters; a different GPU/driver still needs a fresh adapter check.
@@ -415,6 +491,7 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 
 - Full Chinese README: [`README.md`](README.md)
 - Changelog: [`CHANGELOG.md`](CHANGELOG.md)
+- This release in plain language: [`docs/UPDATE_20261227_EN.md`](docs/UPDATE_20261227_EN.md) (Chinese: [`docs/UPDATE_20261227_ZH.md`](docs/UPDATE_20261227_ZH.md))
 - HDR technical note (Chinese): [`docs/HDR_20261205_ZH.md`](docs/HDR_20261205_ZH.md)
 - Depth-lane plan/ledger: [`docs/20261202_depth_lane_PLAN_ZH.md`](docs/20261202_depth_lane_PLAN_ZH.md), [`docs/20261202_depth_lane_LEDGER_ZH.md`](docs/20261202_depth_lane_LEDGER_ZH.md)
 - R301 adapter selection: [`docs/R301_ADAPTER_SELECTION.md`](docs/R301_ADAPTER_SELECTION.md)

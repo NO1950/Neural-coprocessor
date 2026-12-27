@@ -71,4 +71,11 @@ bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f);
 // From stream_release, BEFORE gxfer is released: drains the copy queue (bounded)
 // and frees everything.
 void release();
+
+// R333b (2026-12-27): the copy-queue DMA time accumulated since the previous call.
+// The [R333] line averages 1200 slots, which mixes good and bad present windows;
+// the [R440] window prints this instead, so the DMA and the present holes can be
+// lined up frame for frame. n == 0 when nothing was sampled (StageCopy off, no
+// copy-queue timestamps, or no completed slot since the last call).
+void take_dma_window(double *mean_ms, double *max_ms, unsigned *n);
 }

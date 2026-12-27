@@ -28,7 +28,7 @@
 //   3. hdr / inverted_depth / mvs_jittered are tri-state. TRI_ABSENT means Luma never set
 //      it and the struct default applies (hdr=true, inverted_depth=false,
 //      mvs_jittered=false, mvs_scale=(1,1)). ABSENT MUST BE MEASURED - treating a default
-//      as a measurement is exactly how copying KCD2's MVecTap=0 into Sekiro went wrong.
+//      as a measurement is exactly how an unverified per-title setting went wrong before.
 //   4. DX11 ONLY. Luma is a DX11 framework; a DX12 title has no row here.
 
 #pragma once

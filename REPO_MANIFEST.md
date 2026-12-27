@@ -1,5 +1,13 @@
 # Repo manifest \- what ships, what stays
 
+> **2026-12-27 note.** The release artifacts have grown beyond the 0.6.0-era
+> list below: current releases ship `MGPU_Bridge_pack_20261227_full.zip` /
+> `MGPU_Bridge_pack_20261227_lite.zip` with the ReShade/REFramework/DLSS/XeSS
+> runtimes (full), our add\-on, `mgpu.ini`, panel, shaders (`mgpu_depth_tap.fx`,
+> `DLSS5_Feed.fx`), presets and source. See `README.md`,
+> `docs/UPDATE_20261227_ZH.md` and the release page for the authoritative
+> contents. This manifest is kept as the 0.6.0 source\-tree record.
+
 Rewritten 2026\-09\-15 against the tree as it actually is. It supersedes the
 2026\-09\-05 pre\-publication pass, whose disposition list is resolved and recorded
 at the bottom.
@@ -68,7 +76,7 @@ results that had accumulated in it are in `history/RECORD.md`.
 | `tests/` | adapter selection and ini parser tests, and the script that runs them; the R300 instrument tests, `check_killswitch.py` and `check_hlsl_names.py` |
 | `tools/` | `launcher/` (the MGPU Bridge Launcher, its own download), `nrcheck/` (the DLSS\-NR check and bench the launcher's Diagnose runs), `latency_tools/` (`capture.bat`, `latcmp.py` and the PresentMon build they use), `flicker-probe.ps1` (contributed: a flicker measure from a desktop capture), `provenance_scan.py` (the shingle scan behind `THIRD_PARTY.md`) |
 | `docs/` | `0.2.0/` and `0.4.0/` run logs for the titles the README lists, `scenes/` comparison images, `R300_T119.md` (the contributed T1.19 revision: parts, keys, tags), `CONTRIBUTED_KEYS.md` (every contributed key) |
-| `reference/` | a sample `ReShade.ini`, a complete `ReShade.log`, and two example `mgpu.ini` files with Super Resolution on (`mgpuQUALITY.ini`, `mgpuPERFORMANCE.ini`) |
+| `reference/` | a sample `ReShade.ini` and a complete `ReShade.log` |
 | `history/` | the working record \- see below |
 | `workarounds/` | unsupported arrangements that worked here. Not part of the add\-on |
 

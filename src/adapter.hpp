@@ -1,16 +1,20 @@
 // MGPU Bridge - adapter enumeration and selection (T2)
 //
-// Current contract: the swapchain's device LUID is the render identity; its
-// adapter must be non-software with a kernel-verified PCI BDF. The other NR
-// candidate must also be a verified physical NVIDIA adapter. Outputs, display
-// ownership, names, SubSysId, VRAM and enumeration order are diagnostics only.
+// Current contract: the swapchain's device LUID is the render identity.  A
+// display-attached GPU may expose a display-alias LUID beside its physical row;
+// adapter.cpp resolves the game row with KMTQAITYPE_ADAPTERADDRESS_RENDER so
+// the physical render BDF, not the display ownership or alias row, is the
+// render identity. The NR candidate must be another verified physical NVIDIA
+// adapter. Outputs, display ownership, names, SubSysId, VRAM and enumeration
+// order are diagnostics only.
 // mgpu.selection.ini is an opt-in launcher request; absent or Override=0 is the
 // automatic path, and an enabled request narrows the same eligible set by BDF.
 //
 // Selection contract:
 //   - the game LUID must come from the device that owns the swapchain;
 //     init_device is provisional (UE5 probes adapters first);
-//   - the render adapter must be non-software with a kernel-verified PCI BDF;
+//   - the render adapter must be non-software with a kernel-verified PCI BDF,
+//     directly or through the render-specific address of its display alias;
 //   - NR is the only other verified physical NVIDIA adapter;
 //   - Unknown is not physical; no unique result means refuse, not guess;
 //   - outputs, display ownership, name, SubSysId, VRAM and enumeration order

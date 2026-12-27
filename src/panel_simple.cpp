@@ -58,7 +58,7 @@
 #include "residual.hpp"         // R364: residual::carries for the live Residual / Native row
 #include "nrhdr.hpp"            // 2026-12-05: the scRGB bridge's live white point
 #include "fg_map.hpp"           // R330: frame-generation mode/keep are live only through fgmap
-#include "fg_gpu1.hpp"          // [G/0.6.0] mgpu::fg::on() - this build only runs the author's FG module (FgOurs=0)
+#include "fg_gpu1.hpp"          // [G/0.6.0] mgpu::fg::on() - this build runs the author's FG module only
 #include "xess_fg.hpp"          // [HOT 2026-11-29] the XeSS live switch (on/off + SetNumInterpolatedFrames)
 #include "diag.hpp"
 
@@ -838,8 +838,8 @@ namespace mgpu::psimple
         // author's module ([HOT/GROW/LIVEMULT 2026-11-28], fg_gpu1.hpp +12 lines) and that block is
         // not ported. What 0.6.0 DOES honour live is the multiplier, through FGLive=1 + FGMulti, so the
         // 2x/3x/4x rows keep their live meaning; on/off has no live path and says so.
-        // The key written is always FGMulti: this build only ever runs the author's module (FgOurs=0,
-        // no fg_ours.cpp), so the FgMulti spelling would collapse to the same case-insensitive line.
+        // The key written is always FGMulti: this build only ever runs the author's module,
+        // so the FgMulti spelling would collapse to the same case-insensitive line.
         void fg_write(int fg, int be, int mul)
         {
             (void)mgpu::gpu1::ui_ini_write("FrameGen", fg);
@@ -855,6 +855,11 @@ namespace mgpu::psimple
                 (void)mgpu::gpu1::ui_ini_write("XeFG", 0);
                 (void)mgpu::gpu1::ui_ini_write("XeFGChain", 0);
                 (void)mgpu::gpu1::ui_ini_write("XeFGHandover", 0);
+                (void)mgpu::gpu1::ui_ini_write("XeFGGen", 0);
+                // [END-UNIFY 2026-12-27] Do not leave the previous XeSS-FG
+                // proxy generating after the operator picked DLSS-G/FSR/off.
+                // The proxy itself can only be removed at process exit.
+                mgpu::xess_fg::ui_set_enabled(false);
             }
         }
 
@@ -919,7 +924,7 @@ namespace mgpu::psimple
                     "generation OFF live (feature still armed) - click 2x/3x/4x to resume").c_str());
             else
                 ImGui::TextDisabled("%s: %s", tag, T("ui.fg_restart",
-                    "takes effect next launch (the feature is not armed this run)").c_str());
+                    "not armed this run - press End OFF and ON to apply the selected backend").c_str());
         }
 
         void row_fg_dlss()
@@ -1032,7 +1037,7 @@ namespace mgpu::psimple
                     "XeSS: not selected - click a rate to turn it on (writes every key it needs)").c_str());
             else if (!live)
                 ImGui::TextDisabled("%s %d%s | %d%s", T("ui.xess_note_launch",
-                    "XeSS: RESTART to apply - DcompOverlay is 0, ceiling baked").c_str(), c_max + 1,
+                    "XeSS: keys stored - press End OFF and ON to hand over (a composition/FP16/too-shallow chain still needs restart)").c_str(), c_max + 1,
                     T("ui.fg_x", "x").c_str(), c_n + 1, T("ui.fg_x", "x").c_str());
             else if (c_n > c_max)
                 ImGui::TextDisabled("%s %d%s", T("ui.xess_note_restart",
@@ -1208,7 +1213,7 @@ namespace mgpu::psimple
             ImGui::SameLine();
             ImGui::TextDisabled("%s", armed
                 ? T("ui.fg1_live_hint", "live; no restart, no re-arm").c_str()
-                : T("ui.fg1_arm_hint", "not armed - takes effect next launch").c_str());
+                : T("ui.fg1_arm_hint", "not armed - press End OFF and ON to apply").c_str());
         }
         void row_pass_best()
         {

@@ -74,6 +74,12 @@ int                g_unlock_ok   = 0;       // sites verified-and-in-effect this
 // [GUIDE 2026-12-01] `g_slot_fault_on` (XeFGSlotFault) is GONE - see the tombstone further down: it was a gauge
 // self-test that injected a fake slot distance, and it shipped ON in mgpu.ini.
 bool               g_gen_want    = false;   // XeFGGen=1: ask the provider to interpolate
+// [END-UNIFY 2026-12-27] Moved up beside the other arm state so arm() can
+// reconcile a fresh configuration read with the OFF snapshot (below).
+static bool g_rearm_paused = false;
+static bool g_rearm_restore_request = false;
+static bool g_rearm_restore_enabled = false;
+std::atomic<bool> g_gen_pending{false};
 unsigned           g_inverted    = 0;       // XeFGInverted
 // [GUIDE 2026-12-01] g_fg_hudless is gone with the tag and the publish that used it.
 int                g_fg_debug    = -1;      // XeFGDebug: 0..2 = that SDK debug feature, -1 = off
@@ -1053,10 +1059,28 @@ bool arm(ID3D12Device *dev, unsigned width, unsigned height)
     g_ho_key.store(ho, std::memory_order_relaxed);
     if (!on)
     {
+        // [END-UNIFY 2026-12-27] A fresh End arm is a new configuration read.
+        // Do not let suspend_generation_for_rearm()'s snapshot of the PREVIOUS
+        // arm re-enable generation after the file/panel has turned XeFG or
+        // XeFGGen off.  A live proxy cannot be un-proxied (Intel owns the
+        // chain), so it stays in passthrough until process exit; only the
+        // generation request is cleared here.
+        if (g_rearm_paused)
+        {
+            g_rearm_restore_request = false;
+            g_rearm_restore_enabled = false;
+        }
+        g_gen_want = false;
+        g_gen_pending.store(false, std::memory_order_relaxed);
+        g_live_on.store(false, std::memory_order_relaxed);
+        g_live_want_on.store(false, std::memory_order_relaxed);
+        g_live_dirty.store(false, std::memory_order_relaxed);
+        g_active.store(false, std::memory_order_relaxed);
         if (raw != -1)
         {
             snprintf(l, sizeof l, "[MGPU][XFG] XeSS frame generation OFF (XeFG=%d; 1 turns it on). "
-                     "The stream presents one frame per game frame, as before.", raw);
+                     "The stream presents one frame per game frame, as before.%s", raw,
+                     (g_ctx != nullptr) ? " A live proxy is kept in passthrough; changing it back out needs a process restart." : "");
             diag::info(l);
         }
         return false;
@@ -1075,6 +1099,24 @@ bool arm(ID3D12Device *dev, unsigned width, unsigned height)
     if (g_ctx != nullptr)
     {
         g_passed.store(true, std::memory_order_relaxed);
+        if (g_rearm_paused)
+        {
+            // The operator changed keys while OFF.  The new on-disk request
+            // (already read into g_gen_want above), not the state saved at OFF,
+            // is authoritative for this fresh arm.  The frame count is picked
+            // up on the display thread when the pending generation is enabled.
+            g_rearm_restore_request = g_gen_want;
+            g_rearm_restore_enabled = g_gen_want;
+            const unsigned cap = (g_max_interp != 0ull) ? (unsigned)g_max_interp : 1u;
+            unsigned want = (g_frames_req > 0u) ? g_frames_req : 1u;
+            if (want > cap) want = cap;
+            g_live_want.store(want, std::memory_order_relaxed);
+            g_live_dirty.store(false, std::memory_order_relaxed);
+            snprintf(l, sizeof l,
+                     "[MGPU][XFG] fresh arm re-read: generation_requested=%d frames=%u (ceiling=%u); "
+                     "the OFF snapshot is replaced by the new configuration.", g_gen_want ? 1 : 0, want, cap);
+            diag::info(l);
+        }
         say("[MGPU][XFG] the gate's context is still alive from the previous arm (its destroy is "
             "waiting for the proxy chain) - reusing it, not running the gate again.");
         return true;
@@ -1424,6 +1466,11 @@ bool handover_enabled()
 
 bool handover_live() { return g_ho_live.load(std::memory_order_relaxed); }
 bool handover_lost() { return g_ho_lost; }
+unsigned handover_buffer_floor()
+{
+    const unsigned cap = (g_max_interp != 0ull) ? (unsigned)g_max_interp : 1u;
+    return cap + 2u;
+}
 
 bool want_generation() { return g_gen_want; }
 
@@ -1477,13 +1524,6 @@ void stop_generation(const char *why)
 // one poll.  Once generation is enabled, every present must carry the same
 // inputs, so it must be disabled before the gap and re-enabled only at the
 // first taggable present (the same rule as the handover's first enable).
-static bool g_rearm_paused = false;
-static bool g_rearm_restore_request = false;
-static bool g_rearm_restore_enabled = false;
-// Defined here so suspend/resume above can use it; the original definition
-// (with its full gate comment) is below.
-std::atomic<bool> g_gen_pending{false};
-
 bool suspend_generation_for_rearm(const char *why)
 {
     if (!handover_live() || g_ctx == nullptr || efg_set_enabled == nullptr) return true;
@@ -1754,8 +1794,8 @@ void note_guide_texture(const void *res, unsigned long long frame)
 
 // [GUIDE 2026-12-01] read_turnstile_cfg() AND XeFGCarryMul ARE DELETED - measured, not assumed.
 // The multiplier could only ever touch frames whose guides did not move, and on this title those are exactly the
-// frames whose motion vectors are all ZERO: [R486] reports zero=100.0% |x| mean=0.0000 at f=301 and f=602, and
-// the first real vectors arrive at f=903 (fresh=1). Scaling zero by 0.5 or by 1.0 is the same picture - which is
+// frames whose motion vectors are all ZERO: an earlier content sample measured zero=100.0% at f=301 and f=602,
+// and the first real vectors arrived at f=903 (fresh=1). Scaling zero by 0.5 or by 1.0 is the same picture - which is
 // why the operator, running XeFGCarryMul=1.0, saw no difference. The carried counter stays in the tags= line:
 // it is the measurement that proved this, and it costs nothing.
 
@@ -1923,6 +1963,26 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
             // not in apply_live(); keep the panel/bookkeeping in step with it.
             g_live_on.store(true, std::memory_order_relaxed);
             g_live_want_on.store(true, std::memory_order_relaxed);
+            // [END-UNIFY 2026-12-27] A fresh arm re-reads XeFGFrames.  The
+            // provider did not receive that count yet (the arm only cached the
+            // request), so apply it on the display thread before this tag.
+            if (efg_set_num != nullptr)
+            {
+                const unsigned have = g_live_frames.load(std::memory_order_relaxed);
+                const unsigned want = g_live_want.load(std::memory_order_relaxed);
+                if (want != have)
+                {
+                    const int nr = (int)efg_set_num(g_ctx, want);
+                    char nl[300];
+                    snprintf(nl, sizeof nl,
+                             "[MGPU][XFG][HO] fresh-arm rate: SetNumInterpolatedFrames(%u) returned %d "
+                             "(was %u, ceiling %u)%s.", want, nr, have,
+                             (unsigned)g_max_interp, nr >= 0 ? "" : " - keeping the old count and will retry");
+                    if (nr >= 0) diag::info(nl); else diag::warn(nl);
+                    if (nr >= 0) g_live_frames.store(want, std::memory_order_relaxed);
+                    else g_live_dirty.store(true, std::memory_order_relaxed);
+                }
+            }
             snprintf(l, sizeof l,
                      "[MGPU][XFG][HO] generation ENABLED at the first taggable present (source frame %llu): "
                      "SetEnabled(1) returned %d (0 = SUCCESS). The handover no longer enables generation, so "
@@ -2680,8 +2740,16 @@ bool handover_arm(ID3D12CommandQueue *present_queue, IDXGISwapChain *app_chain,
         ip.maxInterpolatedFrames = cap;
         g_live_want.store(want, std::memory_order_relaxed);
         g_live_frames.store(want, std::memory_order_relaxed);
-        g_live_want_on.store(g_gen_want, std::memory_order_relaxed);
-        g_live_on.store(g_gen_want, std::memory_order_relaxed);
+        // [END-UNIFY 2026-12-27] The provider starts disabled.  g_live_on is
+        // the state actually applied, NOT the request: the pending block in
+        // tag_frame() sets it true only after SetEnabled(1) succeeded.  Clear
+        // any UI dirty flag left from before the handover too, otherwise the
+        // first guide-less present would apply SetEnabled(1) too early.
+        g_live_want_on.store(enable_generation && g_gen_want && efg_set_enabled != nullptr,
+                             std::memory_order_relaxed);
+        g_live_on.store(false, std::memory_order_relaxed);
+        g_live_dirty.store(false, std::memory_order_relaxed);
+        g_gen_pending.store(false, std::memory_order_relaxed);
     }
     ip.creationNodeMask = 1;
     ip.visibleNodeMask  = 1;

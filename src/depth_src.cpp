@@ -316,9 +316,8 @@ void init()
     (void)read_ini(m, st, have, contract, fun, fol);
     // [S1b] THE FOUR-LAYER NET, ARMED BEFORE ANY ROUTE CAN FIRE. DepthFunnel defaults to 1 and
     // DepthFollowContract to 1: with both at the default the decision returns the declared handle and the
-    // bytes below are identical to a build without this block - so arming it by default changes no frame,
-    // while leaving it off by default would make the one gauge it prints silently disappear (the exact
-    // failure this project hit with [R486] and MVecFunnel).
+    // bytes below are identical to a build without this block. The R801 verdict still reports whether a
+    // title alternates depth handles of one shape.
     const bool funnel_on = (fun < 0) ? true : (fun != 0);
     const bool follow_on = (fol < 0) ? true : (fol != 0);
     mgpu::depthsel::init(funnel_on, follow_on);

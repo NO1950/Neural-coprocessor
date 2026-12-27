@@ -57,6 +57,11 @@ bool handover_arm(ID3D12CommandQueue *present_queue, IDXGISwapChain *app_chain,
 
 bool handover_live();
 bool handover_lost();      // proxy consumed the chain and handed nothing back
+// Present-chain buffers needed for the ceiling the gate actually baked in
+// (interpolated frames + 2: the source picture plus one full burst).  A chain
+// created while XeFG=0 did not inflate PresentBuffers; a late End handover
+// must refuse a chain that is too shallow rather than overrun the provider.
+unsigned handover_buffer_floor();
 
 // S3 control + instrument.
 // want_generation(): XeFGGen=1 was read (generation asked for at arm).

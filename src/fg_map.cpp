@@ -430,8 +430,8 @@ void init()
     say("[MGPU][D20][NR1] FRAME-GEN VECTOR MAP ON (NRFrameFilter=1). Read only: through the calibrator's "
         "existing EvaluateFeature tap it reads the scene feature's block (generic NGX names) and frame "
         "generation's (DLSSG names, nvsdk_ngx_defs_dlssg.h), and records evaluates, our vector copies and "
-        "our seals in order. NR, the copies and the seals are unchanged. Needs the calibrator on (Calib) to "
-        "see evaluates, an armed stream for seals, and real vectors (MVec=3) for the vector counts.");
+        "our seals in order. NR, the copies and the seals are unchanged. Needs the NGX inline table capture "
+        "to see evaluates, an armed stream for seals, and real vectors (MVec=3) for the vector counts.");
     mgpu::journal::event("NR1 map on", "NRFrameFilter=1 in mgpu.ini: read-only frame-gen vector map");
 }
 

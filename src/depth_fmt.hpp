@@ -128,8 +128,8 @@ inline bool source_semantics_assumed(unsigned src_fmt)
     return src_fmt == 53u;
 }
 
-// A normalised sample from a raw lane byte range, decoded according to the class. Used by the two
-// depth gauges ([R244] polarity, [R811b] content), which must read the same lane the consumer reads.
+// A normalised sample from a raw lane byte range, decoded according to the class. Used by R244's
+// depth-polarity check, which must read the same lane the consumer reads.
 inline double half_to_double(unsigned short h)
 {
     const unsigned sign = (h >> 15) & 1u;

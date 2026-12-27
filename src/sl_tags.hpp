@@ -5,10 +5,10 @@
 // That means the game declares its own depth, motion vectors, colour and UI
 // to Streamline inside this process, with the native resource pointer, the
 // format and the extent attached. That declaration is AUTHORITATIVE. Our
-// ranking is not: on Battlefield 6 the lateral probe found 15 motion-vector
-// candidates that were identical in size, format, SRV count and bind count,
-// so a raw barrier tiebreak decided which one the transport used, and the
-// chosen source was observed changing between reports inside one run.
+// ranking is not: on Battlefield 6 the old probe found 15 motion-vector
+// candidates identical in size, format, SRV count and bind count, so a raw
+// barrier tiebreak decided which one the transport used, and the chosen source
+// changed between reports inside one run.
 //
 // This file reads the declaration instead of ranking guesses.
 //

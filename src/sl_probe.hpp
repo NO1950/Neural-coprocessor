@@ -73,7 +73,7 @@ namespace mgpu::slprobe
     //               note_game_device last recorded
     void report(void *our_device, void *game_device);
 
-    // The acquisition verdict, from counters the lateral probe already keeps.
+    // The acquisition verdict, from the bind/barrier counters already kept.
     // Said once. Zero binds with a live barrier count is the signature that
     // something sits between the game and ReShade on the bind path and not on
     // the barrier path - which is what Battlefield 6 showed across 103,000

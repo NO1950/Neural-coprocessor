@@ -41,6 +41,99 @@ static guide_inputs complete_inputs()
     return i;
 }
 
+static consumer_seal_view complete_consumer_view()
+{
+    consumer_seal_view v{};
+    v.strict_contract = true;
+    v.rearm_idle = true;
+    v.epoch_current = true;
+    v.owner_bound_current = true;
+    v.geometry_current = true;
+    v.ledger_contract = true;
+    v.ledger_complete = true;
+    v.depth_valid = true;
+    v.mvec_valid = true;
+    v.depth_origin = 1u;
+    v.mvec_origin = 1u;
+    v.commit = 7ull;
+    v.depth_handle = 0x1111ull;
+    v.mvec_handle = 0x2222ull;
+    return v;
+}
+
+static void test_consumer_pair_ready()
+{
+    // The real 9C1FF f=1 shape: table fresh + real MV land, but the declared
+    // depth copy has not landed.  The old STABLE_NEED=1 shortcut armed here;
+    // the consumer gate must refuse it.
+    consumer_seal_view v = complete_consumer_view();
+    v.depth_valid = false;
+    v.depth_handle = 0ull;
+    v.depth_origin = 0u;
+    CHECK(!consumer_pair_ready(v));
+
+    v = complete_consumer_view();
+    CHECK(consumer_pair_ready(v));
+
+    // A tail on the owner MV route is accepted (the old VODKA shape), but a
+    // carry/tap/none is not a complete contract pair.
+    v = complete_consumer_view();
+    v.mvec_origin = 2u;
+    CHECK(consumer_pair_ready(v));
+    v.mvec_origin = 3u;
+    CHECK(!consumer_pair_ready(v));
+    v.mvec_origin = 4u;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.depth_origin = 2u;
+    CHECK(!consumer_pair_ready(v));
+
+    // Missing owner/epoch/live state, or a withheld/lost ledger, blocks it.
+    v = complete_consumer_view();
+    v.rearm_idle = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.epoch_current = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.owner_bound_current = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.geometry_current = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.ledger_contract = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.ledger_complete = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.ledger_lost = true;
+    CHECK(!consumer_pair_ready(v));
+
+    // Valid bits alone are not enough: the committed pair and both actual
+    // handles must be present.
+    v = complete_consumer_view();
+    v.depth_valid = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.mvec_valid = false;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.commit = 0ull;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.depth_handle = 0ull;
+    CHECK(!consumer_pair_ready(v));
+    v = complete_consumer_view();
+    v.mvec_handle = 0ull;
+    CHECK(!consumer_pair_ready(v));
+
+    // Explicit legacy configuration keeps the old path unfiltered by this gate.
+    v = consumer_seal_view{};
+    CHECK(consumer_pair_ready(v));
+}
+
 static void test_owner_binding_and_epochs()
 {
     owner_epoch o{};
@@ -325,6 +418,91 @@ static void test_operator_reset_epoch()
     CHECK(o.state == owner_state::pending && o.instance == 0ull);
     d = offer_publication(o, SRC_NGX, 1, 0x2004, 1280, 720, 3840, 2160);
     CHECK(d.accepted && d.newly_bound && o.instance == 0x2004);
+
+    // [END-UNIFY 2026-12-27] OFF-side reset retires the stream epoch but is
+    // NOT a new provider-selection scope.  The native contender remains the
+    // veto and reset_serial does not move until an explicit ON reset.
+    d = offer_publication(o, SRC_FEEDER, 1, 0x4631ull, 1920, 1080, 1920, 1080);
+    CHECK(!d.accepted && d.became_lost && o.lost_src == SRC_FEEDER);
+    reset_epoch(o, true);   // reopen, then let native bind
+    d = offer_publication(o, SRC_NGX, 1, 0x2005, 1280, 720, 3840, 2160);
+    CHECK(d.accepted && d.newly_bound);
+    d = offer_publication(o, SRC_NGX, 1, 0x2006, 1280, 720, 3840, 2160);
+    CHECK(!d.accepted && o.state == owner_state::lost && o.lost_src == SRC_NGX);
+    const u64 serial_before_off = o.reset_serial;
+    reset_epoch(o, false);
+    CHECK(o.state == owner_state::pending);
+    CHECK(o.reset_serial == serial_before_off);   // unchanged
+    CHECK(o.lost_src == SRC_NGX);                // veto kept through OFF
+    const u64 epoch_after_off = o.epoch;
+    reset_epoch(o, true);
+    CHECK(o.epoch == epoch_after_off + 1ull);
+    CHECK(o.reset_serial == serial_before_off + 1ull);
+    CHECK(o.lost_src == 0);
+}
+
+static void test_feeder_provider_owner()
+{
+    // [FEEDER 2026-12-24] src=8 is a real guide owner family member, but it
+    // follows the same single-owner rule as every other publisher: no priority
+    // switch, no automatic yield inside an epoch.
+    CHECK(is_guide_owner_family(SRC_FEEDER));
+    CHECK(!is_guide_owner_family(SRC_DX11_TAP));
+    {
+        owner_epoch o{};
+        offer_decision d = offer_publication(o, SRC_FEEDER, 1, 0x4631ull, 1920, 1080, 1920, 1080);
+        CHECK(d.accepted && d.newly_bound);
+        CHECK(o.state == owner_state::bound && o.src == SRC_FEEDER);
+        CHECK(o.instance == 0x4631ull && o.render_w == 1920 && o.render_h == 1080);
+        d = offer_publication(o, SRC_FEEDER, 1, 0x4631ull, 1920, 1080, 1920, 1080);
+        CHECK(d.accepted && d.result == offer_result::accepted_same_owner);
+        // A native NGX publisher arriving later cannot be silently accepted,
+        // and SRC_FEEDER is not given an unwritten "yield" shortcut here:
+        // admission must have prevented this bind in the first place.
+        d = offer_publication(o, SRC_NGX, 1, 0x9001ull, 1920, 1080, 1920, 1080);
+        CHECK(!d.accepted && d.became_lost && d.result == offer_result::rejected_owner_change);
+        CHECK(o.state == owner_state::lost);
+        CHECK(o.src == SRC_FEEDER);       // the old owner is kept for the loss log
+        CHECK(o.lost_src == SRC_NGX);     // and the rejected contender is recorded
+
+        // [END-UNIFY 2026-12-27] Within an epoch the native contender is
+        // remembered in lost_src.  An explicit operator reset is a new provider
+        // selection epoch: it clears the rejected contender and advances the
+        // render-thread-visible token, so Feeder may become the fallback for
+        // the NEXT arm when the game no longer produces a native contract.
+        const u64 serial_before_reset = o.reset_serial;
+        reset_epoch(o);
+        CHECK(o.state == owner_state::pending);
+        CHECK(o.reset_serial == serial_before_reset + 1ull);
+        CHECK(o.lost_src == 0);
+        d = offer_publication(o, SRC_FEEDER, 1, 0x4631ull, 1920, 1080, 1920, 1080);
+        CHECK(d.accepted && d.newly_bound);
+        CHECK(o.lost_src == 0);
+        // A new epoch with native evidence still prefers native; an explicit
+        // reset does not give Feeder priority over a native publisher.
+        reset_epoch(o);
+        d = offer_publication(o, SRC_NGX, 1, 0x9002ull, 1920, 1080, 1920, 1080);
+        CHECK(d.accepted && d.newly_bound && o.src == SRC_NGX);
+    }
+    {
+        owner_epoch o{};
+        offer_decision d = offer_publication(o, SRC_NGX, 1, 0x9001ull, 1920, 1080, 1920, 1080);
+        CHECK(d.accepted && o.state == owner_state::bound);
+        d = offer_publication(o, SRC_FEEDER, 1, 0x4631ull, 1920, 1080, 1920, 1080);
+        CHECK(!d.accepted && d.became_lost);
+        CHECK(o.lost_src == SRC_FEEDER);
+        CHECK(o.state == owner_state::lost);
+    }
+    {
+        // Same-owner instance change (Feeder's carrier/guide generation) is a
+        // loss too, but it must not be mistaken for a native contender.
+        owner_epoch o{};
+        offer_decision d = offer_publication(o, SRC_FEEDER, 1, 1ull, 1920, 1080, 1920, 1080);
+        CHECK(d.accepted && d.newly_bound);
+        d = offer_publication(o, SRC_FEEDER, 1, 2ull, 1920, 1080, 1920, 1080);
+        CHECK(!d.accepted && d.became_lost && d.result == offer_result::rejected_instance_change);
+        CHECK(o.lost_src == SRC_FEEDER);
+    }
 }
 
 int main()
@@ -342,6 +520,8 @@ int main()
     test_handle_set();
     test_startup_recreate_sequence();
     test_operator_reset_epoch();
+    test_feeder_provider_owner();
+    test_consumer_pair_ready();
 
     if (g_failed != 0)
     {
