@@ -12,39 +12,39 @@
 
 **[Download](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[简体中文](README.md)** · **[2026-12-27 update (plain language, ZH)](docs/UPDATE_20261227_ZH.md)** · **[English update](docs/UPDATE_20261227_EN.md)** · **[HDR note](#hdr-support-matrix)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default branch `pr/060-xess-fg`). **Current version (2026-12-27)** continues clean-060: on top of the 12-24 contract owner / same-frame GuideRecord / manual End design it adds the **Feeder fallback provider** (games with no native upscaling), **declared-depth arm**, the **FSR2 gate** and **one universal INI**, and deletes the old Calib / census / tap-learning / probe machinery. Original author Marcelo Guibout; maintained by NO1950; MIT.
+This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default branch `pr/060-xess-fg`). **Current version (2026-12-27 final, build BFB917AF)** continues clean-060: on top of the 12-24 contract owner / same-frame GuideRecord / manual End design it adds the **Feeder fallback provider** (games with no native upscaling), a **unified Feeder lifecycle** (the addon switches the optical-flow shader on/off; one feed preset), **declared-depth ARM**, the **FSR2 gate**, **one universal INI**, and deletes the old Calib / census / tap-learning / probe machinery. Original author Marcelo Guibout; maintained by NO1950; MIT.
 
 > **Download / releases:** <https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> **Latest build:** **`A7AC6B87…` / 1,999,872 B / 2026-12-27 14:30:06**
+> **Latest build:** **`BFB917AF…` / 2,001,408 B / 2026-12-27 17:16:13**
 >
-> Packages: `MGPU_Bridge_pack_20261227_full.zip` (full, runtimes included) / `MGPU_Bridge_pack_20261227_lite.zip` (lite, no large third-party runtimes). SHA-256 on the release page and in each pack's `SHA256SUMS.txt`.
+> Packages: `MGPU_Bridge_pack_20261227_full.zip` (full, runtimes included) / `MGPU_Bridge_pack_20261227_lite.zip` (lite, no large third-party runtimes). **There is now only one feed preset** (`ReShadePreset.feed.ini`; already the default in the pack — no empty / DepthTap selection). SHA-256 on the release page and in each pack's `SHA256SUMS.txt`.
 
 ---
 
 ## 2026-12-27 · Start here (player summary)
 
-**In one sentence:** old games without native upscaling now work; per-title INIs collapse into one universal INI; a large set of old crash-prone machinery is gone. Full plain-language notes, numbers and pack details: **[docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md)** (Chinese: [UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)).
+**In one sentence:** old games without native upscaling now work; **one universal INI + one feed preset**; Feeder's optical-flow shader is switched on/off by the addon from the owner/arm state (native titles, menus and OFF no longer run it for nothing); a large set of old crash-prone machinery is gone. Full plain-language notes: **[docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md)** (Chinese: [UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)).
 
 ### The five important changes
 
-1. **Feeder fallback (new):** games without native DLSS/FSR (BO3 and Sekiro tested) now work. Feeder uses `DLSS5_Feed.fx` to estimate vectors/depth from the picture; it yields when native upscaling is present. **`Feeder=1` does not start optical flow — only the preset's `Techniques=` does.** Feeder quality is below native; **use 2x frame generation on old games**.
+1. **Feeder fallback (new):** games without native DLSS/FSR (BO3 and Sekiro tested) now work. Feeder uses `DLSS5_Feed.fx` to estimate vectors/depth from the picture; it yields when native upscaling is present. **Feeder is one lifecycle:** the addon switches the shader automatically — OFF when a native owner appears / bridge OFF or unarmed / Feeder=0; ON only when `Feeder=1`, the bridge is arming or armed, and no native owner is present. So the preset only has to load the shader (**one feed preset**); native titles and menus/OFF no longer pay for 84 optical-flow passes. Feeder quality is below native; **use 2x on old games**.
 2. **One universal INI:** 157 keys, no dead keys; `Feeder=1`, all NGX/FFX/FSR2 hooks on; defaults **2x** (`XeFGFrames=1`), `NRScale=0.75`, `StructureStrength=1.0`. FSR2 keys are gated, so titles without FSR2 no longer pay for them.
-3. **Empty preset can arm:** if the game declares depth natively, no depth tap and no optical flow are needed. CP2077 16:03: `DECLARED-ONLY ARM`, R87 98.36%, DMA 4.39 ms.
-4. **Big cleanup:** old Calib calibrator retired; old census / tap-learning / R280 / probes deleted. Binary 2,254,336 → **1,999,872 B**; net ~7,100 source lines removed; ctest 9/9.
+3. **Declared-depth ARM:** if the game declares depth natively, no depth tap and no optical flow are needed. CP2077 16:03 (empty preset): `DECLARED-ONLY ARM`, R87 98.36%, DMA 4.39 ms; RE4 17:19 also verified.
+4. **Big cleanup:** old Calib calibrator retired; old census / tap-learning / R280 / probes deleted. Binary 2,254,336 → **2,001,408 B**; net ~7,000 source lines removed; ctest 9/9.
 5. **Stability / GTA6:** re-arm fixed; Feeder admission resets per arm (native ↔ Feeder in one process); GTA6 LMB ghosting/judder traced to **LMB's own frame limiter** — normal with `frame_rate=0`.
 
 ### Titles tested this cycle
 
-| Title | Result (summary) |
+| Title | Final build BFB917AF (RE4/BO3 ran; others updated, pending a run) |
 |---|---|
-| CP2077 | native NGX + empty preset: declared-depth ARM works, R87 98.63→98.36%, DMA 4.39 ms |
-| BO3 | Feeder (DX11) chain works; 4K heavy-motion run still hits the bad window (R87 62–73%, DMA 9.3 ms, known issue); earlier same-generation run 99.85% |
-| RE4 | native FSR2→DLSS: R87 98.99/99.16%, 5x |
-| FF7 Rebirth | native FSR/FFX→DLSS: R87 79→92.31%, DMA 6.30 ms, 5x |
-| Sekiro | Feeder (DX11) 2x: R87 92.78→99.41%@4801 / 99.22%@5401, DMA 6.66 ms |
-| GTA6 (LMB edition) | passed repeatedly this cycle; normal after removing LMB's frame cap (R87 99.87/99.92%). Final A7AC build only got a startup check |
-| GTA6 (vodka edition) | old build passed; **updated architecture not tested on vodka** |
+| RE4 | **Pass**: feed shader auto-OFF, no guides; `DECLARED-ONLY ARM`; R87 98.63/99.16%; XFG 5x; ERROR=0 |
+| BO3 | **Chain passes**: auto-OFF at startup → auto-ON at End → guides READY, owner=feeder; R87 24.84→92.78%@4502 (cumulative, still rising; last 300 frames ≈97.3%); DMA 9.60–9.99 ms; XFG 3x; ERROR=0. 17:14 same config after re-arm 98.07–98.08%; 4K heavy load can still hit the bad window |
+| CP2077 | updated, pending; earlier empty preset: declared-depth ARM, R87 98.63→98.36%, DMA 4.39 ms |
+| FF7 Rebirth | updated, pending; earlier R87 79→92.31%, DMA 6.30 ms, 5x |
+| Sekiro | updated, pending (feed preset with `CAMERA_MODEL=1`; earlier used plain feed); earlier 2x R87 92.78→99.41%@4801 / 99.22%@5401, DMA 6.66 ms |
+| GTA6 (LMB edition) | updated, pending; passed repeatedly this cycle, normal after removing LMB's frame cap (R87 99.87/99.92%) |
+| GTA6 (vodka edition) | **updated architecture not tested on vodka** (old build passed) |
 
 > **GTA6 LMB / vodka reminder:** when using MGPU Bridge frame generation, **do not use the launcher's built-in frame limiter — best with no cap at all** (LMB: `lmb.toml` `[display] frame_rate = 0`). A cap decouples frame cadence from the guides and produces ghosting/jelly.
 
@@ -56,11 +56,11 @@ This is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0 (default br
 
 ### How to use (three steps)
 
-1. Unzip; choose a preset (`presets\`: CP empty, BO3 feed-camera, Sekiro feed, RE4/FF7 depthtap, GTA6 LMB depthtap).
-2. `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "<game dir>" -PresetFile "presets\ReShadePreset.XXX.ini"` (backs up replaced files).
+1. Unzip: there is only one feed preset (`game_root\ReShadePreset.ini` already is it); no preset selection.
+2. `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "<game dir>"` (backs up replaced files; no `-PresetFile` needed).
 3. Start the game → **press End once you see the real picture** → wait for the bridge; change quality/RT with End OFF→ON; run `check.ps1` after exiting.
 
-**Full version (per-title numbers, preset table, known issues) → [docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md).**
+**Full version (per-title numbers, preset/optical-flow notes, known issues) → [docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md).**
 
 ---
 
@@ -462,9 +462,9 @@ ctest --test-dir build -C Release   # 9/9
 Output: `build/mgpu_bridge.addon64`. Tested build identity:
 
 ```text
-1,999,872 bytes
-SHA-256 A7AC6B87E2CA83EF392A19C6F970078242A641DEB465B4A0E2D48B799299C81E
-2026-12-27 14:30:06
+2,001,408 bytes
+SHA-256 BFB917AF00E567FFA3BF5B4E247ED1797450C52D479018DF32FF93F57C11EC52
+2026-12-27 17:16:13
 ```
 
 `build/`, `ext/` and `third_party/xess_fg/*.h` are not committed (see `.gitignore`).
@@ -474,9 +474,9 @@ SHA-256 A7AC6B87E2CA83EF392A19C6F970078242A641DEB465B4A0E2D48B799299C81E
 ## Known limitations
 
 - **Feeder quality is below native** (vectors/depth are estimated) and frame-generation jelly is more visible; **use 2x frame generation for Feeder titles** (`XeFGFrames=1`).
-- **BO3 at 4K is a known performance problem**: the Feeder chain works, but the cross-card copy is ~9.3 ms and R87 drops to 62–73% under heavy motion (unresolved). Start at 2x / lower the load. An earlier 04:32 same-generation run was 99.85%.
+- **BO3 at 4K is a known performance problem**: the Feeder chain works; the 17:20 BFB917AF run climbed from R87 24.84% to 92.78%@4502 (cumulative, still rising; last 300 frames ≈97.3%), DMA 9.60–9.99 ms; 17:14 A7AC after re-arm was 98.07–98.08%; 04:32 same-generation 99.85%. Alignment drop under 4K heavy load is unresolved — start at 2x.
 - **GTA6 LMB / vodka frame-cap reminder**: when using bridge frame generation, **do not use the launcher's built-in frame limiter — best with no cap at all** (LMB: `lmb.toml [display] frame_rate=0`). The vodka edition passed on the old build; **the updated architecture has not been tested on vodka**; back up first.
-- **Tested this release**: CP2077, BO3, RE4, FF7 Rebirth, Sekiro, GTA6 (LMB); nothing else. On the final A7AC build RE4/Sekiro ran with the universal INI; CP (Feeder=1 + empty preset) and BO3/FF7 have not been re-run with it; LMB only got a startup check.
+- **Tested this release**: only these six titles. On the final BFB917AF build only RE4 and BO3 have run so far; CP2077/FF7/Sekiro/GTA6 (LMB) are updated to BFB917AF + feed preset and pending a re-run; vodka untested.
 - **HDR + XeSS-FG is HDR10-only.** This is the DLSS/XeSS developer-guide format contract, not a gate choice in this project.
 - **scRGB linear HDR guarantees NR only.** For FG, find the game's own HDR10 path or give up HDR.
 - KCD2's `Kcd2Hdr10=1` is valid only for `WHGame.dll` `0x6A350E20 / 0x05B2D000` with the matching 175-byte callback; a game update can invalidate it (it skips safely, it never hard-patches).

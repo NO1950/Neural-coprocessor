@@ -3922,6 +3922,11 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
     // the existing producer on its own D3D12 device (see dx11_producer.hpp).
     if (dev->get_api() != reshade::api::device_api::d3d12)
     {
+        // [FEEDER-UNIFY 2026-12-27] The D3D11 runtime is the game runtime here.
+        // Let Feeder own its guide shader: OFF unless the bridge is arming/armed
+        // with Feeder=1 and no native owner/contract is present.
+        if (dev->get_api() == reshade::api::device_api::d3d11)
+            mgpu::feeder::reconcile_technique(runtime);
         if (dev->get_api() == reshade::api::device_api::d3d11 && mgpu::dx11producer::on())
         {
             // The depth tap, resolved the same way as on D3D12 (R63): the
@@ -3995,6 +4000,10 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                 if (is_game)
                 {
                     rt_is_game = true;
+                    // [FEEDER-UNIFY 2026-12-27] Same single Feeder lifecycle on
+                    // the D3D12 game runtime: the guide technique runs only
+                    // while Feeder can be the active provider.
+                    mgpu::feeder::reconcile_technique(runtime);
                     mgpu::probe::note_effects(runtime, cmd_list);
                     mgpu::probe::note_frame();
                     // R101. Same tick, same runtime, same reason: the tap's

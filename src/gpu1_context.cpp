@@ -20431,6 +20431,19 @@ bool stream_arm_can_start_now()
            (s.rearm_state == 0u && !s.requested && !s.armed && !s.finished);
 }
 
+// [FEEDER-UNIFY 2026-12-27] The feeder guide shader (DLSS5_Feed.fx) is part of
+// Feeder's lifecycle, not a preset choice.  It may run only while the bridge
+// is actually waiting for / holding an arm and Feeder is allowed to publish.
+// OFF, a drain in progress, or a finished stream all keep it off - the same
+// window in which no frame is being sealed for Feeder.
+bool stream_arm_active_for_feeder()
+{
+    stream_state &s = str();
+    std::lock_guard<std::mutex> lk(s.cs);
+    if (s.rearm_state == 1u) return false;          // OFF drain in progress
+    return (s.requested || s.armed) && !s.finished;
+}
+
 // Bridge thread.  Returns 0 = ignored, 1 = OFF requested (hide the bridge to
 // show native game), 2 = ON/fresh-arm requested (stay hidden until first frame).
 int stream_arm_toggle()

@@ -1,5 +1,14 @@
 # Feeder synthetic guide provider (DX11 first slice, 2026-12-24)
 
+> **2026-12-27 17:16 (BFB917AF) — unified Feeder lifecycle (supersedes the per-title preset requirement below).**
+> The addon now owns the `DLSS5_Feed` technique: `reconcile_technique()` (called on the GAME runtime's
+> finish_effects, DX11 and DX12) switches it ON only when `Feeder=1`, the bridge is arming or armed, and
+> no native owner/contract is present; it switches it OFF when a native owner wins, while the bridge is
+> OFF/unarmed/draining/finished, or when `Feeder=0`. Only one feed preset is needed: it lists
+> `DLSS5_Feed` so ReShade loads the shader; whether it runs is decided by the addon. This also stops the
+> 84-pass optical flow from running in menus/OFF on Feeder titles. The rule that the BRIDGE runtime must
+> not run game effects still holds (`gpu1.ini` stays empty; the addon only toggles the GAME runtime).
+
 Status: tested in the user's Sekiro run on 2026-12-24; an experimental
 `SRC_FEEDER=8` provider, not a release. Default OFF. No NGX, DLAA, neural
 consumer, or backbuffer write is involved in this slice.

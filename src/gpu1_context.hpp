@@ -792,6 +792,11 @@ void stream_rearm_service();
 void stream_arm_off_init();
 int stream_arm_toggle();
 bool stream_arm_can_start_now();
+// [FEEDER-UNIFY 2026-12-27] True only while the bridge is arming or armed
+// (requested/armed and not draining/finished).  Feeder's guide shader is
+// allowed to run only inside this window; OFF and unarmed states keep the
+// optical-flow technique disabled (no white-run on GPU 0).
+bool stream_arm_active_for_feeder();
 void stream_arm_service();
 void stream_arm_resume_xfg();
 

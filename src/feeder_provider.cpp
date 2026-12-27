@@ -202,6 +202,38 @@ bool active()
     return true;
 }
 
+// [FEEDER-UNIFY 2026-12-27] One lifecycle for the guide shader and the guide
+// provider.  The preset only has to load DLSS5_Feed.fx; whether its 84 passes
+// actually run is decided here from the same state that decides Feeder's
+// publication: Feeder=1, an arm window (requested/armed, not draining or
+// finished), and no native owner/contract.  Native wins -> OFF; bridge OFF or
+// unarmed -> OFF; Feeder=0 -> OFF.  The effect is ON only while Feeder can
+// really be the guide source, so an always-listed Feed preset no longer makes
+// native titles pay optical flow on GPU 0.
+void reconcile_technique(void *effect_runtime)
+{
+    auto *rt = static_cast<reshade::api::effect_runtime *>(effect_runtime);
+    if (rt == nullptr) return;
+    const reshade::api::effect_technique tech =
+        rt->find_technique("DLSS5_Feed.fx", "DLSS5_Feed");
+    if (tech.handle == 0) return;
+
+    const bool cfg = enabled();
+    const bool native = is_native_owner_or_contract();
+    const bool arm_window = mgpu::gpu1::stream_arm_active_for_feeder();
+    const bool want = cfg && arm_window && !native;
+    const bool cur = rt->get_technique_state(tech);
+    if (cur == want) return;
+
+    rt->set_technique_state(tech, want);
+    char l[340];
+    snprintf(l, sizeof l,
+             "[MGPU][FEEDER] DLSS5_Feed technique auto-%s: Feeder=%d, arm_window=%d, native_owner=%d. "
+             "Feeder owns the guide shader; the single feed preset only loads it.",
+             want ? "ON" : "OFF", cfg ? 1 : 0, arm_window ? 1 : 0, native ? 1 : 0);
+    mgpu::diag::info(l);
+}
+
 void *dx11_depth_texture() { return g_valid ? g_depth11 : nullptr; }
 void *dx11_mvec_texture()  { return g_valid ? g_mvec11 : nullptr; }
 bool dx11_valid()          { return g_valid; }
@@ -219,6 +251,11 @@ bool prepare_d3d11(void *effect_runtime, unsigned backbuffer_w, unsigned backbuf
     if (rt == nullptr) return false;
     reshade::api::device *dev = rt->get_device();
     if (dev == nullptr || dev->get_api() != reshade::api::device_api::d3d11) return false;
+    // [FEEDER-UNIFY 2026-12-27] reconcile_technique() keeps DLSS5_Feed OFF
+    // outside the arm window and whenever a native owner wins.  Do not report
+    // that intentional state as a guide gate refusal.
+    if (is_native_owner_or_contract() || !mgpu::gpu1::stream_arm_active_for_feeder())
+        return false;
     if (g_settle_native_first.exchange(false, std::memory_order_acq_rel)) return false;
 
     // ReShade's effect_texture_variable is only valid until the next effect
@@ -368,6 +405,10 @@ bool prepare_d3d12(void *effect_runtime, void *command_list, unsigned long long 
     if (rt == nullptr) return false;
     reshade::api::device *dev = rt->get_device();
     if (dev == nullptr || dev->get_api() != reshade::api::device_api::d3d12) return false;
+    // [FEEDER-UNIFY 2026-12-27] Same rule as the D3D11 backend: OFF/unarmed or
+    // a native owner means Feeder is not the provider; not a gate failure.
+    if (is_native_owner_or_contract() || !mgpu::gpu1::stream_arm_active_for_feeder())
+        return false;
     if (g_settle_native_first.exchange(false, std::memory_order_acq_rel)) return false;
 
     {

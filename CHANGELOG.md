@@ -2,6 +2,36 @@
 
 > `pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset、HDR、FSR2→DLSS、REFramework 整合）见 README 的“我们和 0.6.0 的差别（完整版）”。
 
+## 2026-12-27 17:16 — Feeder 统一生命周期（BFB917AF）：一份 feed preset，光流自动开关
+
+> 用户向说明：[docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)（英文：[docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md)） · Release：`feeder-dx11-20261227`
+
+**构建**：`BFB917AF00E567FFA3BF5B4E247ED1797450C52D479018DF32FF93F57C11EC52` / **2,001,408 B** / 2026-12-27 17:16:13（MSBuild Release x64，ctest 9/9）。
+
+### 一句话
+
+Feeder 不再拆成“ReShade 光流 shader + addon provider”两截各自控制：`Feeder=1` 现在是一个完整生命周期，addon 按“原生 owner / arm 状态”自动开关 `DLSS5_Feed.fx`；**只需一份 feed preset**，空 / DepthTap preset 退役；原生游戏、菜单、OFF 都不再白跑 84-pass 光流。
+
+### 改动（5 文件 +79 行）
+
+- `src/gpu1_context.hpp/.cpp`：新增 `stream_arm_active_for_feeder()`（requested/armed 且非 OFF 排空/已结束）。
+- `src/feeder_provider.hpp/.cpp`：新增 `reconcile_technique(effect_runtime)`：`want = Feeder=1 && arm_window && !is_native_owner_or_contract()`；逐帧对照 `get_technique_state`，用 ReShade `set_technique_state` 自动开/关；日志 `[MGPU][FEEDER] DLSS5_Feed technique auto-ON/OFF: Feeder=1, arm_window=…, native_owner=…`。`prepare_d3d11/d3d12` 在 native 或非 arm 窗口静默返回，不误报 gate 拒。
+- `src/dllmain.cpp`：DX11 GAME runtime 与 DX12 GAME runtime（`rt_is_game = true` 后）各调用一次 `reconcile_technique(runtime)`。
+- 规则：原生 owner/契约出现 → OFF；桥 OFF / 未 arm / 排空中 / 已结束 → OFF；`Feeder=0` → OFF；只有 `Feeder=1` + arm 窗口 + 无原生 owner → ON。bridge runtime 不参与（`gpu1.ini` 仍空）。
+
+### 最终构建实跑（2026-12-27 17:19–17:22）
+
+| 游戏 | 结果 |
+|---|---|
+| **RE4** | **过**：feed preset 自动 OFF（`native_owner=1`；无 auto-ON、无 `guides READY`）；`DECLARED-ONLY ARM`（2560×1440 fmt=41）；R87 98.63%@301 / 99.16%@601；XFG 5x；`ERROR=0` |
+| **BO3** | **链路过**：启动 auto-OFF → End auto-ON → `guides READY`、owner=feeder、`CONSUMER READY owner_src=8`；R87 24.84→92.78%@4502（累计仍在上升，末 300 帧约 97.3%）；DMA 9.60–9.99ms；XFG 3x；`ERROR=0`。4K 重负载坏窗风险仍在；17:14 A7AC 重绑后 98.07–98.08%，04:32 99.85% |
+
+### 部署 / 文档
+
+- 六款全部更新：addon = **BFB917AF**、preset = 唯一 feed preset（`5D2BA814…`，RE4 运行后 ReShade 追加了 mgpu_depth_tap 预处理段，`Techniques` 仍只有 Feed）、INIs 保持各自通用版（RE4 `ED1880E2` XeFGFrames=4；BO3 `6BFBFB71` XeFGFrames=2；CP/FF7/LMB `E928D2C7`；Sekiro `15A73A68`）。备份 `00_backups/20261227_1716_before_feeder_unify_test/`、`00_backups/20261227_1730_before_feeder_unify_deploy/`。
+- 包：`MGPU_Bridge_pack_20261227_{full,lite}` 改为 BFB917AF + 唯一 feed preset + 新 README/KEYS/check/deploy/UPDATE/源码；`docs/FEEDER_PROVIDER.md`、README 两语言、UPDATE 两语言、`assets/mgpu.ini` 同步。
+- 测试口径：BFB917AF 上仅 RE4、BO3 已跑；CP2077/FF7/只狼/GTA6 LMB 已更新待复跑；vodka 未测。
+
 ## 2026-12-27 — Feeder 兜底、一份通用 INI、声明深度 ARM 与大扫除
 
 > 用户向说明：[docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)（英文：[docs/UPDATE_20261227_EN.md](docs/UPDATE_20261227_EN.md)） · Release：`feeder-dx11-20261227`

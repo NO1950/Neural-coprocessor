@@ -22,6 +22,17 @@ namespace mgpu::feeder
 bool enabled();   // Feeder=1 in mgpu.ini (cached per explicit End arm; re-read on the next arm)
 bool active();    // enabled AND the strict declared-depth route is configured
 
+// [FEEDER-UNIFY 2026-12-27] Own the DLSS5_Feed.fx technique as part of
+// Feeder's lifecycle instead of a per-game preset choice.  Called on the GAME
+// runtime's finish_effects every frame.  The effect runs only while Feeder can
+// actually be the guide source: Feeder=1, the bridge is arming/armed, and no
+// native owner/contract is present.  It is switched OFF when a native owner
+// wins, while the bridge is OFF/unarmed, and when Feeder=0 - so the optical
+// flow never white-runs on GPU 0.  ReShade must have loaded DLSS5_Feed.fx
+// (the single preset lists it, or SkipLoadingDisabledEffects=0); otherwise
+// this is a no-op and prepare_* reports the usual technique-missing reason.
+void reconcile_technique(void *effect_runtime);
+
 // Called from dllmain's D3D11 finish-effects branch BEFORE dx11_producer::
 // on_finish_effects.  Resolves DLSS5_MV / DLSS5_Depth from the game's ReShade
 // runtime, checks their description against the backbuffer, and remembers the

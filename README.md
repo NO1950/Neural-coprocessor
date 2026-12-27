@@ -12,39 +12,39 @@
 
 **[下载](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[English](README_EN.md)** · **[12-27 更新（人话版）](docs/UPDATE_20261227_ZH.md)** · **[HDR 说明](docs/HDR_20261205_ZH.md)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
 
-本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的维护分支（fork），默认分支为 `pr/060-xess-fg`。**当前版本（2026-12-27）** = clean-060 的延续：在 12-24 的契约 owner / 同帧 GuideRecord / 手动 End 架构之上，加入 **Feeder 兜底提供者**（让没有原生超分的老游戏也能跑）、**声明深度 ARM**、**FSR2 门控**与**一份通用 INI**，并删掉旧 Calib / census / tap 学习 / 旧探针。原作者 Marcelo Guibout；本 fork 由 NO1950 维护，MIT。
+本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的维护分支（fork），默认分支为 `pr/060-xess-fg`。**当前版本（2026-12-27 最终版，构建 BFB917AF）** = clean-060 的延续：在 12-24 的契约 owner / 同帧 GuideRecord / 手动 End 架构之上，加入 **Feeder 兜底提供者**（让没有原生超分的老游戏也能跑）、**Feeder 统一生命周期**（addon 自动开关光流 shader，只需一份 feed preset）、**声明深度 ARM**、**FSR2 门控**、**一份通用 INI**，并删掉旧 Calib / census / tap 学习 / 旧探针。原作者 Marcelo Guibout；本 fork 由 NO1950 维护，MIT。
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> 最新构建：**`A7AC6B87…` / 1,999,872 B / 2026-12-27 14:30:06**
+> 最新构建：**`BFB917AF…` / 2,001,408 B / 2026-12-27 17:16:13**
 >
-> 包：`MGPU_Bridge_pack_20261227_full.zip`（全量，含运行库）/ `MGPU_Bridge_pack_20261227_lite.zip`（轻量，不含大件运行库）。SHA-256 见 release 附件说明与包内 `SHA256SUMS.txt`。
+> 包：`MGPU_Bridge_pack_20261227_full.zip`（全量，含运行库）/ `MGPU_Bridge_pack_20261227_lite.zip`（轻量，不含大件运行库）。**现在只有一份 feed preset**（`ReShadePreset.feed.ini`，包里已默认放好；不再需要选空 / DepthTap）。SHA-256 见 release 附件说明与包内 `SHA256SUMS.txt`。
 
 ---
 
 ## 2026-12-27 · 先看这一版（玩家版）
 
-**一句话**：让没有原生超分的老游戏也能用；配置从“每款一份”变成“一份通用 INI”；旧崩溃源删掉一大批。完整人话版、实测数字和包内容见 **[docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)**。
+**一句话**：没有原生超分的老游戏也能用；**一份通用 INI + 一份 feed preset**；Feeder 的光流 shader 由 addon 按“原生 owner / arm 状态”自动开关（原生游戏、菜单、OFF 都不再白跑光流）；旧崩溃源删掉一大批。完整版、实测数字见 **[docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)**。
 
 ### 这版最重要的 5 件事
 
-1. **Feeder 兜底（新）**：没有原生 DLSS/FSR 的老游戏（BO3、只狼实测）也能用。Feeder 用 `DLSS5_Feed.fx` 从画面现算向量/深度；有原生超分时它主动让位。**`Feeder=1` 不会自己开光流，光流跑不跑只看 preset 的 `Techniques=`。** Feeder 画质不如原生，**老游戏建议只开 2x**。
+1. **Feeder 兜底（新）**：没有原生 DLSS/FSR 的老游戏（BO3、只狼实测）也能用。Feeder 用 `DLSS5_Feed.fx` 从画面现算向量/深度；有原生超分时它主动让位。**Feeder 是一个整体**：addon 自动开关光流 shader——原生 owner 出现、桥 OFF/未 arm、Feeder=0 → 自动关；只有 `Feeder=1` + 正在 arm/已 arm + 没有原生 owner → 自动开。所以 preset 只需把 shader 加载进来（**一份 feed preset**），不用再选；原生游戏和菜单/OFF 不再白跑 84 遍光流。Feeder 画质不如原生，**老游戏建议只开 2x**。
 2. **一份通用 INI**：157 键、无死键；`Feeder=1`，NGX/FFX/FSR2 钩子全开；默认 **2x**（`XeFGFrames=1`）、`NRScale=0.75`、`StructureStrength=1.0`。FSR2 键有门控，不再拖慢没有 FSR2 的游戏。
-3. **空 preset 也能 ARM**：只要游戏原生声明了深度，不需要 depth tap、不需要光流。CP2077 16:03 实测：`DECLARED-ONLY ARM`，R87 98.36%，DMA 4.39ms。
-4. **大扫除**：老 Calib 校准器退役，旧普查 / 旧 tap / R280 / 旧探针删除；构建 2,254,336 → **1,999,872 B**，源码净删约 7,100 行，ctest 9/9。
+3. **声明深度 ARM**：只要游戏原生声明了深度，不需要 depth tap、不需要光流。CP2077 16:03 空 preset 实测 `DECLARED-ONLY ARM`，R87 98.36%，DMA 4.39ms；RE4 17:19 同样实测通过。
+4. **大扫除**：老 Calib 校准器退役，旧普查 / 旧 tap / R280 / 旧探针删除；构建 2,254,336 → **2,001,408 B**，源码净删约 7,000 行，ctest 9/9。
 5. **稳定 / GTA6**：End 重绑修复；Feeder 准入按每次 arm 重置（原生↔Feeder 可同进程切）；GTA6 LMB 的拖影/果冻根因是 **LMB 自带锁帧**，`frame_rate=0` 后正常。
 
 ### 这轮实测的游戏
 
-| 游戏 | 结果（摘要） |
+| 游戏 | 最终构建 BFB917AF（RE4/BO3 已跑；其余已更新待跑） |
 |---|---|
-| CP2077 | 原生 NGX + 空 preset：声明深度 ARM 成功，R87 98.63→98.36%，DMA 4.39ms |
-| BO3 | Feeder（DX11）链路通；4K 动作场景仍是坏窗（R87 62–73%、DMA 9.3ms，已知问题）；早段同代构建 99.85% |
-| RE4 | 原生 FSR2→DLSS：R87 98.99/99.16%，5x |
-| FF7 Rebirth | 原生 FSR/FFX→DLSS：R87 79→92.31%，DMA 6.30ms，5x |
-| 只狼 | Feeder（DX11）2x：R87 92.78→99.41%@4801 / 99.22%@5401，DMA 6.66ms |
-| GTA6（LMB 版） | 本轮多次通过；关掉 LMB 锁帧后正常（R87 99.87/99.92%）。最终 A7AC 仅启动检查 |
-| GTA6（vodka 版） | 旧版跑通过；**更新后的架构未在 vodka 上实测** |
+| RE4 | **过**：feed preset 光流自动 OFF、无 guides；`DECLARED-ONLY ARM`；R87 98.63/99.16%；XFG 5x；ERROR=0 |
+| BO3 | **链路通过**：启动 auto-OFF → End auto-ON → guides READY、owner=feeder；R87 24.84→92.78%@4502（累计仍在升，末 300 帧约 97.3%）；DMA 9.60–9.99ms；XFG 3x；ERROR=0。17:14 同配置重绑后 98.07–98.08%；4K 重负载仍可能坏窗 |
+| CP2077 | 已更新待复跑；此前空 preset：声明深度 ARM，R87 98.63→98.36%，DMA 4.39ms |
+| FF7 Rebirth | 已更新待复跑；此前 R87 79→92.31%，DMA 6.30ms，5x |
+| 只狼 | 已更新待复跑（feed preset 带 `CAMERA_MODEL=1`，此前用不带 camera 的旧 feed）；此前 2x R87 92.78→99.41%@4801 / 99.22%@5401，DMA 6.66ms |
+| GTA6（LMB 版） | 已更新待复跑；本轮多次通过，关掉 LMB 锁帧后正常（R87 99.87/99.92%） |
+| GTA6（vodka 版） | **更新后的架构未在 vodka 上实测**（旧版跑通过） |
 
 > **GTA6 的 LMB / vodka 提醒**：用 MGPU Bridge 帧生成时，**不要用它们启动器自带的锁帧，最好完全不锁帧**（LMB：`lmb.toml` `[display] frame_rate = 0`）。锁帧会让帧节拍和 guide 对不上，出现拖影/果冻。
 
@@ -56,11 +56,11 @@
 
 ### 怎么用（三步）
 
-1. 解压包；选 preset（`presets\`：CP 空、BO3 feed-camera、只狼 feed、RE4/FF7 depthtap、GTA6 LMB depthtap）。
-2. `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "<游戏目录>" -PresetFile "presets\ReShadePreset.XXX.ini"`（自动备份）。
+1. 解压包：只有一份 feed preset（`game_root\ReShadePreset.ini` 已是它），不用再选 preset。
+2. `powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameDir "<游戏目录>"`（自动备份旧文件；不需要 `-PresetFile`）。
 3. 启动游戏 → **看到真实画面后按 End** → 等桥画面；改档位/RT 按 End OFF→ON；退出跑 `check.ps1`。
 
-**详细版（含每款数字、preset 表、已知问题）→ [docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)。**
+**详细版（含每款数字、preset / 光流说明、已知问题）→ [docs/UPDATE_20261227_ZH.md](docs/UPDATE_20261227_ZH.md)。**
 
 ---
 
@@ -541,9 +541,9 @@ ctest --test-dir build -C Release   # 9/9
 输出：`build/mgpu_bridge.addon64`。本版实测构建身份：
 
 ```text
-1,999,872 B
-SHA-256 A7AC6B87E2CA83EF392A19C6F970078242A641DEB465B4A0E2D48B799299C81E
-2026-12-27 14:30:06
+2,001,408 B
+SHA-256 BFB917AF00E567FFA3BF5B4E247ED1797450C52D479018DF32FF93F57C11EC52
+2026-12-27 17:16:13
 ```
 
 不提交 `build/`、`ext/`、`third_party/xess_fg/*.h`（见 `.gitignore`）。
@@ -553,9 +553,9 @@ SHA-256 A7AC6B87E2CA83EF392A19C6F970078242A641DEB465B4A0E2D48B799299C81E
 ## 已知限制
 
 - **Feeder 画质**低于原生（向量/深度是算出来的），帧生成果冻感更明显；**用 Feeder 的老游戏建议只开 2x**（`XeFGFrames=1`）。
-- **BO3 4K 是已知性能问题**：Feeder 链路正常，但跨卡搬运约 9.3ms，动作激烈时 R87 会掉到 62–73%（未解决）；建议 2x / 降低负载。早段 04:32 同代构建 99.85%。
+- **BO3 4K 是已知性能问题**：Feeder 链路正常；17:20 BFB917AF 局 R87 从 24.84% 爬到 92.78%@4502（累计仍在升，末 300 帧约 97.3%）、DMA 9.60–9.99ms；17:14 A7AC 重绑后 98.07–98.08%；04:32 同代构建 99.85%。4K 重负载下掉对齐未解决，建议先 2x。
 - **GTA6 LMB / vodka 锁帧提醒**：用桥的帧生成时**不要用启动器自带锁帧，最好完全不锁帧**（LMB：`lmb.toml [display] frame_rate=0`）。vodka 版旧版跑通；**更新后的架构未在 vodka 上实测**，想试先备份。
-- **本版实跑范围**：CP2077、BO3、RE4、FF7 Rebirth、只狼、GTA6（LMB）；其余未实测。最终 A7AC 上通用 INI 铺开后 RE4/只狼已实跑；CP（Feeder=1 + 空 preset）、BO3/FF7 的通用版重跑未做；LMB 仅启动检查。
+- **本版实跑范围**：只在这六款上验证过；最终 BFB917AF 上目前只跑了 RE4、BO3；CP2077/FF7/只狼/GTA6（LMB）已更新到 BFB917AF + feed preset、待复跑；vodka 未测。
 - **HDR + XeSS-FG 只支持 HDR10**，这是 DLSS/XeSS 开发者指南的格式契约，不是本项目的门控选择。
 - **scRGB 线性 HDR 只能保证 NR**；要 FG 必须找游戏自己的 HDR10 通道，或放弃 HDR。
 - KCD2 的 `Kcd2Hdr10=1` 只对 `WHGame.dll` `0x6A350E20 / 0x05B2D000` 且 175 字节回调匹配的构建有效；游戏更新后可能失效（会安全跳过，不会硬改）。
